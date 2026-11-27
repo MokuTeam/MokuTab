@@ -108,6 +108,7 @@ export class NsTransparent {
    * reported dead (import_bounced) and the store is asked once more.
    */
   async onLanding(payload: any, profile: string): Promise<Json> {
+    if (payload?.poll === true) return this.onLandingPoll(payload, profile);
     const account = this.ready(payload);
     if ('reason' in account) return { action: 'none', reason: account.reason };
     const expected = this.tools.expectedUser(profile, account);
@@ -161,6 +162,57 @@ export class NsTransparent {
     return payload?.kind === 'tab'
       ? { action: 'navigate', url: targetUrl(account.host, payload?.target), fp: result.fp }
       : { action: 'imported', fp: result.fp };
+  }
+
+  /**
+   * Poll ticks after a tab lost a race and stayed on the login page: check
+   * GET /list cheaply first (no NetSuite probe, no cookie values) and only
+   * import once a matching live session appears.
+   */
+  private async onLandingPoll(payload: any, profile: string): Promise<Json> {
+    const account = this.ready(payload);
+    if ('reason' in account) return { action: 'none', reason: account.reason };
+    const live = await this.tools.liveEntries(account, profile).catch(() => []);
+    const expected = this.tools.expectedUser(profile, account);
+    let match: Record<string, any> | undefined;
+    if (expected) {
+      match = live.find(
+        (e) => typeof e.user === 'string' && e.user.trim().toLowerCase() === expected,
+      );
+      if (!match) return { action: 'none', reason: 'none' };
+    } else {
+      const users = new Set(
+        live.map((e) => (typeof e.user === 'string' ? e.user.trim().toLowerCase() : '')),
+      );
+      if (users.size === 0) return { action: 'none', reason: 'none' };
+      if (users.size > 1) return { action: 'none', reason: 'several_users' };
+      match = live[0];
+    }
+    const key = `${profile}|${account.host}`;
+    const now = this.deps.now();
+    const last = this.imports.get(key);
+    if (
+      last &&
+      now - last.at < IMPORT_GUARD_MS &&
+      last.retried &&
+      match.fp &&
+      match.fp === last.fp
+    ) {
+      return { action: 'none', reason: 'loop_guard' };
+    }
+    const local = await this.tools.localFingerprint(account, profile).catch(() => null);
+    if (local && local !== match.fp) {
+      const state = await this.tools.probe(account, profile);
+      if (state === 'alive') return this.alreadyLive(account, payload, profile);
+      if (state === 'unknown') return { action: 'none', reason: 'probe_unknown' };
+    }
+    const result = await this.tools.ensureExpected(account, profile);
+    if (result.state === 'already_live') return this.alreadyLive(account, payload, profile);
+    if (result.state !== 'imported') {
+      return { action: 'none', reason: String(result.state ?? 'error') };
+    }
+    this.imports.set(key, { fp: result.fp, at: now, retried: false });
+    return { action: 'navigate', url: targetUrl(account.host, payload?.target), fp: result.fp };
   }
 
   /** ns_activity {host}: the account was used; tell the store, at most every 2 minutes. */

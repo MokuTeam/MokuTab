@@ -18,9 +18,9 @@ import { askBridge, onBridgeReady } from '../../bridge-channel';
 import { moduleExplicitlyOn } from '../../extension-module';
 import { ACCOUNT_HOST, ownWriteRecent } from './cookies';
 
-export const CHANGE_DEBOUNCE_MS = 3_000;
+export const CHANGE_DEBOUNCE_MS = 1_000;
 /** ns_session_changed at most this often per host (a later change waits, it is not dropped). */
-export const CHANGE_MIN_INTERVAL_MS = 30_000;
+export const CHANGE_MIN_INTERVAL_MS = 10_000;
 /** A login step this recent makes a new session a fresh login (login_at). */
 export const LOGIN_STEP_WINDOW_MS = 60_000;
 /** A tab landing on the login page again this soon, after an answer of none, is not reported. */
@@ -30,8 +30,11 @@ export const FETCH_LANDING_MS = 60_000;
 /** Activity: at most one report per host in this window (the bridge throttles further). */
 export const ACTIVITY_EVERY_MS = 30_000;
 export const LANDING_TIMEOUT_MS = 30_000;
-/** The bridge may wait up to 30 s for a tab to tell the user before it publishes. */
+/** The bridge may wait up to 15 s for a tab to tell the user before it publishes. */
 export const CHANGE_TIMEOUT_MS = 45_000;
+/** Heal watcher: poll the store this often for up to HEAL_WINDOW_MS after losing a race. */
+export const HEAL_POLL_MS = 3_000;
+export const HEAL_WINDOW_MS = 60_000;
 
 const LOGIN_PATH = /\/app\/login\/|\/pages\/customerlogin|loginchallenge|\/next\/app\/login\//i;
 const LANDING_PATH =
@@ -69,10 +72,38 @@ function accountHostOf(url: URL | null): string | null {
   return ACCOUNT_HOST.test(host) ? host : null;
 }
 
+function isOnLoginLanding(url: URL | null, host: string): boolean {
+  return (
+    !!url &&
+    accountHostOf(url) === host &&
+    LOGIN_PATH.test(url.pathname) &&
+    !LOGIN_STEP_PATH.test(url.pathname)
+  );
+}
+
+function healTabUrl(host: string, target: string | undefined): string {
+  const path =
+    typeof target === 'string' &&
+    target.startsWith('/') &&
+    !target.startsWith('//') &&
+    !/[\s\\]/.test(target) &&
+    !LOGIN_PATH.test(target.split('?')[0])
+      ? target
+      : '/app/center/card.nl';
+  return `https://${host}${path}`;
+}
+
 export class NsWatcher {
   private readonly pendingChange = new Map<string, unknown>();
   private readonly loginSteps = new Map<string, number>();
   private readonly lastChangeSent = new Map<string, number>();
+  private readonly lastChangeNoSession = new Set<string>();
+  private readonly deferredChange = new Set<string>();
+  /** Per host: one watcher polling the store after tabs lost a race on the login page. */
+  private readonly healWatchers = new Map<
+    string,
+    { tabs: Map<number, string | undefined>; deadline: number; timer: unknown; inFlight: boolean }
+  >();
   /** Per host and tab: when the last landing was answered, whether it navigated, or in flight. */
   private readonly landings = new Map<
     string,
@@ -99,27 +130,184 @@ export class NsWatcher {
    * kept and sent once more when the bridge is back; a second failure drops it.
    */
   private async sendChange(host: string, afterLogin: boolean, retry = false): Promise<void> {
-    const ok =
-      (await this.env.enabled()) &&
-      (await this.env
-        .ask(
-          NativeMessageType.NS_SESSION_CHANGED,
-          { host, after_login: afterLogin },
-          CHANGE_TIMEOUT_MS,
-        )
-        .then(() => true)
-        .catch(
-          (err: any) =>
-            !/not connected|connection closed|did not answer/i.test(String(err?.message ?? err)),
-        ));
-    if (ok) {
-      this.retryWhenReady.delete(host);
+    if (!(await this.env.enabled())) {
+      this.lastChangeSent.delete(host);
+      this.lastChangeNoSession.delete(host);
+      if (!retry) {
+        this.retryWhenReady.set(host, afterLogin || (this.retryWhenReady.get(host) ?? false));
+      }
       return;
     }
-    // Not delivered: it must not hold the 30 s interval either.
+    let answer: any;
+    let delivered = false;
+    try {
+      answer = await this.env.ask(
+        NativeMessageType.NS_SESSION_CHANGED,
+        { host, after_login: afterLogin },
+        CHANGE_TIMEOUT_MS,
+      );
+      delivered = true;
+    } catch (err: any) {
+      delivered = !/not connected|connection closed|did not answer/i.test(
+        String(err?.message ?? err),
+      );
+    }
+    if (delivered) {
+      this.retryWhenReady.delete(host);
+      if (answer?.state === 'no_session') {
+        this.lastChangeNoSession.add(host);
+      } else {
+        this.lastChangeNoSession.delete(host);
+      }
+      if (answer?.state === 'published' || answer?.state === 'unchanged') {
+        this.stopHealWatch(host);
+      }
+      return;
+    }
+    // Not delivered: it must not hold the cooldown interval either.
     this.lastChangeSent.delete(host);
+    this.lastChangeNoSession.delete(host);
     if (!retry) {
       this.retryWhenReady.set(host, afterLogin || (this.retryWhenReady.get(host) ?? false));
+    }
+  }
+
+  private releaseChangeCooldown(host: string): void {
+    this.lastChangeSent.delete(host);
+    this.lastChangeNoSession.delete(host);
+    if (this.deferredChange.delete(host)) {
+      this.scheduleChange(host, CHANGE_DEBOUNCE_MS);
+    }
+  }
+
+  private stopHealWatch(host: string): void {
+    const watcher = this.healWatchers.get(host);
+    if (!watcher) return;
+    if (watcher.timer !== undefined) this.env.clearTimer(watcher.timer);
+    this.healWatchers.delete(host);
+  }
+
+  private dropWatchedTab(tabId: number, keepHost?: string): void {
+    for (const [host, watcher] of [...this.healWatchers]) {
+      if (host === keepHost) continue;
+      if (watcher.tabs.delete(tabId) && watcher.tabs.size === 0) {
+        this.stopHealWatch(host);
+      }
+    }
+  }
+
+  onTabRemoved(tabId: number): void {
+    this.dropWatchedTab(tabId);
+  }
+
+  private async startHealWatch(
+    host: string,
+    tabId: number,
+    target: string | undefined,
+  ): Promise<void> {
+    const current = parse((await this.env.tabUrl(tabId).catch(() => null)) ?? undefined);
+    if (!isOnLoginLanding(current, host)) return;
+    const existing = this.healWatchers.get(host);
+    const deadline = this.env.now() + HEAL_WINDOW_MS;
+    if (existing) {
+      existing.tabs.set(tabId, target);
+      existing.deadline = deadline;
+      return;
+    }
+    const watcher = {
+      tabs: new Map<number, string | undefined>([[tabId, target]]),
+      deadline,
+      timer: undefined as unknown,
+      inFlight: false,
+    };
+    this.healWatchers.set(host, watcher);
+    watcher.timer = this.env.setTimer(() => {
+      void this.tickHealWatch(host);
+    }, HEAL_POLL_MS);
+  }
+
+  private async tickHealWatch(host: string): Promise<void> {
+    const watcher = this.healWatchers.get(host);
+    if (!watcher || watcher.inFlight) return;
+    watcher.timer = undefined;
+    if (this.env.now() > watcher.deadline) {
+      this.stopHealWatch(host);
+      return;
+    }
+    if (!(await this.env.enabled())) {
+      this.stopHealWatch(host);
+      return;
+    }
+    watcher.inFlight = true;
+    try {
+      for (const tabId of [...watcher.tabs.keys()]) {
+        const current = parse((await this.env.tabUrl(tabId).catch(() => null)) ?? undefined);
+        if (!isOnLoginLanding(current, host)) {
+          watcher.tabs.delete(tabId);
+        }
+      }
+      if (this.healWatchers.get(host) !== watcher) return;
+      if (watcher.tabs.size === 0) {
+        this.stopHealWatch(host);
+        return;
+      }
+      const firstEntry = watcher.tabs.entries().next().value;
+      if (!firstEntry) {
+        this.stopHealWatch(host);
+        return;
+      }
+      const [firstTabId, firstTarget] = firstEntry;
+      const answer = await this.send(
+        NativeMessageType.NS_LOGIN_LANDING,
+        {
+          host,
+          kind: 'tab',
+          tab_id: firstTabId,
+          ...(firstTarget ? { target: firstTarget } : {}),
+          poll: true,
+        },
+        LANDING_TIMEOUT_MS,
+      );
+      if (this.healWatchers.get(host) !== watcher) return;
+      if (answer?.action === 'navigate') {
+        const go = parse(answer.url);
+        const validGo = !!go && go.hostname.toLowerCase() === host && go.protocol === 'https:';
+        const tabs = [...watcher.tabs.entries()];
+        this.stopHealWatch(host);
+        if (!validGo) return;
+        for (const [tabId, target] of tabs) {
+          const current = parse((await this.env.tabUrl(tabId).catch(() => null)) ?? undefined);
+          if (!isOnLoginLanding(current, host)) continue;
+          const dest = tabId === firstTabId ? go!.toString() : healTabUrl(host, target);
+          this.landings.set(`${host}|${tabId}`, {
+            at: this.env.now(),
+            inFlight: false,
+            navigated: true,
+          });
+          await this.env.navigate(tabId, dest).catch(() => undefined);
+        }
+        return;
+      }
+      if (
+        answer?.action === 'none' &&
+        (answer.reason === 'none' || answer.reason === 'locked_by')
+      ) {
+        const remaining = watcher.deadline - this.env.now();
+        if (remaining > 0) {
+          watcher.timer = this.env.setTimer(
+            () => {
+              void this.tickHealWatch(host);
+            },
+            Math.min(HEAL_POLL_MS, remaining),
+          );
+        } else {
+          this.stopHealWatch(host);
+        }
+        return;
+      }
+      this.stopHealWatch(host);
+    } finally {
+      watcher.inFlight = false;
     }
   }
 
@@ -157,9 +345,11 @@ export class NsWatcher {
         const sent = this.lastChangeSent.get(host);
         if (sent !== undefined && now - sent < CHANGE_MIN_INTERVAL_MS) {
           // Too soon after the last report: report the latest state later.
+          this.deferredChange.add(host);
           this.scheduleChange(host, CHANGE_MIN_INTERVAL_MS - (now - sent));
           return;
         }
+        this.deferredChange.delete(host);
         this.lastChangeSent.set(host, now);
         const step = this.loginSteps.get(host);
         const afterLogin = step !== undefined && now - step < LOGIN_STEP_WINDOW_MS;
@@ -172,10 +362,19 @@ export class NsWatcher {
     if (details.frameId !== 0) return;
     const url = parse(details.url);
     const host = accountHostOf(url);
+    if (!host || !url || !isOnLoginLanding(url, host)) {
+      this.dropWatchedTab(details.tabId);
+    } else {
+      this.dropWatchedTab(details.tabId, host);
+    }
     if (!host || !url) return;
     if (LOGIN_STEP_PATH.test(url.pathname)) {
       this.loginSteps.set(host, this.env.now());
+      this.releaseChangeCooldown(host);
       return;
+    }
+    if (!LOGIN_PATH.test(url.pathname) && this.lastChangeNoSession.has(host)) {
+      this.releaseChangeCooldown(host);
     }
     if (!LANDING_PATH.test(url.pathname)) return;
     const now = this.env.now();
@@ -201,7 +400,13 @@ export class NsWatcher {
     }
     this.landings.set(key, { at: this.env.now(), inFlight: false, navigated });
     if (navigated) {
+      this.stopHealWatch(host);
       await this.env.navigate(details.tabId, go!.toString()).catch(() => undefined);
+    } else if (
+      answer?.action === 'none' &&
+      (answer.reason === 'none' || answer.reason === 'locked_by')
+    ) {
+      await this.startHealWatch(host, details.tabId, target ?? undefined);
     }
   }
 
@@ -309,4 +514,5 @@ export function startNsTransparent(): void {
     urls: ['https://*.app.netsuite.com/*'],
     types: ['main_frame', 'xmlhttprequest'],
   });
+  chrome.tabs?.onRemoved?.addListener((tabId) => watcher.onTabRemoved(tabId));
 }
