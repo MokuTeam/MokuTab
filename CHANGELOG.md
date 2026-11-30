@@ -4,6 +4,17 @@ All notable changes to MokuTab, called WorkatoMCP before 2.0. Versions refer to 
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions. Dates are the commit dates of the corresponding release.
 
+## Unreleased
+
+### Added
+
+- **NetSuite operator config controls in `config.json`.** Optional `"netsuite"` section (re-read on change via mtime) with `deny_accounts`, `allow_accounts`, `profiles`, and `transparent_default` (default `true`). Excluded accounts return `account_excluded` and excluded profiles return `profile_excluded` in `netsuite_session_*` tools and popup requests, and are ignored in transparent mode and popup lists.
+- **Popup toggle for automatic session sharing.** Added a "Share sessions automatically" switch in the NetSuite section that sets the per-profile `nsTransparent` override and reflects the bridge's `transparent_default` when unset.
+
+### Changed
+
+- **Updated NetSuite module documentation** in `app/native-server/README.md` with current transparent-mode timings, first-import behavior, heal watcher, `ns-expected-users.json` location, `netsuite.login` v15, and the new configuration keys.
+
 ## bridge 2.4.2 · shared 2.4.2 (2026-11-30)
 
 ### Fixed
