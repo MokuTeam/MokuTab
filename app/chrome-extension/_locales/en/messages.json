@@ -276,5 +276,25 @@
   "nsErrorAccountExcluded": {
     "message": "This account is excluded by config",
     "description": "Open refused: this NetSuite account is excluded by config"
+  },
+  "tabIdleCloseLabel": {
+    "message": "Close idle agent tabs",
+    "description": "Label for the per-profile idle agent tab auto-close setting"
+  },
+  "tabIdleCloseMinutesSuffix": {
+    "message": "min",
+    "description": "Unit suffix next to the idle minutes input"
+  },
+  "tabIdleCloseOffLabel": {
+    "message": "Off",
+    "description": "Displayed when idle agent tab auto-closing is disabled"
+  },
+  "tabIdleCloseToggleLabel": {
+    "message": "Close idle agent tabs automatically",
+    "description": "Accessible label for toggling idle agent tab auto-closing"
+  },
+  "tabIdleCloseHint": {
+    "message": "After N minutes unused (5 to 1440). Off never closes tabs on its own.",
+    "description": "Helper text for the idle agent tab auto-close setting"
   }
 }

@@ -4,3 +4,4 @@ export * from './tools';
 export * from './module';
 export * from './modules';
 export * from './output-sanitizer';
+export * from './tab-hygiene';

@@ -15,20 +15,39 @@
  * (a call naming it without its lease is refused, and the extension leaves it
  * out when a call names no tab). The token is the capability: whoever passes
  * it uses the tab.
+ *
+ * Tabs opened without a lease (chrome_navigate new tab/window or page-opened
+ * new_tabs) are tracked separately in TrackedTabTable for idle/session cleanup
+ * without triggering strict targeting.
  */
 
 import { randomBytes } from 'crypto';
 import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js';
-import { CORE_TOOL_NAMES } from '@mokuhub/mokutab-shared';
+import {
+  CORE_TOOL_NAMES,
+  DEFAULT_IDLE_CLOSE_MINUTES,
+  MAX_IDLE_CLOSE_MINUTES,
+  MIN_IDLE_CLOSE_MINUTES,
+  normalizeIdleCloseMinutes,
+} from '@mokuhub/mokutab-shared';
 import { installedToolSchemas } from './catalogue';
 import { readEnv } from '../env';
+import { firstText, readContextBlock } from './tool-result';
 
 export const LEASE_TAB_TOOL = CORE_TOOL_NAMES.BROWSER.LEASE_TAB;
 export const RELEASE_TAB_TOOL = CORE_TOOL_NAMES.BROWSER.RELEASE_TAB;
 export const LEASE_ARG = 'lease';
-/** A lease nobody used for this long is released and its tab closed. */
-export const LEASE_IDLE_MS = 30 * 60 * 1000;
+export {
+  DEFAULT_IDLE_CLOSE_MINUTES,
+  MAX_IDLE_CLOSE_MINUTES,
+  MIN_IDLE_CLOSE_MINUTES,
+  normalizeIdleCloseMinutes,
+};
+/** Grace period after an MCP session closes before closing its un-adopted tabs. */
+export const SESSION_CLOSE_GRACE_MS = 2 * 60 * 1000;
 export const STRICT_TABS_ENV = 'MOKUTAB_STRICT_TABS';
+
+const DEFAULT_IDLE_MS = DEFAULT_IDLE_CLOSE_MINUTES * 60 * 1000;
 
 const LEASE_PROPERTY = {
   type: 'string',
@@ -62,7 +81,20 @@ export interface TabLease {
    * on expiry and release keeps it unless keep_tab:false is explicit.
    */
   adopted?: boolean;
+  /** Timestamp when the owning session's close grace expires, if closed. */
+  grace_until?: number;
 }
+
+export interface TrackedTab {
+  profile: string;
+  tabId: number;
+  owner: string;
+  created_at: number;
+  last_used: number;
+  grace_until?: number;
+}
+
+export type IdleMsResolver = (profile: string) => number | null;
 
 /** Input properties of every installed tool (core and modules, on or off), built once. */
 let schemaProperties: Map<string, Record<string, unknown>> | null = null;
@@ -110,6 +142,21 @@ export function newLeaseId(): string {
   return `L${randomBytes(8).toString('hex')}`;
 }
 
+/**
+ * When `idleMs` is null (Off), active entries have no deadline, while closed
+ * sessions still expire at `graceUntil` so dead sessions are forgotten without
+ * closing any tabs.
+ */
+function entryDeadline(
+  lastUsed: number,
+  graceUntil: number | undefined,
+  idleMs: number | null,
+): number | null {
+  const idleAt = idleMs === null ? null : lastUsed + idleMs;
+  if (idleAt !== null && graceUntil !== undefined) return Math.min(idleAt, graceUntil);
+  return idleAt ?? graceUntil ?? null;
+}
+
 /** The leases of one bridge, each owned by the MCP session that took it. */
 export class LeaseTable {
   private leases = new Map<string, TabLease>();
@@ -150,14 +197,65 @@ export class LeaseTable {
     this.leases.clear();
   }
 
-  /** Remove and return every lease idle for LEASE_IDLE_MS or longer. */
-  takeExpired(now: number): TabLease[] {
+  /** Mark every lease owned by `owner` as waiting out session-close grace. */
+  markSessionClosed(owner: string, graceUntil: number): boolean {
+    let matched = false;
+    for (const lease of this.leases.values()) {
+      if (lease.owner !== owner) continue;
+      lease.grace_until =
+        lease.grace_until !== undefined ? Math.min(lease.grace_until, graceUntil) : graceUntil;
+      matched = true;
+    }
+    return matched;
+  }
+
+  /** Refresh a lease owned by `owner` when targeted by tabId directly. */
+  touchByOwner(profile: string, tabId: number, owner: string, now: number): boolean {
+    const lease = this.findByTab(profile, tabId);
+    if (!lease || lease.owner !== owner) return false;
+    lease.last_used = now;
+    if (lease.grace_until !== undefined) delete lease.grace_until;
+    return true;
+  }
+
+  /** Reset `last_used` for every lease in `profile` (e.g. when idle setting changes). */
+  touchProfile(profile: string, now: number): void {
+    for (const lease of this.leases.values()) {
+      if (lease.profile === profile) lease.last_used = now;
+    }
+  }
+
+  /** Drop every lease in `profile` without closing tabs (e.g. Chrome restarted). */
+  dropProfile(profile: string): boolean {
+    let removed = false;
+    for (const [id, lease] of this.leases.entries()) {
+      if (lease.profile === profile) {
+        this.leases.delete(id);
+        removed = true;
+      }
+    }
+    return removed;
+  }
+
+  /** Remove and return every lease past its profile's idle time or session-close grace. */
+  takeExpired(now: number, idleMsFor: IdleMsResolver = () => DEFAULT_IDLE_MS): TabLease[] {
     const expired: TabLease[] = [];
     for (const lease of this.leases.values()) {
-      if (now - lease.last_used >= LEASE_IDLE_MS) expired.push(lease);
+      const due = entryDeadline(lease.last_used, lease.grace_until, idleMsFor(lease.profile));
+      if (due !== null && now >= due) expired.push(lease);
     }
     for (const lease of expired) this.leases.delete(lease.lease);
     return expired;
+  }
+
+  /** Earliest timestamp when any lease becomes due for expiry, or null when none. */
+  nextDeadline(idleMsFor: IdleMsResolver = () => DEFAULT_IDLE_MS): number | null {
+    let earliest: number | null = null;
+    for (const lease of this.leases.values()) {
+      const due = entryDeadline(lease.last_used, lease.grace_until, idleMsFor(lease.profile));
+      if (due !== null && (earliest === null || due < earliest)) earliest = due;
+    }
+    return earliest;
   }
 
   /**
@@ -188,8 +286,150 @@ export class LeaseTable {
   }
 }
 
+/** Tabs opened by an MCP session without a lease (navigate new tab/window or page new_tabs). */
+export class TrackedTabTable {
+  private entries = new Map<string, TrackedTab>();
+
+  private key(profile: string, tabId: number): string {
+    return `${profile}:${tabId}`;
+  }
+
+  track(profile: string, tabId: number, owner: string, now: number): void {
+    const k = this.key(profile, tabId);
+    const existing = this.entries.get(k);
+    if (existing) {
+      existing.owner = owner;
+      existing.last_used = now;
+      delete existing.grace_until;
+      return;
+    }
+    this.entries.set(k, {
+      profile,
+      tabId,
+      owner,
+      created_at: now,
+      last_used: now,
+    });
+  }
+
+  /** Re-insert an entry after a skipped or failed auto-close, resetting last_used. */
+  restore(entry: TrackedTab, now: number): boolean {
+    const k = this.key(entry.profile, entry.tabId);
+    if (this.entries.has(k)) return false;
+    this.entries.set(k, {
+      profile: entry.profile,
+      tabId: entry.tabId,
+      owner: entry.owner,
+      created_at: entry.created_at,
+      last_used: now,
+    });
+    return true;
+  }
+
+  touch(profile: string, tabId: number, now: number, callerOwner?: string): boolean {
+    const entry = this.entries.get(this.key(profile, tabId));
+    if (!entry) return false;
+    entry.last_used = now;
+    if (entry.grace_until !== undefined) {
+      delete entry.grace_until;
+      if (callerOwner) entry.owner = callerOwner;
+    }
+    return true;
+  }
+
+  /** Refresh every tracked tab owned by `owner` in `profile` (for tabless calls). */
+  touchSessionInProfile(profile: string, owner: string, now: number): boolean {
+    let touched = false;
+    for (const entry of this.entries.values()) {
+      if (entry.profile !== profile || entry.owner !== owner) continue;
+      entry.last_used = now;
+      if (entry.grace_until !== undefined) delete entry.grace_until;
+      touched = true;
+    }
+    return touched;
+  }
+
+  /** Reset `last_used` for every tracked tab in `profile` (e.g. when idle setting changes). */
+  touchProfile(profile: string, now: number): void {
+    for (const entry of this.entries.values()) {
+      if (entry.profile === profile) entry.last_used = now;
+    }
+  }
+
+  /** Drop every tracked tab in `profile` without closing tabs (e.g. Chrome restarted). */
+  dropProfile(profile: string): boolean {
+    let removed = false;
+    for (const [k, entry] of this.entries.entries()) {
+      if (entry.profile === profile) {
+        this.entries.delete(k);
+        removed = true;
+      }
+    }
+    return removed;
+  }
+
+  untrack(profile: string, tabId: number): boolean {
+    return this.entries.delete(this.key(profile, tabId));
+  }
+
+  has(profile: string, tabId: number): boolean {
+    return this.entries.has(this.key(profile, tabId));
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+
+  markSessionClosed(owner: string, graceUntil: number): boolean {
+    let matched = false;
+    for (const entry of this.entries.values()) {
+      if (entry.owner !== owner) continue;
+      entry.grace_until =
+        entry.grace_until !== undefined ? Math.min(entry.grace_until, graceUntil) : graceUntil;
+      matched = true;
+    }
+    return matched;
+  }
+
+  takeExpired(now: number, idleMsFor: IdleMsResolver = () => DEFAULT_IDLE_MS): TrackedTab[] {
+    const expired: TrackedTab[] = [];
+    for (const entry of this.entries.values()) {
+      const due = entryDeadline(entry.last_used, entry.grace_until, idleMsFor(entry.profile));
+      if (due !== null && now >= due) expired.push(entry);
+    }
+    for (const entry of expired) this.entries.delete(this.key(entry.profile, entry.tabId));
+    return expired;
+  }
+
+  nextDeadline(idleMsFor: IdleMsResolver = () => DEFAULT_IDLE_MS): number | null {
+    let earliest: number | null = null;
+    for (const entry of this.entries.values()) {
+      const due = entryDeadline(entry.last_used, entry.grace_until, idleMsFor(entry.profile));
+      if (due !== null && (earliest === null || due < earliest)) earliest = due;
+    }
+    return earliest;
+  }
+
+  summary(now: number, owner: string) {
+    return [...this.entries.values()]
+      .filter((entry) => entry.owner === owner)
+      .map((entry) => ({
+        profile: entry.profile,
+        tabId: entry.tabId,
+        idle_ms: now - entry.last_used,
+      }));
+  }
+}
+
 /** The one lease table of this bridge process. */
 export const bridgeLeases = new LeaseTable();
+
+/** The one tracked-tab table of this bridge process. */
+export const bridgeTrackedTabs = new TrackedTabTable();
 
 /**
  * A tool call carries the tabs leased in its profile (when there are any), so
@@ -248,6 +488,11 @@ export function applyLease(
   const next: Record<string, any> = { ...rest, tabId: lease.tabId };
   if (toolHasBackground(name) && next.background === undefined) next.background = true;
   lease.last_used = now;
+  if (lease.grace_until !== undefined) {
+    // A reconnected session passed the lease token during grace: claim ownership.
+    delete lease.grace_until;
+    lease.owner = owner;
+  }
   return { ok: true, args: next, lease };
 }
 
@@ -276,4 +521,73 @@ export function strictTabsViolation(
 
 export function leaseResult(body: unknown, isError = false): CallToolResult {
   return { content: [{ type: 'text', text: JSON.stringify(body, null, 2) }], isError };
+}
+
+function isTabId(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+}
+
+/**
+ * Read and strip the structured `opened_tab_ids` side field attached by the
+ * extension. Never parses agent-visible text or page-controlled titles/URLs.
+ */
+export function takeOpenedTabIds(result: CallToolResult | undefined): {
+  tabIds: number[];
+  cleaned: CallToolResult | undefined;
+} {
+  if (!result || typeof result !== 'object') return { tabIds: [], cleaned: result };
+  const raw = result as CallToolResult & { opened_tab_ids?: unknown };
+  const hasField = Object.prototype.hasOwnProperty.call(raw, 'opened_tab_ids');
+  const ids = new Set<number>();
+  if (!raw.isError && Array.isArray(raw.opened_tab_ids)) {
+    for (const id of raw.opened_tab_ids) {
+      if (isTabId(id)) ids.add(id);
+    }
+  }
+  if (!hasField) return { tabIds: [...ids], cleaned: result };
+  const { opened_tab_ids: _stripped, ...rest } = raw;
+  return { tabIds: [...ids], cleaned: rest };
+}
+
+/**
+ * Extract the tab id reported by a tool reply (trailing JSON context block or
+ * top-level `tabId` / `tab_id`), or null when the bridge cannot tell which tab ran.
+ */
+export function extractResultTabId(result: CallToolResult | undefined): number | null {
+  if (!result || result.isError) return null;
+  const ctx = readContextBlock(result);
+  if (ctx) {
+    if (isTabId(ctx.tab_id)) return ctx.tab_id;
+    if (isTabId(ctx.tabId)) return ctx.tabId;
+  }
+  const text = firstText(result);
+  if (!text) return null;
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      if (isTabId(parsed.tabId)) return parsed.tabId;
+      if (isTabId(parsed.tab_id)) return parsed.tab_id;
+      if (isTabId(parsed.context?.tab_id)) return parsed.context.tab_id;
+      if (isTabId(parsed.context?.tabId)) return parsed.context.tabId;
+    }
+  } catch {
+    // Non-JSON text reply with no context block.
+  }
+  return null;
+}
+
+/** Extract tab IDs closed by chrome_close_tabs so tracked entries are dropped at once. */
+export function extractClosedTabIds(result: CallToolResult | undefined): number[] {
+  if (!result || result.isError) return [];
+  const text = firstText(result);
+  if (!text) return [];
+  try {
+    const parsed = JSON.parse(text);
+    if (Array.isArray(parsed?.closedTabIds)) {
+      return parsed.closedTabIds.filter(isTabId);
+    }
+  } catch {
+    // Ignore non-JSON replies.
+  }
+  return [];
 }

@@ -72,6 +72,40 @@
         </div>
       </div>
 
+      <div class="hygiene-block">
+        <div class="hygiene-row">
+          <label for="tab-idle-minutes" class="field-label">{{
+            getMessage('tabIdleCloseLabel')
+          }}</label>
+          <div class="hygiene-controls">
+            <div v-if="tabIdleCloseMinutes !== null" class="hygiene-input-wrap">
+              <input
+                id="tab-idle-minutes"
+                type="number"
+                inputmode="numeric"
+                :min="MIN_TAB_IDLE_CLOSE_MINUTES"
+                :max="MAX_TAB_IDLE_CLOSE_MINUTES"
+                class="field-input mono hygiene-input"
+                :value="tabIdleCloseMinutes"
+                @change="onIdleMinutesChange($event)"
+              />
+              <span class="hygiene-unit">{{ getMessage('tabIdleCloseMinutesSuffix') }}</span>
+            </div>
+            <span v-else class="hygiene-off">{{ getMessage('tabIdleCloseOffLabel') }}</span>
+            <button
+              type="button"
+              role="switch"
+              class="switch"
+              :class="{ on: tabIdleCloseMinutes !== null }"
+              :aria-checked="tabIdleCloseMinutes !== null"
+              :aria-label="getMessage('tabIdleCloseToggleLabel')"
+              @click="toggleIdleClose"
+            ></button>
+          </div>
+        </div>
+        <p class="hygiene-hint">{{ getMessage('tabIdleCloseHint') }}</p>
+      </div>
+
       <div v-if="showMcpConfig" class="mcp-block">
         <div class="mcp-head">
           <button
@@ -116,13 +150,20 @@
  * Author: Roman Chikalenko
  * Version: 1.0.0
  */
-import { ref } from 'vue';
+import { ref, watch } from 'vue';
 import { getMessage } from '@/utils/i18n';
+import {
+  DEFAULT_TAB_IDLE_CLOSE_MINUTES,
+  MAX_TAB_IDLE_CLOSE_MINUTES,
+  MIN_TAB_IDLE_CLOSE_MINUTES,
+  normalizeTabIdleCloseMinutes,
+} from '@/common/tab-hygiene';
 
-defineProps<{
+const props = defineProps<{
   open: boolean;
   port: number;
   profileName: string;
+  tabIdleCloseMinutes: number | null;
   showMcpConfig: boolean;
   mcpConfigJson: string;
   copyLabel: string;
@@ -132,10 +173,40 @@ const emit = defineEmits<{
   'update:open': [value: boolean];
   'update-port': [event: Event];
   'update-profile': [event: Event];
+  'update-tab-idle-close': [value: number | null];
   'copy-config': [];
 }>();
 
 const showConfigDetails = ref(false);
+const lastNumericIdleMinutes = ref(props.tabIdleCloseMinutes ?? DEFAULT_TAB_IDLE_CLOSE_MINUTES);
+
+watch(
+  () => props.tabIdleCloseMinutes,
+  (next) => {
+    if (typeof next === 'number') {
+      lastNumericIdleMinutes.value = next;
+    }
+  },
+);
+
+const toggleIdleClose = () => {
+  if (props.tabIdleCloseMinutes === null) {
+    emit('update-tab-idle-close', lastNumericIdleMinutes.value);
+  } else {
+    lastNumericIdleMinutes.value = props.tabIdleCloseMinutes;
+    emit('update-tab-idle-close', null);
+  }
+};
+
+const onIdleMinutesChange = (event: Event) => {
+  const target = event.target as HTMLInputElement;
+  const normalized = normalizeTabIdleCloseMinutes(target.value);
+  if (typeof normalized === 'number') {
+    lastNumericIdleMinutes.value = normalized;
+    target.value = String(normalized);
+  }
+  emit('update-tab-idle-close', normalized);
+};
 </script>
 
 <style scoped>
@@ -337,5 +408,82 @@ const showConfigDetails = ref(false);
   line-height: 1.45;
   overflow-x: auto;
   white-space: pre;
+}
+
+.hygiene-block {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 9px;
+  border-top: 1px solid var(--border);
+}
+
+.hygiene-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hygiene-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.hygiene-input-wrap {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.hygiene-input {
+  width: 68px;
+  height: 26px;
+  padding: 0 7px;
+  text-align: right;
+}
+
+.hygiene-unit,
+.hygiene-off {
+  font-size: 11px;
+  color: var(--label-2);
+}
+
+.hygiene-hint {
+  font-size: 10.5px;
+  color: var(--label-3);
+  line-height: 1.35;
+}
+
+.switch {
+  position: relative;
+  width: 32px;
+  height: 18px;
+  border-radius: var(--r-pill);
+  background: var(--border-strong);
+  flex: none;
+  transition: background 140ms ease;
+}
+
+.switch::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: var(--r-pill);
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+  transition: transform 140ms ease;
+}
+
+.switch.on {
+  background: var(--accent);
+}
+
+.switch.on::after {
+  transform: translateX(14px);
 }
 </style>

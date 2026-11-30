@@ -4,6 +4,19 @@ All notable changes to MokuTab, called WorkatoMCP before 2.0. Versions refer to 
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions. Dates are the commit dates of the corresponding release.
 
+## Unreleased
+
+### Added
+
+- **Tab hygiene for non-leased agent tabs.** Tabs opened by `chrome_navigate` (new tab or window) and page actions (`new_tabs`) are reported via a structured `opened_tab_ids` field (stripped by the bridge), tracked per session without enabling strict targeting, refreshed on use (including tabless calls), listed under `opened_tabs` in `chrome_list_profiles` and `chrome_lease_tab`, and moved to adopted lease rules if leased with `adopt_tab_id`.
+- **Per-profile idle close setting in the extension popup.** Configurable per Chrome profile in `chrome.storage.local` ("Close idle agent tabs", default 30 minutes, range 5 to 1440, or `0`/Off) and pushed to the bridge with a per-browser-process run id (`chrome.storage.session`) on connect and on change via `tab_hygiene_set`. Setting Off disables all automatic tab closing while still forgetting closed sessions after grace, and a Chrome restart forgets stale tab ids without closing restored tabs.
+- **Session-close grace and user safety.** Closing an MCP session (HTTP, SSE, or stdio) gives its leases and tracked tabs a 2-minute grace period (cancelled if used during grace, e.g. by a reconnected client passing its lease token). Auto-close skips and re-queues active tabs in focused windows, older extensions lacking `window_focused` (for tracked tabs), or transient errors; forgets gone tabs and user-visited tabs (`lastAccessed > last_used + 60 s`); and never closes adopted tabs or another session's leased tabs.
+
+### Changed
+
+- **Single bridge-wide sweep timer.** Replaced per-session sweep intervals with one unref'd bridge-wide timer that stops when nothing is tracked or leased.
+- **Dynamic timeout messages.** `chrome_lease_tab`, `TabLeased` refusals, and tool descriptions reflect the profile's configured idle timeout instead of a hardcoded 30 minutes.
+
 ## bridge 2.4.4 · shared 2.4.4 (2026-11-30)
 
 ### Fixed

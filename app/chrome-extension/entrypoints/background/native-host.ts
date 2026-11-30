@@ -21,6 +21,7 @@ import { moduleSettingsOf, moduleStatesOf, readStoredModulesState } from '@/comm
 import { BridgeRequests } from './bridge-requests';
 import { notifyBridgeReady, setBridgeSender } from './bridge-channel';
 import { createModulePopupHandlers } from './module-popup';
+import { createTabHygieneSync } from '@/common/tab-hygiene';
 
 const LOG_PREFIX = '[NativeHost]';
 
@@ -412,6 +413,14 @@ const modulePopup = createModulePopupHandlers({
   modules: EXTENSION_MODULES,
 });
 
+/** Push per-profile idle tab setting on connect and whenever storage changes. */
+const tabHygieneSync = createTabHygieneSync({
+  storage: chrome.storage.local,
+  sessionStorage: chrome.storage.session,
+  onStorageChanged: chrome.storage.onChanged,
+  push: (payload) => bridgeRequests.request(wsClient, NativeMessageType.TAB_HYGIENE_SET, payload),
+});
+
 // ==================== WebSocket Client Helpers ====================
 
 async function connectWebSocket(port: number): Promise<boolean> {
@@ -465,6 +474,7 @@ async function connectWebSocket(port: number): Promise<boolean> {
       };
       void saveServerStatus(currentServerStatus);
       broadcastServerStatusChange(currentServerStatus);
+      void tabHygieneSync.pushCurrent();
 
       resolve(true);
     };
@@ -552,7 +562,9 @@ async function connectWebSocket(port: number): Promise<boolean> {
                   ? await agentTabInfo(message.payload ?? {})
                   : message.type === NativeMessageType.AGENT_TAB_NAVIGATE
                     ? await navigateAgentTab(message.payload ?? {})
-                    : await closeAgentTab(message.payload?.tabId);
+                    : await closeAgentTab(message.payload?.tabId, {
+                        skipIfFocused: message.payload?.skip_if_focused === true,
+                      });
             payload = { status: 'success', data };
           } catch (error) {
             payload = {
@@ -767,6 +779,8 @@ export const initNativeHostListener = () => {
   setBridgeSender((type, payload, timeoutMs) =>
     bridgeRequests.request(wsClient, type, payload, timeoutMs),
   );
+  // Keep per-profile tab hygiene setting synced whenever the popup updates it.
+  tabHygieneSync.start();
   // Listeners a module needs from the start (MV3: registered synchronously).
   for (const module of EXTENSION_MODULES) {
     try {

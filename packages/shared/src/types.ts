@@ -22,6 +22,9 @@ export enum NativeMessageType {
   // Bridge -> extension: tabs for chrome_lease_tab / chrome_release_tab
   AGENT_TAB_OPEN = 'agent_tab_open',
   AGENT_TAB_CLOSE = 'agent_tab_close',
+  // Extension -> bridge: per-profile idle tab auto-close setting (minutes, or
+  // null for Off). Sent on connect and whenever the user changes it in the popup.
+  TAB_HYGIENE_SET = 'tab_hygiene_set',
   // Bridge -> extension: browser function windows (chrome_fn_run). Tab API
   // only, so they work on pages CDP cannot attach to.
   AGENT_TAB_INFO = 'agent_tab_info',
@@ -65,6 +68,14 @@ export interface ModuleStateEntry {
 /** Payload of MODULES_STATE and the answer to MODULES_GET / MODULES_SET. */
 export interface ModulesStatePayload {
   modules: ModuleStateEntry[];
+}
+
+/** Payload of TAB_HYGIENE_SET (extension -> bridge, per profile). */
+export interface TabHygieneSettingPayload {
+  /** Minutes of idleness before closing agent tabs (5 to 1440), or null/0 for Off. */
+  idle_close_minutes: number | null;
+  /** Random id held in chrome.storage.session so a Chrome restart invalidates old tab ids. */
+  browser_run_id?: string;
 }
 
 export interface NativeMessage<P = any, E = any> {
