@@ -4,6 +4,13 @@ All notable changes to MokuTab, called WorkatoMCP before 2.0. Versions refer to 
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions. Dates are the commit dates of the corresponding release.
 
+## bridge 2.4.2 · shared 2.4.2 (2026-11-30)
+
+### Fixed
+
+- **NetSuite publish after a hand login took about 21 s.** The extension debounce is 1 s and the minimum interval 10 s; the bridge runs the liveness probe and the tab identity wait in parallel (1 s poll, 15 s at most) and counts loading tabs too. Expected 1 to 3 s.
+- **A tab that lost the race stayed on the login page.** A tab that landed there while nothing was live keeps watching its account for 60 s and imports and navigates as soon as a live session appears.
+
 ## bridge 2.4.1 · shared 2.4.1 (2026-11-26)
 
 ### Fixed
