@@ -4,6 +4,19 @@ All notable changes to MokuTab, called WorkatoMCP before 2.0. Versions refer to 
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions. Dates are the commit dates of the corresponding release.
 
+## Unreleased
+
+### Added
+
+- **Tab hygiene for non-leased agent tabs.** Tabs opened by `chrome_navigate` (new tab or window) and page actions (`new_tabs`) are tracked per session without enabling strict targeting, refreshed on use, listed under `opened_tabs` in `chrome_list_profiles` and `chrome_lease_tab`, and moved to adopted lease rules if leased with `adopt_tab_id`.
+- **Per-profile idle close setting in the extension popup.** Configurable per Chrome profile in `chrome.storage.local` ("Close idle agent tabs", default 30 minutes, range 5 to 1440, or Off) and pushed to the bridge on connect and on change via `tab_hygiene_set`. Setting Off disables all automatic tab closing, including on session close.
+- **Session-close grace and user safety.** Closing an MCP session (HTTP, SSE, or stdio) gives its leases and tracked tabs a 2-minute grace period (cancelled if used during grace, e.g. by a reconnected client passing its lease token). Auto-close skips the active tab of the focused Chrome window, never closes adopted tabs or another session's leased tabs, and forgets gone tabs.
+
+### Changed
+
+- **Single bridge-wide sweep timer.** Replaced per-session sweep intervals with one unref'd bridge-wide timer that stops when nothing is tracked or leased.
+- **Dynamic timeout messages.** `chrome_lease_tab`, `TabLeased` refusals, and tool descriptions reflect the profile's configured idle timeout instead of a hardcoded 30 minutes.
+
 ## bridge 2.4.4 · shared 2.4.4 (2026-11-30)
 
 ### Fixed
