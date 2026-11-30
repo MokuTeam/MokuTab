@@ -56,6 +56,27 @@ describe('appendPageReport', () => {
     expect((plain.content[0] as any).text).toBe('clicked\npage: navigated to https://x/ (X)');
   });
 
+  it('attaches opened_tab_ids and hygiene hint when page.new_tabs is present', () => {
+    const withNewTabs = {
+      ...page,
+      new_tabs: [{ tabId: 900, url: 'https://popup/' }],
+    };
+    const json = appendPageReport(
+      { content: [{ type: 'text', text: '{"success":true}' }], isError: false },
+      withNewTabs,
+    );
+    expect(json.opened_tab_ids).toEqual([900]);
+
+    const plain = appendPageReport(
+      { content: [{ type: 'text', text: 'clicked' }], isError: false },
+      withNewTabs,
+    );
+    expect(plain.opened_tab_ids).toEqual([900]);
+    expect((plain.content[0] as any).text).toContain(
+      'tabs this session opened close after 30 min idle unless leased with chrome_lease_tab adopt_tab_id',
+    );
+  });
+
   it('leaves errors and a missing report alone', () => {
     const error = { content: [{ type: 'text', text: 'boom' }], isError: true } as any;
     expect(appendPageReport(error, page)).toBe(error);

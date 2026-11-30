@@ -1,4 +1,5 @@
 import { createErrorResponse, ToolResult } from '@/common/tool-handler';
+import { readTabIdleCloseMinutes, type TabIdleCloseMinutes } from '@/common/tab-hygiene';
 import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES } from '@mokuhub/mokutab-shared';
 import { captureFrameOnAction, isAutoCaptureActive } from './gif-recorder';
@@ -6,6 +7,7 @@ import {
   NAVIGATE_SETTLE_TIMEOUT_MS,
   runWithSettle,
   settleTab,
+  withOpenedTabIds,
   type PageReport,
   type SettleOptions,
 } from './settle';
@@ -25,6 +27,16 @@ interface NavigateToolParams {
   background?: boolean; // when true, do not activate tab or focus window
   settle?: boolean; // wait for the load and report the page (default true)
   settleTimeoutMs?: number; // default 15000
+}
+
+function openedTabHygieneNote(idleMinutes: TabIdleCloseMinutes): string | undefined {
+  if (idleMinutes === null) return undefined;
+  return `Tabs this session opened close after ${idleMinutes} min idle unless leased with chrome_lease_tab adopt_tab_id.`;
+}
+
+function mergeNotes(a?: string, b?: string): string | undefined {
+  if (a && b) return `${a} ${b}`;
+  return a || b;
 }
 
 /** The JSON a navigate reply carries about the page it ended on. */
@@ -113,21 +125,24 @@ class NavigateTool extends BaseBrowserToolExecutor {
         // Trigger auto-capture on refresh
         await this.triggerAutoCapture(updatedTab.id!, updatedTab.url);
 
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify({
-                success: true,
-                message: 'Successfully refreshed current tab',
-                tabId: updatedTab.id,
-                windowId: updatedTab.windowId,
-                ...pageFields(refreshPage, updatedTab.url),
-              }),
-            },
-          ],
-          isError: false,
-        };
+        return withOpenedTabIds(
+          {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  success: true,
+                  message: 'Successfully refreshed current tab',
+                  tabId: updatedTab.id,
+                  windowId: updatedTab.windowId,
+                  ...pageFields(refreshPage, updatedTab.url),
+                }),
+              },
+            ],
+            isError: false,
+          },
+          refreshPage?.new_tabs?.map((t) => t.tabId) ?? [],
+        );
       }
 
       // Validate that url is provided when not refreshing
@@ -165,21 +180,24 @@ class NavigateTool extends BaseBrowserToolExecutor {
         // Trigger auto-capture on history navigation
         await this.triggerAutoCapture(updatedTab.id!, updatedTab.url);
 
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify({
-                success: true,
-                message: `Successfully navigated ${url} in browser history`,
-                tabId: updatedTab.id,
-                windowId: updatedTab.windowId,
-                ...pageFields(historyPage, updatedTab.url),
-              }),
-            },
-          ],
-          isError: false,
-        };
+        return withOpenedTabIds(
+          {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  success: true,
+                  message: `Successfully navigated ${url} in browser history`,
+                  tabId: updatedTab.id,
+                  windowId: updatedTab.windowId,
+                  ...pageFields(historyPage, updatedTab.url),
+                }),
+              },
+            ],
+            isError: false,
+          },
+          historyPage?.new_tabs?.map((t) => t.tabId) ?? [],
+        );
       }
 
       // 1. Check if URL is already open
@@ -341,21 +359,24 @@ class NavigateTool extends BaseBrowserToolExecutor {
         // Trigger auto-capture on existing tab activation
         await this.triggerAutoCapture(updatedTab.id!, updatedTab.url);
 
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify({
-                success: true,
-                message: explicitTab ? 'Navigated tab' : 'Activated existing tab',
-                tabId: updatedTab.id,
-                windowId: updatedTab.windowId,
-                ...pageFields(navigatedPage, updatedTab.url),
-              }),
-            },
-          ],
-          isError: false,
-        };
+        return withOpenedTabIds(
+          {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  success: true,
+                  message: explicitTab ? 'Navigated tab' : 'Activated existing tab',
+                  tabId: updatedTab.id,
+                  windowId: updatedTab.windowId,
+                  ...pageFields(navigatedPage, updatedTab.url),
+                }),
+              },
+            ],
+            isError: false,
+          },
+          navigatedPage?.new_tabs?.map((t) => t.tabId) ?? [],
+        );
       }
 
       // 2. If URL is not already open, decide how to open it based on options
@@ -382,26 +403,37 @@ class NavigateTool extends BaseBrowserToolExecutor {
             await this.triggerAutoCapture(firstTab.id, firstTab.url);
           }
 
-          return {
-            content: [
-              {
-                type: 'text',
-                text: JSON.stringify({
-                  success: true,
-                  message: 'Opened URL in new window',
-                  windowId: newWindow.id,
-                  tabs: newWindow.tabs
-                    ? newWindow.tabs.map((tab) => ({
-                        tabId: tab.id,
-                        url: tab.url,
-                      }))
-                    : [],
-                  ...(windowPage ? { page: windowPage } : {}),
-                }),
-              },
-            ],
-            isError: false,
-          };
+          const idleMinutes = await readTabIdleCloseMinutes(chrome.storage.local);
+          const hygieneNote = openedTabHygieneNote(idleMinutes);
+          const openedIds = (newWindow.tabs ?? [])
+            .map((t) => t.id)
+            .filter((id): id is number => typeof id === 'number');
+          return withOpenedTabIds(
+            {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    success: true,
+                    message: 'Opened URL in new window',
+                    windowId: newWindow.id,
+                    ...(typeof firstTab?.id === 'number' ? { tabId: firstTab.id } : {}),
+                    opened_new_tab: true,
+                    tabs: newWindow.tabs
+                      ? newWindow.tabs.map((tab) => ({
+                          tabId: tab.id,
+                          url: tab.url,
+                        }))
+                      : [],
+                    ...(windowPage ? { page: windowPage } : {}),
+                    ...(hygieneNote ? { note: hygieneNote } : {}),
+                  }),
+                },
+              ],
+              isError: false,
+            },
+            openedIds,
+          );
         }
       } else {
         console.log('Opening URL in the last active window.');
@@ -436,21 +468,32 @@ class NavigateTool extends BaseBrowserToolExecutor {
             await this.triggerAutoCapture(newTab.id, newTab.url);
           }
 
-          return {
-            content: [
-              {
-                type: 'text',
-                text: JSON.stringify({
-                  success: true,
-                  message: 'Opened URL in new tab in existing window',
-                  tabId: newTab.id,
-                  windowId: targetWindow.id,
-                  ...pageFields(newTabPage, newTab.pendingUrl || newTab.url),
-                }),
-              },
-            ],
-            isError: false,
-          };
+          const idleMinutes = await readTabIdleCloseMinutes(chrome.storage.local);
+          const fields = pageFields(newTabPage, newTab.pendingUrl || newTab.url);
+          const note = mergeNotes(
+            typeof (fields as any).note === 'string' ? (fields as any).note : undefined,
+            openedTabHygieneNote(idleMinutes),
+          );
+          return withOpenedTabIds(
+            {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    success: true,
+                    message: 'Opened URL in new tab in existing window',
+                    tabId: newTab.id,
+                    windowId: targetWindow.id,
+                    opened_new_tab: true,
+                    ...fields,
+                    ...(note ? { note } : {}),
+                  }),
+                },
+              ],
+              isError: false,
+            },
+            typeof newTab.id === 'number' ? [newTab.id] : [],
+          );
         } else {
           // In rare cases, if there's no recently active window (e.g., browser just started with no windows)
           // Fall back to opening in a new window
@@ -472,25 +515,36 @@ class NavigateTool extends BaseBrowserToolExecutor {
               await this.triggerAutoCapture(firstTab.id, firstTab.url);
             }
 
-            return {
-              content: [
-                {
-                  type: 'text',
-                  text: JSON.stringify({
-                    success: true,
-                    message: 'Opened URL in new window',
-                    windowId: fallbackWindow.id,
-                    tabs: fallbackWindow.tabs
-                      ? fallbackWindow.tabs.map((tab) => ({
-                          tabId: tab.id,
-                          url: tab.url,
-                        }))
-                      : [],
-                  }),
-                },
-              ],
-              isError: false,
-            };
+            const idleMinutes = await readTabIdleCloseMinutes(chrome.storage.local);
+            const hygieneNote = openedTabHygieneNote(idleMinutes);
+            const openedIds = (fallbackWindow.tabs ?? [])
+              .map((t) => t.id)
+              .filter((id): id is number => typeof id === 'number');
+            return withOpenedTabIds(
+              {
+                content: [
+                  {
+                    type: 'text',
+                    text: JSON.stringify({
+                      success: true,
+                      message: 'Opened URL in new window',
+                      windowId: fallbackWindow.id,
+                      ...(typeof firstTab?.id === 'number' ? { tabId: firstTab.id } : {}),
+                      opened_new_tab: true,
+                      tabs: fallbackWindow.tabs
+                        ? fallbackWindow.tabs.map((tab) => ({
+                            tabId: tab.id,
+                            url: tab.url,
+                          }))
+                        : [],
+                      ...(hygieneNote ? { note: hygieneNote } : {}),
+                    }),
+                  },
+                ],
+                isError: false,
+              },
+              openedIds,
+            );
           }
         }
       }

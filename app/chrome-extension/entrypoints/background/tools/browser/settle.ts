@@ -17,6 +17,7 @@
  */
 
 import type { ToolResult } from '@/common/tool-handler';
+import { getCachedTabIdleCloseMinutes } from '@/common/tab-hygiene';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
 import { clearDialog, ensureDialogWatch, getDialog, pingTab, probeDialog } from './dialog-tracker';
 
@@ -567,11 +568,26 @@ export function formatPageReport(page: PageReport | null): string {
     );
   }
   if (page.new_tabs?.length) {
+    const idleMinutes = getCachedTabIdleCloseMinutes();
+    const hygieneHint =
+      idleMinutes !== null
+        ? `tabs this session opened close after ${idleMinutes} min idle unless leased with chrome_lease_tab adopt_tab_id`
+        : 'lease one with chrome_lease_tab adopt_tab_id';
     parts.push(
-      `opened tabs: ${page.new_tabs.map((t) => `${t.tabId} ${t.url}`).join(', ')} (lease one with chrome_lease_tab adopt_tab_id)`,
+      `opened tabs: ${page.new_tabs.map((t) => `${t.tabId} ${t.url}`).join(', ')} (${hygieneHint})`,
     );
   }
   return parts.join('; ');
+}
+
+/** Attach structured `opened_tab_ids` on a tool reply (stripped by the bridge). */
+export function withOpenedTabIds(result: ToolResult, ids: readonly number[]): ToolResult {
+  const merged = new Set<number>(Array.isArray(result.opened_tab_ids) ? result.opened_tab_ids : []);
+  for (const id of ids) {
+    if (typeof id === 'number' && Number.isInteger(id) && id >= 0) merged.add(id);
+  }
+  if (merged.size === 0) return result;
+  return { ...result, opened_tab_ids: [...merged] };
 }
 
 /**
@@ -593,7 +609,16 @@ export function appendPageReport(result: ToolResult, page: PageReport | null): T
   } catch {
     text = `${text}\n${formatPageReport(page)}`;
   }
-  return { ...result, content: [{ ...first, text }, ...result.content.slice(1)] };
+  const updated: ToolResult = {
+    ...result,
+    content: [{ ...first, text }, ...result.content.slice(1)],
+  };
+  return page.new_tabs?.length
+    ? withOpenedTabIds(
+        updated,
+        page.new_tabs.map((t) => t.tabId),
+      )
+    : updated;
 }
 
 /** Test seam. */
