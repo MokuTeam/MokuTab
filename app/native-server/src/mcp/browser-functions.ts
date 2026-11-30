@@ -66,6 +66,8 @@ export function isFnTool(name: string): boolean {
 export const PENDING_TTL_MS = 10 * 60 * 1000;
 /** A commit with the same dedupe key inside this window is refused. */
 export const DEDUPE_WINDOW_MS = 24 * 60 * 60 * 1000;
+/** Maximum serialized UTF-8 size of an inline definition passed to chrome_fn_run. */
+export const MAX_INLINE_DEFINITION_BYTES = 64 * 1024;
 const MAX_INLINE_BYTES = 100 * 1024;
 
 export interface FnDeps {
@@ -399,7 +401,8 @@ function runRecord(
     ts: new Date(deps.now()).toISOString(),
     run_id: state.run_id,
     fn: state.def.name,
-    version: state.def.version ?? 0,
+    version: state.inline ? 0 : (state.def.version ?? 0),
+    ...(state.inline ? { inline: true } : {}),
     kind: state.def.kind,
     phase,
     status,
@@ -501,6 +504,11 @@ async function handleRun(
     if (args.name !== undefined && args.name !== run.state.def.name) {
       return errorResult(`run ${runId} is ${run.state.def.name}, not ${args.name}`);
     }
+    if (args.definition !== undefined) {
+      return errorResult(
+        'do not pass definition with run_id; the run continues with its original definition',
+      );
+    }
     const extra = args.params ?? {};
     if (typeof extra !== 'object' || Array.isArray(extra))
       return errorResult('params must be an object');
@@ -547,27 +555,79 @@ async function handleRun(
     });
   }
 
-  const name = typeof args.name === 'string' ? args.name.trim() : '';
-  if (!name) return errorResult('name is required (or run_id to continue a run)');
-  const entry = deps.registry.get(name);
-  if (!entry) return errorResult(`no function "${name}" (chrome_fn_list shows what exists)`);
-  if (entry.error || !entry.definition)
-    return errorResult(`${name}: ${entry.error} (${entry.file})`);
-  if (isHelperName(name)) return errorResult(`${name} is a helper library, not a function`);
-  const def = entry.definition as FnDefinition;
-  const problems = validateDefinition(def);
-  if (problems.length) {
-    return errorResult(
-      `${name} v${def.version} does not validate (edited by hand?):\n- ${problems.join('\n- ')}`,
-    );
+  const hasName = args.name !== undefined;
+  const hasDef = args.definition !== undefined;
+  if (hasName && hasDef) {
+    return errorResult('pass either name or definition, not both');
   }
-  // A function that types vault values runs only as a person committed it.
-  if (def.vault !== undefined) {
-    const why = await deps.registry.handCommitted(name);
-    if (why) {
+  if (!hasName && !hasDef) {
+    return errorResult('pass either name or definition (or run_id to continue a run)');
+  }
+
+  let def: FnDefinition;
+  let inline = false;
+  if (hasDef) {
+    inline = true;
+    if (!args.definition || typeof args.definition !== 'object' || Array.isArray(args.definition)) {
+      return errorResult('definition must be an object');
+    }
+    let serialized: string;
+    try {
+      serialized = JSON.stringify(args.definition) ?? '';
+    } catch {
+      return errorResult('definition must be JSON-serializable');
+    }
+    const defBytes = Buffer.byteLength(serialized, 'utf8');
+    if (defBytes > MAX_INLINE_DEFINITION_BYTES) {
       return errorResult(
-        `${name} types vault values, so it runs only exactly as a person committed it: ${why}. Nothing was run.`,
+        `inline definition is ${defBytes} bytes; the limit is ${MAX_INLINE_DEFINITION_BYTES} bytes`,
       );
+    }
+    const { version: _ignored, ...withoutVersion } = JSON.parse(serialized) as Record<
+      string,
+      unknown
+    >;
+    if (typeof withoutVersion.name === 'string' && isHelperName(withoutVersion.name)) {
+      return errorResult(`${withoutVersion.name} is a helper library, not a function`);
+    }
+    const problems = validateDefinition(withoutVersion);
+    if (problems.length) {
+      return errorResult(`the definition has problems:\n- ${problems.join('\n- ')}`);
+    }
+    def = withoutVersion as unknown as FnDefinition;
+    if (def.vault !== undefined) {
+      return errorResult(
+        'functions that type vault values cannot run inline; commit the definition in the ' +
+          'registry by hand so only a person-committed function reads the vault. Nothing was run.',
+      );
+    }
+  } else {
+    const name = typeof args.name === 'string' ? args.name.trim() : '';
+    if (!name) {
+      return errorResult(
+        'name must be a non-empty string (or pass definition, or run_id to continue a run)',
+      );
+    }
+    const entry = deps.registry.get(name);
+    if (!entry) return errorResult(`no function "${name}" (chrome_fn_list shows what exists)`);
+    if (entry.error || !entry.definition)
+      return errorResult(`${name}: ${entry.error} (${entry.file})`);
+    if (isHelperName(name)) return errorResult(`${name} is a helper library, not a function`);
+    def = entry.definition as FnDefinition;
+    const problems = validateDefinition(def);
+    if (problems.length) {
+      return errorResult(
+        `${name} v${def.version} does not validate (edited by hand?):\n- ${problems.join('\n- ')}`,
+      );
+    }
+    // A function that types vault values runs only as a person committed it.
+    if (def.vault !== undefined) {
+      const why = await deps.registry.handCommitted(name);
+      if (why) {
+        return errorResult(
+          `${name} types vault values, so it runs only exactly as a person committed it: ${why}. Nothing was run.`,
+        );
+      }
     }
   }
   if (def.kind === 'send' && confirm) {
@@ -580,7 +640,7 @@ async function handleRun(
   if (!check.ok) return errorResult(`params:\n- ${check.errors.join('\n- ')}`);
   const profile = pickProfile(def, ctx, deps);
   const helpers = deps.registry.helpers(def.helpers ?? []);
-  const state = newRunState(newRunId(), def, helpers, check.value);
+  const state = newRunState(newRunId(), def, helpers, check.value, inline);
   state.confirmed = def.kind === 'read' || confirm;
   // Refuse a duplicate before a window is even opened.
   const claim = claimDedupe(state, deps, args.allow_duplicate === true);
@@ -702,7 +762,19 @@ async function finishRun(
     ),
   );
 
-  const head = { function: def.name, version: def.version ?? 0, run_id: state.run_id, status };
+  const head = {
+    function: def.name,
+    ...(state.inline ? { inline: true } : { version: def.version ?? 0 }),
+    run_id: state.run_id,
+    status,
+  };
+  const saveHint = state.inline
+    ? {
+        save_hint:
+          `To keep this function, save it with chrome_fn_save({name: ${JSON.stringify(def.name)}, ` +
+          'definition, changelog: "..."}) (pass base_version when updating an existing function).',
+      }
+    : {};
   let body: Record<string, unknown>;
   switch (outcome.status) {
     case 'done': {
@@ -767,6 +839,7 @@ async function finishRun(
   body = scrubSecrets(
     {
       ...body,
+      ...saveHint,
       ...windowNote,
       ...(logWarning ? { log_warning: logWarning } : {}),
       trace: state.trace,
@@ -778,7 +851,12 @@ async function finishRun(
   if (opts.outFile && outcome.status === 'done') {
     try {
       fs.writeFileSync(opts.outFile, JSON.stringify(body, null, 2));
-      return textResult({ ...head, saved_to: opts.outFile, bytes: fs.statSync(opts.outFile).size });
+      return textResult({
+        ...head,
+        ...saveHint,
+        saved_to: opts.outFile,
+        bytes: fs.statSync(opts.outFile).size,
+      });
     } catch (err: any) {
       // The run is done (maybe committed): report it inline rather than lose it.
       body = { ...body, out_file_error: err?.message || String(err) };

@@ -8,6 +8,7 @@ import {
   FN_RUN_TOOL,
   FN_RUNS_TOOL,
   FN_SAVE_TOOL,
+  MAX_INLINE_DEFINITION_BYTES,
   handleFnToolCall,
   resetFnRuntime,
   type FnDeps,
@@ -860,5 +861,344 @@ describe('bridge tools in tool steps', () => {
     const out = body(await call(FN_RUN_TOOL, { name: nav.name, params: {} }));
     expect(out.status).toBe('ok');
     expect(out.result).toBe('fell through');
+  });
+});
+
+describe('chrome_fn_run inline definition', () => {
+  test('inline read run succeeds, touches no registry, marks run log inline, and includes save_hint', async () => {
+    const result = await call(FN_RUN_TOOL, {
+      definition: { ...readFn, version: 5 },
+      params: { id: 42 },
+      caller: 'agent-1',
+    });
+    expect(result.isError).toBeFalsy();
+    const out = body(result);
+    expect(out).toMatchObject({
+      function: 'acme.page.title',
+      inline: true,
+      status: 'ok',
+      result: { url: 'https://acme.example.com/rec?id=42', id: 42 },
+    });
+    expect(out.version).toBeUndefined();
+    expect(out.save_hint).toContain('chrome_fn_save');
+    expect(out.save_hint).toContain('"acme.page.title"');
+    expect(out.save_hint).toContain('definition');
+    expect(out.save_hint).toContain('changelog');
+    expect(browser.closed).toEqual([100]);
+    expect(browser.tabs.size).toBe(0);
+
+    // Registry untouched: not even initialized on disk.
+    expect(fs.existsSync(deps.registry.dir)).toBe(false);
+    expect(deps.registry.list()).toEqual([]);
+
+    // Run log marks it inline with version 0 and does not create saved fn-state.
+    const runs = body(await call(FN_RUNS_TOOL, { name: 'acme.page.title' })).runs;
+    expect(runs).toHaveLength(1);
+    expect(runs[0]).toMatchObject({
+      fn: 'acme.page.title',
+      version: 0,
+      inline: true,
+      kind: 'read',
+      phase: 'full',
+      status: 'ok',
+      caller: 'agent-1',
+    });
+    expect(deps.log.state()).toEqual({});
+  });
+
+  test('refuses when both name and definition are passed, or neither', async () => {
+    await save(readFn);
+    const both = await call(FN_RUN_TOOL, {
+      name: readFn.name,
+      definition: readFn,
+      params: { id: 1 },
+    });
+    expect(both.isError).toBe(true);
+    expect(body(both)).toMatch(/either name or definition, not both/);
+    expect(browser.tabs.size).toBe(0);
+
+    const neither = await call(FN_RUN_TOOL, { params: { id: 1 } });
+    expect(neither.isError).toBe(true);
+    expect(body(neither)).toMatch(/either name or definition/);
+    expect(browser.tabs.size).toBe(0);
+
+    const blankName = await call(FN_RUN_TOOL, { name: '   ', params: { id: 1 } });
+    expect(blankName.isError).toBe(true);
+    expect(body(blankName)).toMatch(/non-empty string/);
+    expect(browser.tabs.size).toBe(0);
+  });
+
+  test('refuses invalid inline definitions with the validation problem list', async () => {
+    const nonObject = await call(FN_RUN_TOOL, { definition: 'not-an-object' });
+    expect(nonObject.isError).toBe(true);
+    expect(body(nonObject)).toMatch(/definition must be an object/);
+
+    const helperDef = await call(FN_RUN_TOOL, {
+      definition: { name: '_helpers.dom', description: 'Helper', code: 'h.x = 1;' },
+    });
+    expect(helperDef.isError).toBe(true);
+    expect(body(helperDef)).toMatch(/helper library, not a function/);
+
+    const bad = await call(FN_RUN_TOOL, {
+      definition: {
+        name: 'BadName',
+        description: '',
+        kind: 'write',
+        dedup_key: '{id}',
+        target: { url: 'https://acme.example.com/', hots: 'acme.example.com' },
+        steps: [
+          {
+            id: 'go',
+            type: 'js',
+            comit: true,
+            code: 'const token = "secret-value-123456"; return (;',
+          },
+        ],
+      },
+    });
+    expect(bad.isError).toBe(true);
+    const text = String(body(bad));
+    expect(text).toMatch(/the definition has problems/);
+    expect(text).toMatch(/name:/);
+    expect(text).toMatch(/description: required/);
+    expect(text).toMatch(/dedup_key: unknown key/);
+    expect(text).toMatch(/target\.host: required for kind write/);
+    expect(text).toMatch(/target\.hots: unknown key/);
+    expect(text).toMatch(/comit: unknown key/);
+    expect(text).toMatch(/steps\[0\] \(go\)\.code:/);
+    expect(text).toMatch(/definitions must not embed credentials/);
+    expect(browser.tabs.size).toBe(0);
+    expect(fs.existsSync(deps.registry.dir)).toBe(false);
+    expect(body(await call(FN_RUNS_TOOL, {})).runs).toEqual([]);
+  });
+
+  test('refuses inline definitions that declare vault values', async () => {
+    const out = await call(FN_RUN_TOOL, {
+      definition: {
+        name: 'acme.inline.login',
+        description: 'Log in',
+        kind: 'read',
+        params: { type: 'object', properties: { item: { type: 'string' } }, required: ['item'] },
+        target: { url: 'https://acme.example.com/login' },
+        vault: { password: { item: '{item}', field: 'password' } },
+        steps: [
+          {
+            id: 'pw',
+            type: 'tool',
+            tool: 'chrome_computer',
+            args: { action: 'fill', selector: '#password', value: '{vault.password}' },
+          },
+        ],
+      },
+      params: { item: 'item-1' },
+    });
+    expect(out.isError).toBe(true);
+    expect(body(out)).toMatch(/cannot run inline/);
+    expect(browser.tabs.size).toBe(0);
+  });
+
+  test('inline write previews without confirm and commits the inline definition on confirm by run_id', async () => {
+    // Save a DIFFERENT function under the same name to prove confirm uses the previewed inline
+    // definition and never reads or overwrites the saved registry entry or its state.
+    const savedV1: FnDefinition = {
+      ...sendFn,
+      name: 'acme.case.shared_name',
+      kind: 'write',
+      dedupe_key: undefined,
+      steps: [
+        { id: 'fill', type: 'js', code: 'return { source: "saved" };' },
+        { id: 'submit', type: 'js', commit: true, code: 'page.savedRan = true; return "saved";' },
+      ],
+    };
+    await save(savedV1);
+
+    const inlineWrite: FnDefinition = {
+      ...sendFn,
+      name: 'acme.case.shared_name',
+      kind: 'write',
+      dedupe_key: undefined,
+      steps: [
+        {
+          id: 'fill',
+          type: 'js',
+          code: 'page.body = args.text; return { preview_text: args.text };',
+        },
+        {
+          id: 'submit',
+          type: 'js',
+          commit: true,
+          code: 'page.inlineSent = (page.inlineSent || 0) + 1; return { inline_sent: page.inlineSent };',
+        },
+      ],
+    };
+
+    const preview = body(
+      await call(FN_RUN_TOOL, {
+        definition: inlineWrite,
+        params: { id: 10, text: 'draft note' },
+      }),
+    );
+    expect(preview).toMatchObject({
+      function: 'acme.case.shared_name',
+      inline: true,
+      status: 'preview',
+      preview: { preview_text: 'draft note' },
+    });
+    expect(preview.save_hint).toContain('chrome_fn_save');
+    const tab = browser.tabs.get(preview.window.tabId);
+    expect(tab?.page.inlineSent).toBeUndefined();
+
+    // Passing definition again with run_id is refused.
+    const withDef = await call(FN_RUN_TOOL, {
+      run_id: preview.run_id,
+      definition: inlineWrite,
+      confirm: true,
+    });
+    expect(withDef.isError).toBe(true);
+    expect(body(withDef)).toMatch(/do not pass definition with run_id/);
+
+    const done = body(await call(FN_RUN_TOOL, { run_id: preview.run_id, confirm: true }));
+    expect(done).toMatchObject({
+      function: 'acme.case.shared_name',
+      inline: true,
+      status: 'ok',
+      result: { inline_sent: 1 },
+    });
+    expect(done.save_hint).toContain('chrome_fn_save');
+    expect(browser.closed).toEqual([preview.window.tabId]);
+
+    // Saved function in registry and fn-state.json remain untouched.
+    const onDisk = deps.registry.get('acme.case.shared_name')?.definition as FnDefinition;
+    expect(onDisk.version).toBe(1);
+    expect(onDisk.steps[0].code).toContain('saved');
+    expect(deps.log.state()['acme.case.shared_name']).toBeUndefined();
+
+    const runs = body(await call(FN_RUNS_TOOL, { name: 'acme.case.shared_name' })).runs;
+    expect(runs).toHaveLength(3);
+    expect(runs.map((r: any) => r.phase)).toEqual(
+      expect.arrayContaining(['preview', 'commit_start', 'commit']),
+    );
+    expect(runs.every((r: any) => r.inline === true && r.version === 0)).toBe(true);
+  });
+
+  test('inline write may commit in one call with confirm:true', async () => {
+    const out = body(
+      await call(FN_RUN_TOOL, {
+        definition: {
+          ...sendFn,
+          name: 'acme.inline.write_once',
+          kind: 'write',
+          dedupe_key: undefined,
+        },
+        params: { id: 3, text: 'once' },
+        confirm: true,
+      }),
+    );
+    expect(out).toMatchObject({
+      function: 'acme.inline.write_once',
+      inline: true,
+      status: 'ok',
+      result: { sent: 1 },
+      preview: { to: 'a@b.c', body: 'once' },
+    });
+    expect(out.save_hint).toContain('chrome_fn_save');
+  });
+
+  test('inline send requires preview first, enforces dedupe, and returns unknown on commit failure', async () => {
+    const refused = await call(FN_RUN_TOOL, {
+      definition: sendFn,
+      params: { id: 1, text: 'hi' },
+      confirm: true,
+    });
+    expect(refused.isError).toBe(true);
+    expect(body(refused)).toMatch(/a send runs in two calls/);
+    expect(browser.tabs.size).toBe(0);
+
+    const preview = body(
+      await call(FN_RUN_TOOL, { definition: sendFn, params: { id: 1, text: 'hi' } }),
+    );
+    expect(preview.status).toBe('preview');
+    expect(preview.inline).toBe(true);
+    const done = body(await call(FN_RUN_TOOL, { run_id: preview.run_id, confirm: true }));
+    expect(done.status).toBe('ok');
+    expect(done.inline).toBe(true);
+
+    // Dedupe still blocks duplicate inline commits within the window.
+    const dupPreview = body(
+      await call(FN_RUN_TOOL, { definition: sendFn, params: { id: 1, text: 'hi' } }),
+    );
+    const dupConfirm = await call(FN_RUN_TOOL, { run_id: dupPreview.run_id, confirm: true });
+    expect(dupConfirm.isError).toBe(true);
+    expect(body(dupConfirm)).toMatch(/already committed/);
+    expect(browser.tabs.size).toBe(1);
+    await call(FN_RUN_TOOL, { run_id: dupPreview.run_id, cancel: true });
+
+    // Failed commit on inline send produces unknown status and inline commit_start/unknown log rows.
+    const failingSend: FnDefinition = {
+      ...sendFn,
+      name: 'acme.case.inline_fail',
+      dedupe_key: undefined,
+      steps: [
+        { id: 'fill', type: 'js', code: 'return { body: args.text };' },
+        { id: 'submit', type: 'js', commit: true, code: 'throw new Error("submit timed out");' },
+      ],
+    };
+    const failPreview = body(
+      await call(FN_RUN_TOOL, { definition: failingSend, params: { id: 8, text: 'oops' } }),
+    );
+    const unknown = body(await call(FN_RUN_TOOL, { run_id: failPreview.run_id, confirm: true }));
+    expect(unknown).toMatchObject({
+      function: 'acme.case.inline_fail',
+      inline: true,
+      status: 'unknown',
+      verify_hint: 'check message rows of case 8',
+    });
+    expect(unknown.save_hint).toContain('chrome_fn_save');
+    const failRuns = body(await call(FN_RUNS_TOOL, { name: 'acme.case.inline_fail' })).runs;
+    expect(failRuns.some((r: any) => r.phase === 'commit_start' && r.inline === true)).toBe(true);
+    expect(failRuns.some((r: any) => r.status === 'unknown' && r.inline === true)).toBe(true);
+  });
+
+  test('inline pause and resume by run_id keeps the inline definition', async () => {
+    const inlinePause: FnDefinition = {
+      name: 'acme.inline.pause',
+      description: 'Pause inline',
+      kind: 'read',
+      params: { type: 'object', properties: { code: { type: 'string' } } },
+      target: { url: 'https://acme.example.com/start' },
+      steps: [
+        { id: 'ask', type: 'pause', needs: ['code'], message: 'enter code' },
+        { id: 'done', type: 'finish', value: { entered: '{code}' } },
+      ],
+    };
+    const paused = body(await call(FN_RUN_TOOL, { definition: inlinePause }));
+    expect(paused).toMatchObject({
+      function: 'acme.inline.pause',
+      inline: true,
+      status: 'paused',
+      needs: ['code'],
+    });
+    const done = body(
+      await call(FN_RUN_TOOL, { run_id: paused.run_id, params: { code: '654321' } }),
+    );
+    expect(done).toMatchObject({
+      function: 'acme.inline.pause',
+      inline: true,
+      status: 'ok',
+      result: { entered: '654321' },
+    });
+  });
+
+  test('refuses inline definitions larger than MAX_INLINE_DEFINITION_BYTES', async () => {
+    const oversized: FnDefinition = {
+      ...readFn,
+      notes: 'x'.repeat(MAX_INLINE_DEFINITION_BYTES + 100),
+    };
+    const out = await call(FN_RUN_TOOL, { definition: oversized, params: { id: 1 } });
+    expect(out.isError).toBe(true);
+    expect(body(out)).toMatch(new RegExp(`limit is ${MAX_INLINE_DEFINITION_BYTES} bytes`));
+    expect(browser.tabs.size).toBe(0);
+    expect(fs.existsSync(deps.registry.dir)).toBe(false);
+    expect(body(await call(FN_RUNS_TOOL, {})).runs).toEqual([]);
   });
 });

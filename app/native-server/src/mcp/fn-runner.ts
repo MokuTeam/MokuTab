@@ -90,6 +90,8 @@ export interface RunState {
   confirmed: boolean;
   /** The run stopped at its preview once: a send may be confirmed only after that. */
   previewed?: boolean;
+  /** True when run from an inline definition rather than a saved registry entry. */
+  inline?: boolean;
   trace: TraceEntry[];
   /** Id of the last js, tool or finish step that ran (the default result). */
   last_value_step?: string;
@@ -695,6 +697,7 @@ export function newRunState(
   def: FnDefinition,
   helpers: Array<{ name: string; code: string }>,
   args: Record<string, unknown>,
+  inline = false,
 ): RunState {
   return {
     run_id,
@@ -707,6 +710,7 @@ export function newRunState(
     windowId: null,
     committed: false,
     confirmed: false,
+    ...(inline ? { inline: true } : {}),
     trace: [],
     secrets: [],
     vault_items: [],

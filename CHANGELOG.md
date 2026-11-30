@@ -4,6 +4,12 @@ All notable changes to MokuTab, called WorkatoMCP before 2.0. Versions refer to 
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions. Dates are the commit dates of the corresponding release.
 
+## Unreleased
+
+### Added
+
+- **Inline runs in `chrome_fn_run`.** Pass `definition` instead of `name` to validate and run an unsaved browser function (up to 64 KB serialized) with the same preview/confirm write gate, vault refusal and run log (`inline: true`), without touching the registry. The reply includes a `save_hint` pointing to `chrome_fn_save`.
+
 ## bridge 2.4.4 · shared 2.4.4 (2026-11-30)
 
 ### Fixed
