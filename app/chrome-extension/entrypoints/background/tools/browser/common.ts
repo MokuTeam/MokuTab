@@ -390,6 +390,8 @@ class NavigateTool extends BaseBrowserToolExecutor {
                   success: true,
                   message: 'Opened URL in new window',
                   windowId: newWindow.id,
+                  ...(typeof firstTab?.id === 'number' ? { tabId: firstTab.id } : {}),
+                  opened_new_tab: true,
                   tabs: newWindow.tabs
                     ? newWindow.tabs.map((tab) => ({
                         tabId: tab.id,
@@ -445,6 +447,7 @@ class NavigateTool extends BaseBrowserToolExecutor {
                   message: 'Opened URL in new tab in existing window',
                   tabId: newTab.id,
                   windowId: targetWindow.id,
+                  opened_new_tab: true,
                   ...pageFields(newTabPage, newTab.pendingUrl || newTab.url),
                 }),
               },
@@ -480,6 +483,8 @@ class NavigateTool extends BaseBrowserToolExecutor {
                     success: true,
                     message: 'Opened URL in new window',
                     windowId: fallbackWindow.id,
+                    ...(typeof firstTab?.id === 'number' ? { tabId: firstTab.id } : {}),
+                    opened_new_tab: true,
                     tabs: fallbackWindow.tabs
                       ? fallbackWindow.tabs.map((tab) => ({
                           tabId: tab.id,

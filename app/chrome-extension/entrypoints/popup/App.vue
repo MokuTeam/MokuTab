@@ -123,16 +123,18 @@
         </div>
       </section>
 
-      <!-- Collapsible rare settings (port, profile name, MCP config) -->
+      <!-- Collapsible rare settings (port, profile name, idle tab close, MCP config) -->
       <SettingsSection
         v-model:open="settingsOpen"
         :port="nativeServerPort"
         :profile-name="profileName"
+        :tab-idle-close-minutes="tabIdleCloseMinutes"
         :show-mcp-config="showMcpConfig"
         :mcp-config-json="mcpConfigJson"
         :copy-label="copyButtonText"
         @update-port="updatePort"
         @update-profile="updateProfileName"
+        @update-tab-idle-close="updateTabIdleCloseMinutes"
         @copy-config="copyMcpConfig"
       />
     </main>
@@ -186,6 +188,12 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { BACKGROUND_MESSAGE_TYPES } from '@/common/message-types';
 import { LINKS, NATIVE_HOST, STORAGE_KEYS } from '@/common/constants';
+import {
+  DEFAULT_TAB_IDLE_CLOSE_MINUTES,
+  readTabIdleCloseMinutes,
+  writeTabIdleCloseMinutes,
+  type TabIdleCloseMinutes,
+} from '@/common/tab-hygiene';
 import { getMessage } from '@/utils/i18n';
 import { RefreshIcon } from './components/icons';
 import NsSessionsSection from './components/NsSessionsSection.vue';
@@ -209,6 +217,7 @@ const nativeConnectionStatus = ref<'unknown' | 'connected' | 'disconnected'>('un
 const isConnecting = ref(false);
 const nativeServerPort = ref<number>(NATIVE_HOST.DEFAULT_PORT);
 const profileName = ref<string>('default');
+const tabIdleCloseMinutes = ref<TabIdleCloseMinutes>(DEFAULT_TAB_IDLE_CLOSE_MINUTES);
 const settingsOpen = ref(false);
 
 const serverStatus = ref<{
@@ -526,6 +535,7 @@ const refreshAll = async () => {
   await refreshServerStatus();
   await loadModules();
   await loadNsTransparentOverride();
+  await loadTabIdleClosePreference();
   if (isNetsuiteEnabled.value) {
     await loadNsSessions(true);
   }
@@ -615,6 +625,18 @@ const loadProfileNamePreference = async () => {
   }
 };
 
+const loadTabIdleClosePreference = async () => {
+  tabIdleCloseMinutes.value = await readTabIdleCloseMinutes(chrome.storage.local);
+};
+
+const updateTabIdleCloseMinutes = async (next: TabIdleCloseMinutes) => {
+  try {
+    tabIdleCloseMinutes.value = await writeTabIdleCloseMinutes(chrome.storage.local, next);
+  } catch (error) {
+    console.error('Failed to save idle tab close setting:', error);
+  }
+};
+
 let runtimeMessageListener: ((message: { type?: string; payload?: unknown }) => void) | null = null;
 
 const setupServerStatusListener = () => {
@@ -633,6 +655,7 @@ const setupServerStatusListener = () => {
 onMounted(async () => {
   await loadPortPreference();
   await loadProfileNamePreference();
+  await loadTabIdleClosePreference();
   await loadNsTransparentOverride();
   await checkNativeConnection();
   await checkServerStatus();

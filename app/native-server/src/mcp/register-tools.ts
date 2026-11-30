@@ -50,11 +50,14 @@ import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { profileRegistry } from '../server/profile-registry';
 import {
   LEASE_ARG,
-  LEASE_IDLE_MS,
   LEASE_TAB_TOOL,
   RELEASE_TAB_TOOL,
   applyLease,
   bridgeLeases,
+  bridgeTrackedTabs,
+  extractClosedTabIds,
+  extractNavigatedTabId,
+  extractOpenedTabIds,
   leaseResult,
   newLeaseId,
   newSessionKey,
@@ -64,6 +67,12 @@ import {
   withLeaseToolSchemas,
   type TabLease,
 } from './tab-leases';
+import {
+  getProfileIdleMinutes,
+  markSessionClosed,
+  scheduleBridgeSweep,
+  sweepBridgeTabs,
+} from './tab-hygiene';
 import { handleWatchToolCall, isWatchTool, WATCH_START_TOOL } from './browser-watch';
 import { watchManager } from './watch-instance';
 import {
@@ -196,6 +205,7 @@ export interface SessionContext {
 interface ToolRouter {
   listTools: () => Promise<{ tools: Tool[] }>;
   handleToolCall: (name: string, args: any, signal?: AbortSignal) => Promise<CallToolResult>;
+  close: () => void;
 }
 
 export interface ToolRouterOptions {
@@ -424,6 +434,12 @@ export const setupTools = (server: Server, options: ToolRouterOptions = {}) => {
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) =>
     router.handleToolCall(request.params.name, request.params.arguments || {}, extra?.signal),
   );
+
+  const previousOnClose = server.onclose;
+  server.onclose = () => {
+    router.close();
+    previousOnClose?.();
+  };
 };
 
 export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
@@ -505,12 +521,12 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
     return pin ? hooks.inject(name, next, pin) : next;
   };
 
-  // One lease table for the bridge; sessionKey marks the leases THIS MCP
-  // session took. Subagents share the session, so the lease id they pass is
-  // what tells their calls apart; other sessions are kept off a leased tab.
+  // One lease table for the bridge; sessionKey marks the leases and tracked
+  // tabs THIS MCP session owns. Subagents share the session, so the lease id
+  // they pass is what tells their calls apart; other sessions are kept off a
+  // leased tab. One bridge-wide sweep timer expires idle leases and tracked tabs.
   const leases = bridgeLeases;
   const sessionKey = newSessionKey();
-  let sweepTimer: NodeJS.Timeout | null = null;
 
   const closeLeaseTab = async (lease: TabLease): Promise<string | null> => {
     try {
@@ -524,21 +540,6 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
     } catch (err: any) {
       return err?.message || String(err);
     }
-  };
-
-  const stopSweepWhenIdle = () => {
-    if (leases.size === 0 && sweepTimer) {
-      clearInterval(sweepTimer);
-      sweepTimer = null;
-    }
-  };
-
-  const sweepLeases = () => {
-    for (const lease of leases.takeExpired(Date.now())) {
-      // An adopted tab may be the user's own: forget the lease, keep the tab.
-      if (!lease.adopted) void closeLeaseTab(lease);
-    }
-    stopSweepWhenIdle();
   };
 
   /**
@@ -644,20 +645,27 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       return routeError('Error: the call was cancelled; no lease was kept.');
     }
     leases.add(lease);
-    if (!sweepTimer) {
-      sweepTimer = setInterval(sweepLeases, 60_000);
-      sweepTimer.unref();
+    if (adopted) {
+      // Adopting a tracked tab moves it out of idle tracking into lease rules.
+      bridgeTrackedTabs.untrack(target, tabId);
     }
+    scheduleBridgeSweep(now);
+    const idleMinutes = getProfileIdleMinutes(target);
+    const idleNote =
+      idleMinutes === null
+        ? 'idle auto-close is off for this profile'
+        : `idle leases expire after ${idleMinutes} minutes`;
+    const openedTabs = bridgeTrackedTabs.summary(now, sessionKey);
     return leaseResult({
       lease: lease.lease,
       tabId: lease.tabId,
       windowId: lease.windowId,
       profile: lease.profile,
       ...(adopted ? { adopted: true } : {}),
+      ...(openedTabs.length > 0 ? { opened_tabs: openedTabs } : {}),
       note:
         'Pass lease on every browser call. While this session holds a lease, calls that name ' +
-        'no tab are refused. Release it with chrome_release_tab when done (idle leases expire ' +
-        'after 30 minutes).' +
+        `no tab are refused. Release it with chrome_release_tab when done (${idleNote}).` +
         (adopted
           ? ' This tab was adopted, so releasing or expiring the lease leaves it open ' +
             '(chrome_release_tab keep_tab:false closes it).'
@@ -707,9 +715,14 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
     const held = leases.findByTab(target, tabId);
     if (!held || held.owner === sessionKey) return null;
     const idleMinutes = Math.round((Date.now() - held.last_used) / 60_000);
+    const limitMinutes = getProfileIdleMinutes(target);
+    const limitText =
+      limitMinutes === null
+        ? 'idle auto-close is off for this profile'
+        : `an idle lease ends after ${limitMinutes} min`;
     return (
       `TabLeased: tab ${tabId} in profile "${target}" is leased by another agent session ` +
-      `(idle ${idleMinutes} min; an idle lease ends after ${LEASE_IDLE_MS / 60_000}). Nothing ` +
+      `(idle ${idleMinutes} min; ${limitText}). Nothing ` +
       'was sent. Work in a tab of your own: chrome_lease_tab.'
     );
   };
@@ -724,7 +737,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       );
     }
     leases.delete(id);
-    stopSweepWhenIdle();
+    scheduleBridgeSweep();
     // An adopted tab stays open unless the caller explicitly asks to close it.
     const keep = lease.adopted ? args.keep_tab !== false : args.keep_tab === true;
     const closeError = keep ? null : await closeLeaseTab(lease);
@@ -811,6 +824,8 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
 
       // 1. Check for Profile Management Admin Tools
       if (name === CORE_TOOL_NAMES.BRIDGE.LIST_PROFILES) {
+        const now = Date.now();
+        void sweepBridgeTabs(now);
         const defaultProfile = profileRegistry.getActiveProfile();
         const connected = profileRegistry.getConnectedProfiles();
         return {
@@ -825,7 +840,8 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
                   session_context: sessionSummary(),
                   server_default_profile: defaultProfile,
                   connected_profiles: connected,
-                  leases: leases.summary(Date.now(), sessionKey),
+                  leases: leases.summary(now, sessionKey),
+                  opened_tabs: bridgeTrackedTabs.summary(now, sessionKey),
                   routing_note: session
                     ? `This session is pinned to profile "${session.profile}"` +
                       (session.tabId !== null ? ` and tab ${session.tabId}` : '') +
@@ -860,6 +876,9 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
         const nextSessionTabId = normalizeTabId(args?.tabId);
         const foreignPin = foreignLeaseRefusal(nextSessionTabId, targetProfile);
         if (foreignPin) return routeError(foreignPin);
+        if (nextSessionTabId !== null) {
+          bridgeTrackedTabs.touch(targetProfile, nextSessionTabId, Date.now(), sessionKey);
+        }
         const profileChanged = session?.profile !== targetProfile;
         const nextTabId =
           nextSessionTabId !== null
@@ -921,7 +940,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
         });
       }
 
-      sweepLeases();
+      void sweepBridgeTabs();
       const routed = extractRoutedArgs(args);
       if (name === LEASE_TAB_TOOL) {
         // Awaited here so a rejection becomes a tool error, not a protocol error.
@@ -944,6 +963,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
         leaseProfile = applied.lease.profile;
       }
       const routingProfile = getRoutingProfile(leaseProfile ?? routed.profile);
+      const effectiveProfile = routingProfile ?? profileRegistry.getActiveProfile();
 
       // Watches live in the bridge, outside any one session; start reads its tabs
       // in the routed profile.
@@ -955,13 +975,16 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
             const foreign = foreignLeaseRefusal(tabId, routingProfile);
             if (foreign) return routeError(foreign);
           }
+          if (effectiveProfile) {
+            const now = Date.now();
+            for (const tabId of routed.args.tabIds) {
+              if (typeof tabId === 'number') {
+                bridgeTrackedTabs.touch(effectiveProfile, tabId, now, sessionKey);
+              }
+            }
+          }
         }
-        return await handleWatchToolCall(
-          watchManager,
-          name,
-          routed.args,
-          routingProfile ?? profileRegistry.getActiveProfile(),
-        );
+        return await handleWatchToolCall(watchManager, name, routed.args, effectiveProfile);
       }
 
       // Browser functions run here: registry files, the run log, and a window
@@ -1025,6 +1048,13 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
         const foreign = foreignLeaseRefusal(effectiveArgs?.tabId, routingProfile);
         if (foreign) return routeError(foreign);
       }
+      if (effectiveProfile && typeof effectiveArgs?.tabId === 'number') {
+        const usedAt = Date.now();
+        bridgeTrackedTabs.touch(effectiveProfile, effectiveArgs.tabId, usedAt, sessionKey);
+        if (leaseProfile === null) {
+          leases.touchByOwner(effectiveProfile, effectiveArgs.tabId, sessionKey, usedAt);
+        }
+      }
       // Unredacted output is the bridge's call, never the caller's: drop any
       // rawOutput here, whatever the tool. prepareAutoFileCall sets it again
       // only for chrome_javascript with an explicit out_file.
@@ -1079,6 +1109,30 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
         );
       }
 
+      const recordTabHygieneAfterCall = (result: CallToolResult | undefined) => {
+        if (!effectiveProfile) return;
+        const now = Date.now();
+        let changed = false;
+        for (const id of extractOpenedTabIds(name, result)) {
+          if (!leases.findByTab(effectiveProfile, id)) {
+            bridgeTrackedTabs.track(effectiveProfile, id, sessionKey, now);
+            changed = true;
+          }
+        }
+        if (name === CORE_TOOL_NAMES.BROWSER.NAVIGATE) {
+          const reused = extractNavigatedTabId(result);
+          if (reused !== null) {
+            bridgeTrackedTabs.touch(effectiveProfile, reused, now, sessionKey);
+          }
+        }
+        if (name === CORE_TOOL_NAMES.BROWSER.CLOSE_TABS) {
+          for (const id of extractClosedTabIds(result)) {
+            if (bridgeTrackedTabs.untrack(effectiveProfile, id)) changed = true;
+          }
+        }
+        if (changed) scheduleBridgeSweep(now);
+      };
+
       const response = await sendRequestToExtension(
         {
           name,
@@ -1089,6 +1143,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
         routingProfile,
       );
       if (response.status === 'success') {
+        recordTabHygieneAfterCall(response.data);
         if (prepared?.finish) {
           return await prepared.finish(response.data, {
             profile: routingProfile,
@@ -1143,5 +1198,12 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
   const handleToolCallWithCancel = (name: string, args: any, signal?: AbortSignal) =>
     raceAbort(handleToolCall(name, args, signal), signal).then(foldToolResult);
 
-  return { listTools, handleToolCall: handleToolCallWithCancel };
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    markSessionClosed(sessionKey);
+  };
+
+  return { listTools, handleToolCall: handleToolCallWithCancel, close };
 }

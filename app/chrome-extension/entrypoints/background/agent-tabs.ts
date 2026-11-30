@@ -113,11 +113,25 @@ export interface AgentTabInfo {
   /** Chrome's tab status: 'loading' or 'complete'. */
   status?: string;
   title?: string;
+  /** Whether this tab is active in its window. */
+  active?: boolean;
+  /** Whether its window currently has OS/browser focus. */
+  window_focused?: boolean;
   /** The wait ran out before the tab finished loading. */
   timed_out?: boolean;
 }
 
 const MAX_TAB_WAIT_MS = 120_000;
+
+async function isWindowFocused(windowId: number | undefined): Promise<boolean> {
+  if (typeof windowId !== 'number') return false;
+  try {
+    const win = await chrome.windows.get(windowId);
+    return Boolean(win?.focused);
+  } catch {
+    return false;
+  }
+}
 
 function describeTab(tabId: number, tab: chrome.tabs.Tab | null, timedOut = false): AgentTabInfo {
   if (!tab) return { exists: false, tabId };
@@ -129,6 +143,21 @@ function describeTab(tabId: number, tab: chrome.tabs.Tab | null, timedOut = fals
     status: tab.status,
     title: tab.title,
     ...(timedOut ? { timed_out: true } : {}),
+  };
+}
+
+async function describeTabWithFocus(
+  tabId: number,
+  tab: chrome.tabs.Tab | null,
+  timedOut = false,
+): Promise<AgentTabInfo> {
+  const info = describeTab(tabId, tab, timedOut);
+  if (!tab) return info;
+  const active = Boolean(tab.active);
+  return {
+    ...info,
+    active,
+    window_focused: active ? await isWindowFocused(tab.windowId) : false,
   };
 }
 
@@ -214,8 +243,11 @@ export async function agentTabInfo(args: {
   const tabId = args?.tabId;
   if (typeof tabId !== 'number') throw new Error('tabId must be a number.');
   const wait = waitMs(args?.wait_complete_ms, 0);
-  if (wait === 0) return describeTab(tabId, await getTabOrNull(tabId));
-  return waitTabComplete(tabId, wait);
+  if (wait === 0) return describeTabWithFocus(tabId, await getTabOrNull(tabId));
+  const waited = await waitTabComplete(tabId, wait);
+  return waited.exists
+    ? describeTabWithFocus(tabId, await getTabOrNull(tabId), waited.timed_out)
+    : waited;
 }
 
 /**
@@ -248,10 +280,21 @@ export async function navigateAgentTab(args: {
 
 /**
  * Close a tab. `gone` says whether it is really gone afterwards: a page with a
- * leave-page prompt can outlive the call.
+ * leave-page prompt can outlive the call. With `skipIfFocused`, an active tab
+ * in the focused window is left open and reported as `skipped: 'active_focused'`.
  */
-export async function closeAgentTab(tabId: unknown): Promise<{ closed: boolean; gone: boolean }> {
+export async function closeAgentTab(
+  tabId: unknown,
+  options?: { skipIfFocused?: boolean },
+): Promise<{ closed: boolean; gone: boolean; skipped?: 'active_focused' }> {
   if (typeof tabId !== 'number') throw new Error('tabId must be a number.');
+  if (options?.skipIfFocused === true) {
+    const tab = await getTabOrNull(tabId);
+    if (!tab) return { closed: false, gone: true };
+    if (tab.active && (await isWindowFocused(tab.windowId))) {
+      return { closed: false, gone: false, skipped: 'active_focused' };
+    }
+  }
   let closed: boolean;
   try {
     await chrome.tabs.remove(tabId);

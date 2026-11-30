@@ -5,6 +5,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { NativeMessageType } from '@mokuhub/mokutab-shared';
 import { ModuleSwitch } from '../mcp/module-switch';
+import { getProfileIdleMinutes, resetBridgeTabHygiene } from '../mcp/tab-hygiene';
 import { installModuleSync } from './module-sync';
 import { ProfileRegistry } from './profile-registry';
 
@@ -43,6 +44,7 @@ beforeEach(() => {
 
 afterEach(() => {
   undo();
+  resetBridgeTabHygiene();
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -211,5 +213,53 @@ describe('requests a module takes from the extension', () => {
       },
     });
     undoLocal();
+  });
+});
+
+describe('tab_hygiene_set over the extension connection', () => {
+  test('stores per-profile idle minutes (clamped 5..1440 or null) and rejects invalid payloads', async () => {
+    const socket = new FakeSocket();
+    registry.register('work', socket);
+
+    expect(getProfileIdleMinutes('work')).toBe(30);
+
+    socket.fromExtension({
+      type: NativeMessageType.TAB_HYGIENE_SET,
+      requestId: 'h1',
+      payload: { idle_close_minutes: 15 },
+    });
+    await flush();
+    expect(socket.sent.find((m) => m.responseToRequestId === 'h1')?.payload).toEqual({
+      status: 'success',
+      data: { idle_close_minutes: 15 },
+    });
+    expect(getProfileIdleMinutes('work')).toBe(15);
+
+    socket.fromExtension({
+      type: NativeMessageType.TAB_HYGIENE_SET,
+      requestId: 'h2',
+      payload: { idle_close_minutes: 1 },
+    });
+    await flush();
+    expect(getProfileIdleMinutes('work')).toBe(5);
+
+    socket.fromExtension({
+      type: NativeMessageType.TAB_HYGIENE_SET,
+      requestId: 'h3',
+      payload: { idle_close_minutes: null },
+    });
+    await flush();
+    expect(getProfileIdleMinutes('work')).toBeNull();
+
+    socket.fromExtension({
+      type: NativeMessageType.TAB_HYGIENE_SET,
+      requestId: 'h4',
+      payload: { idle_close_minutes: 'bad' },
+    });
+    await flush();
+    expect(socket.sent.find((m) => m.responseToRequestId === 'h4')?.payload).toMatchObject({
+      status: 'error',
+    });
+    expect(getProfileIdleMinutes('work')).toBeNull();
   });
 });

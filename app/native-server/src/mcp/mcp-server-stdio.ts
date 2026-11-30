@@ -28,6 +28,8 @@ const enabledModules = () =>
 
 let stdioMcpServer: Server | null = null;
 let mcpClient: Client | null = null;
+let mcpTransport: StreamableHTTPClientTransport | null = null;
+let closingUpstream: Promise<void> | null = null;
 
 // Read configuration from stdio-config.json
 const loadConfig = () => {
@@ -65,6 +67,11 @@ export const getStdioMcpServer = () => {
   // a change made in the popup reaches the stdio client as list_changed
   // within a poll interval.
   const server = stdioMcpServer;
+  const previousOnClose = server.onclose;
+  server.onclose = () => {
+    void closeUpstreamSession();
+    previousOnClose?.();
+  };
   moduleSwitch.onChange(() => {
     void server.sendToolListChanged().catch(() => {});
   });
@@ -73,6 +80,35 @@ export const getStdioMcpServer = () => {
     MODULE_SWITCH_POLL_MS,
   ).unref();
   return stdioMcpServer;
+};
+
+/** Tell the bridge the stdio session ended so leases and tracked tabs enter close grace. */
+export const closeUpstreamSession = (): Promise<void> => {
+  if (closingUpstream) return closingUpstream;
+  const transport = mcpTransport;
+  const client = mcpClient;
+  mcpTransport = null;
+  mcpClient = null;
+  if (!transport && !client) return Promise.resolve();
+
+  closingUpstream = Promise.race([
+    (async () => {
+      try {
+        await transport?.terminateSession();
+      } catch {
+        // Bridge may already be down or not support DELETE.
+      }
+      try {
+        await client?.close();
+      } catch {
+        // Ignore close errors during shutdown.
+      }
+    })(),
+    new Promise<void>((resolve) => setTimeout(resolve, 2000).unref()),
+  ]).finally(() => {
+    closingUpstream = null;
+  });
+  return closingUpstream;
 };
 
 export const ensureMcpClient = async () => {
@@ -87,11 +123,13 @@ export const ensureMcpClient = async () => {
     const config = loadConfig();
     mcpClient = new Client({ name: 'Mcp Chrome Proxy', version: '1.0.0' }, { capabilities: {} });
     const transport = new StreamableHTTPClientTransport(new URL(config.url), {});
+    mcpTransport = transport;
     await mcpClient.connect(transport);
     return mcpClient;
   } catch (error) {
-    mcpClient?.close();
+    mcpClient?.close().catch(() => {});
     mcpClient = null;
+    mcpTransport = null;
     console.error('Failed to connect to MCP server:', error);
   }
 };
@@ -148,6 +186,18 @@ const handleToolCall = async (name: string, args: any): Promise<CallToolResult> 
 };
 
 async function main() {
+  const shutdown = () => {
+    void closeUpstreamSession().finally(() => process.exit(0));
+  };
+  process.stdin.once('end', () => {
+    void closeUpstreamSession();
+  });
+  process.stdin.once('close', () => {
+    void closeUpstreamSession();
+  });
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+
   const transport = new StdioServerTransport();
   await getStdioMcpServer().connect(transport);
 }

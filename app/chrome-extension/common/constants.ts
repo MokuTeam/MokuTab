@@ -185,4 +185,6 @@ export const STORAGE_KEYS = {
   MODULES_STATE: 'modulesState',
   /** NetSuite transparent mode override in this profile (boolean; unset uses bridge transparent_default). */
   NS_TRANSPARENT: 'nsTransparent',
+  /** Idle minutes before closing agent-opened tabs in this profile (5 to 1440, or null for Off). */
+  TAB_IDLE_CLOSE_MINUTES: 'tabIdleCloseMinutes',
 } as const;

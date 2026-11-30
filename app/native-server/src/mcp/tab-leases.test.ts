@@ -4,10 +4,14 @@
  */
 
 import { afterEach, describe, expect, jest, test } from '@jest/globals';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { NativeMessageType, TOOL_SCHEMAS } from '@mokuhub/mokutab-shared';
+import { createMcpServer } from './mcp-server';
 import { createToolRouter, raceAbort } from './register-tools';
 import { profileRegistry } from '../server/profile-registry';
-import { bridgeLeases, withLeaseToolSchemas } from './tab-leases';
+import { SESSION_CLOSE_GRACE_MS, bridgeTrackedTabs, withLeaseToolSchemas } from './tab-leases';
+import { hasActiveSweepTimer, resetBridgeTabHygiene, setProfileIdleMinutes } from './tab-hygiene';
 
 const parse = (result: any): any => JSON.parse((result.content[0] as any).text);
 
@@ -44,9 +48,10 @@ function toolCalls(sendRequest: any) {
 
 describe('tab leases', () => {
   afterEach(() => {
+    jest.useRealTimers();
     jest.restoreAllMocks();
-    // The table is the bridge's, shared by every router: start each test empty.
-    bridgeLeases.clear();
+    // The tables and timer are the bridge's, shared by every router: start each test clean.
+    resetBridgeTabHygiene();
   });
 
   test('a lease routes to its profile and tab without activating it', async () => {
@@ -356,5 +361,436 @@ describe('tab leases', () => {
     const result = await pending;
     expect(result.isError).toBe(true);
     expect((result.content[0] as any).text).toContain('cancelled by the MCP client');
+  });
+});
+
+describe('tab hygiene', () => {
+  afterEach(() => {
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+    resetBridgeTabHygiene();
+  });
+
+  function mockHygieneExtension(opts?: {
+    tabInfo?: (profile: string, tabId: number) => any;
+    navigateResult?: (args: any) => any;
+    actionResult?: (name: string, args: any) => any;
+  }) {
+    jest.spyOn(profileRegistry, 'getConnectedProfiles').mockReturnValue(['personal', 'work']);
+    jest.spyOn(profileRegistry, 'getActiveProfile').mockReturnValue('personal');
+    let nextLeaseTab = 100;
+    return jest
+      .spyOn(profileRegistry, 'sendRequest')
+      .mockImplementation(async (profile: string, payload: any, type?: string) => {
+        if (type === NativeMessageType.AGENT_TAB_OPEN) {
+          return { status: 'success', data: { tabId: nextLeaseTab++, windowId: 5 } };
+        }
+        if (type === NativeMessageType.AGENT_TAB_INFO) {
+          return {
+            status: 'success',
+            data: opts?.tabInfo
+              ? opts.tabInfo(profile, payload.tabId)
+              : { exists: true, tabId: payload.tabId, active: false, window_focused: false },
+          };
+        }
+        if (type === NativeMessageType.AGENT_TAB_CLOSE) {
+          return { status: 'success', data: { closed: true, gone: true } };
+        }
+        if (payload?.name === 'get_windows_and_tabs') {
+          return {
+            status: 'success',
+            data: {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    windows: [
+                      {
+                        windowId: 1,
+                        tabs: [{ tabId: 201 }, { tabId: 202 }, { tabId: 301 }],
+                      },
+                    ],
+                  }),
+                },
+              ],
+            },
+          };
+        }
+        if (payload?.name === 'chrome_navigate' && opts?.navigateResult) {
+          return { status: 'success', data: opts.navigateResult(payload.args) };
+        }
+        if (opts?.actionResult) {
+          return { status: 'success', data: opts.actionResult(payload?.name, payload?.args) };
+        }
+        return { status: 'success', data: { content: [{ type: 'text', text: 'ok' }] } };
+      });
+  }
+
+  const closedTargets = (sendRequest: any) =>
+    sendRequest.mock.calls
+      .filter((c: any[]) => c[2] === NativeMessageType.AGENT_TAB_CLOSE)
+      .map((c: any[]) => ({ profile: c[0], tabId: c[1].tabId }));
+
+  test('tracks chrome_navigate new tab/window and settle new_tabs without triggering strict mode', async () => {
+    const sendRequest = mockHygieneExtension({
+      navigateResult: (args) => {
+        if (args.url === 'https://new-tab.example') {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  success: true,
+                  tabId: 201,
+                  windowId: 1,
+                  opened_new_tab: true,
+                }),
+              },
+            ],
+          };
+        }
+        if (args.url === 'https://new-win.example') {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  success: true,
+                  windowId: 9,
+                  tabId: 202,
+                  opened_new_tab: true,
+                  tabs: [{ tabId: 202, url: 'https://new-win.example' }],
+                }),
+              },
+            ],
+          };
+        }
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                success: true,
+                tabId: 99,
+                windowId: 1,
+                message: 'Activated existing tab',
+              }),
+            },
+          ],
+        };
+      },
+      actionResult: (name) => {
+        if (name === 'chrome_click_element') {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  success: true,
+                  page: {
+                    url: 'https://a.example',
+                    title: 'A',
+                    navigated: false,
+                    new_tabs: [{ tabId: 301, url: 'https://popup.example' }],
+                    settled_ms: 10,
+                  },
+                }),
+              },
+            ],
+          };
+        }
+        if (name === 'chrome_snapshot_click') {
+          return {
+            content: [
+              {
+                type: 'text',
+                text:
+                  'Clicked uid=1\n' +
+                  'page: https://a.example; opened tabs: 302 https://popup2.example (lease one with chrome_lease_tab adopt_tab_id)',
+              },
+            ],
+          };
+        }
+        return { content: [{ type: 'text', text: 'ok' }] };
+      },
+    });
+
+    const router = createToolRouter();
+
+    // Existing tab reuse is never tracked.
+    await router.handleToolCall('chrome_navigate', { url: 'https://existing.example' });
+    expect(bridgeTrackedTabs.size).toBe(0);
+
+    // New tab, new window, JSON new_tabs, and text page-report opened tabs are tracked.
+    await router.handleToolCall('chrome_navigate', { url: 'https://new-tab.example' });
+    await router.handleToolCall('chrome_navigate', {
+      url: 'https://new-win.example',
+      newWindow: true,
+    });
+    await router.handleToolCall('chrome_click_element', { tabId: 1, selector: '#x' });
+    await router.handleToolCall('chrome_snapshot_click', { tabId: 1, uid: 1 });
+
+    const listed = parse(await router.handleToolCall('chrome_list_profiles', {}));
+    expect(
+      listed.opened_tabs.map((t: any) => t.tabId).sort((a: number, b: number) => a - b),
+    ).toEqual([201, 202, 301, 302]);
+
+    // Strict targeting is NOT triggered by tracked tabs.
+    const tabless = await router.handleToolCall('chrome_read_page', {});
+    expect(tabless.isError).toBeFalsy();
+    expect(
+      sendRequest.mock.calls.some(
+        (c: any[]) => c[2] === NativeMessageType.CALL_TOOL && c[1]?.name === 'chrome_read_page',
+      ),
+    ).toBe(true);
+
+    // chrome_lease_tab also surfaces opened_tabs for this session.
+    const leased = parse(await router.handleToolCall('chrome_lease_tab', {}));
+    expect(leased.opened_tabs.map((t: any) => t.tabId)).toContain(201);
+  });
+
+  test('targeting a tracked tab refreshes last_used and delays idle close', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    jest.setSystemTime(1_000_000);
+    setProfileIdleMinutes('work', 5);
+    const sendRequest = mockHygieneExtension({
+      navigateResult: () => ({
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({ success: true, tabId: 201, windowId: 1, opened_new_tab: true }),
+          },
+        ],
+      }),
+    });
+
+    const router = createToolRouter();
+    await router.handleToolCall('chrome_navigate', {
+      profile: 'work',
+      url: 'https://new.example',
+    });
+
+    // Use at 4 minutes: refreshes last_used to t + 4m, so expiry moves to t + 9m.
+    await jest.advanceTimersByTimeAsync(4 * 60_000);
+    await router.handleToolCall('chrome_read_page', { profile: 'work', tabId: 201 });
+
+    await jest.advanceTimersByTimeAsync(2 * 60_000); // t + 6m (past original 5m)
+    expect(closedTargets(sendRequest)).toEqual([]);
+    expect(bridgeTrackedTabs.has('work', 201)).toBe(true);
+
+    await jest.advanceTimersByTimeAsync(3 * 60_000); // t + 9m (5m since last use)
+    expect(closedTargets(sendRequest)).toEqual([{ profile: 'work', tabId: 201 }]);
+    expect(bridgeTrackedTabs.size).toBe(0);
+    expect(hasActiveSweepTimer()).toBe(false);
+  });
+
+  test('idle close honours per-profile timeout and Off disables all auto-closing', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    jest.setSystemTime(2_000_000);
+    setProfileIdleMinutes('work', 5);
+    // personal stays at default 30 min.
+    const sendRequest = mockHygieneExtension({
+      navigateResult: (args) => ({
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              success: true,
+              tabId: args.url.includes('work') ? 201 : 202,
+              windowId: 1,
+              opened_new_tab: true,
+            }),
+          },
+        ],
+      }),
+    });
+
+    const router = createToolRouter();
+    await router.handleToolCall('chrome_navigate', {
+      profile: 'work',
+      url: 'https://work.example',
+    });
+    await router.handleToolCall('chrome_navigate', {
+      profile: 'personal',
+      url: 'https://personal.example',
+    });
+
+    await jest.advanceTimersByTimeAsync(5 * 60_000);
+    expect(closedTargets(sendRequest)).toEqual([{ profile: 'work', tabId: 201 }]);
+    expect(bridgeTrackedTabs.has('personal', 202)).toBe(true);
+
+    await jest.advanceTimersByTimeAsync(25 * 60_000);
+    expect(closedTargets(sendRequest)).toEqual([
+      { profile: 'work', tabId: 201 },
+      { profile: 'personal', tabId: 202 },
+    ]);
+
+    // Now test Off (null): neither idle timeout nor session close closes tabs on that profile.
+    setProfileIdleMinutes('work', null);
+    const workLease = parse(await router.handleToolCall('chrome_lease_tab', { profile: 'work' }));
+    expect(workLease.note).toContain('idle auto-close is off for this profile');
+    await router.handleToolCall('chrome_navigate', {
+      profile: 'work',
+      url: 'https://work.example',
+    });
+
+    router.close();
+    await jest.advanceTimersByTimeAsync(60 * 60_000);
+    // Still only the 2 earlier closes; nothing closed after setting Off.
+    expect(closedTargets(sendRequest)).toHaveLength(2);
+    expect(hasActiveSweepTimer()).toBe(false);
+  });
+
+  test('skips active focused tab and gone tab, closes active tab in unfocused window', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    jest.setSystemTime(3_000_000);
+    setProfileIdleMinutes('work', 5);
+    const sendRequest = mockHygieneExtension({
+      tabInfo: (_profile, tabId) => {
+        if (tabId === 201) return { exists: true, tabId, active: true, window_focused: true };
+        if (tabId === 202) return { exists: false, tabId };
+        return { exists: true, tabId, active: true, window_focused: false };
+      },
+      navigateResult: (args) => ({
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              success: true,
+              tabId: args.url.includes('1') ? 201 : args.url.includes('2') ? 202 : 301,
+              windowId: 1,
+              opened_new_tab: true,
+            }),
+          },
+        ],
+      }),
+    });
+
+    const router = createToolRouter();
+    await router.handleToolCall('chrome_navigate', { profile: 'work', url: 'https://1.example' });
+    await router.handleToolCall('chrome_navigate', { profile: 'work', url: 'https://2.example' });
+    await router.handleToolCall('chrome_navigate', { profile: 'work', url: 'https://3.example' });
+
+    await jest.advanceTimersByTimeAsync(5 * 60_000);
+    // Only tab 301 (unfocused window) is closed; 201 (active focused) and 202 (gone) are forgotten.
+    expect(closedTargets(sendRequest)).toEqual([{ profile: 'work', tabId: 301 }]);
+    expect(bridgeTrackedTabs.size).toBe(0);
+  });
+
+  test('adopt_tab_id moves a tracked tab out of tracking and never auto-closes it', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    jest.setSystemTime(4_000_000);
+    setProfileIdleMinutes('work', 5);
+    const sendRequest = mockHygieneExtension({
+      navigateResult: () => ({
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({ success: true, tabId: 201, windowId: 1, opened_new_tab: true }),
+          },
+        ],
+      }),
+    });
+
+    const router = createToolRouter();
+    await router.handleToolCall('chrome_navigate', { profile: 'work', url: 'https://1.example' });
+    expect(bridgeTrackedTabs.has('work', 201)).toBe(true);
+
+    const adopted = parse(
+      await router.handleToolCall('chrome_lease_tab', { profile: 'work', adopt_tab_id: 201 }),
+    );
+    expect(adopted.adopted).toBe(true);
+    expect(bridgeTrackedTabs.has('work', 201)).toBe(false);
+
+    const listed = parse(await router.handleToolCall('chrome_list_profiles', {}));
+    expect(listed.opened_tabs).toEqual([]);
+    expect(listed.leases).toHaveLength(1);
+
+    await jest.advanceTimersByTimeAsync(10 * 60_000);
+    expect(closedTargets(sendRequest)).toEqual([]);
+  });
+
+  test('session close closes leases and tracked tabs after grace unless reused during grace', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    jest.setSystemTime(5_000_000);
+    const sendRequest = mockHygieneExtension({
+      navigateResult: (args) => ({
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              success: true,
+              tabId: args.url.includes('keep') ? 202 : 201,
+              windowId: 1,
+              opened_new_tab: true,
+            }),
+          },
+        ],
+      }),
+    });
+
+    // Exercise real MCP server.onclose wiring through InMemoryTransport.
+    const server = createMcpServer();
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'hygiene-test', version: '0.0.0' }, { capabilities: {} });
+    await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
+
+    await client.callTool({
+      name: 'chrome_navigate',
+      arguments: { profile: 'work', url: 'https://tracked.example' },
+    });
+    await client.callTool({
+      name: 'chrome_navigate',
+      arguments: { profile: 'work', url: 'https://tracked-keep.example' },
+    });
+    const lease1 = parse(
+      (await client.callTool({ name: 'chrome_lease_tab', arguments: { profile: 'work' } })) as any,
+    );
+    const lease2 = parse(
+      (await client.callTool({ name: 'chrome_lease_tab', arguments: { profile: 'work' } })) as any,
+    );
+    await client.callTool({
+      name: 'chrome_lease_tab',
+      arguments: { profile: 'work', adopt_tab_id: 301 },
+    });
+
+    await client.close();
+
+    // During the 2-minute grace, nothing is closed yet.
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(closedTargets(sendRequest)).toEqual([]);
+
+    // Reconnected client passes lease2 token and targets tracked tab 202 during grace:
+    // both leave grace and stay alive.
+    const reconnected = createToolRouter();
+    await reconnected.handleToolCall('chrome_read_page', { lease: lease2.lease });
+    await reconnected.handleToolCall('chrome_read_page', { profile: 'work', tabId: 202 });
+
+    // Advance past the original 2-minute grace: lease1 and tracked tab 201 close;
+    // adopted 301 is forgotten without closing; reclaimed lease2 and tab 202 stay alive.
+    await jest.advanceTimersByTimeAsync(SESSION_CLOSE_GRACE_MS);
+    expect(closedTargets(sendRequest)).toEqual([
+      { profile: 'work', tabId: lease1.tabId },
+      { profile: 'work', tabId: 201 },
+    ]);
+    const listed = parse(await reconnected.handleToolCall('chrome_list_profiles', {}));
+    expect(listed.leases.map((l: any) => l.tabId)).toEqual([lease2.tabId]);
+    expect(listed.opened_tabs.map((t: any) => t.tabId)).toEqual([202]);
+  });
+
+  test('lease note and TabLeased refusal show the profile configured timeout', async () => {
+    setProfileIdleMinutes('work', 12);
+    mockHygieneExtension();
+    const holder = createToolRouter();
+    const other = createToolRouter();
+
+    const lease = parse(await holder.handleToolCall('chrome_lease_tab', { profile: 'work' }));
+    expect(lease.note).toContain('12 minutes');
+
+    const refused = parse(
+      await other.handleToolCall('chrome_read_page', { profile: 'work', tabId: lease.tabId }),
+    );
+    expect(refused.error.code).toBe('TabLeased');
+    expect(refused.error.message).toContain('after 12 min');
   });
 });
