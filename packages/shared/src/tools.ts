@@ -786,11 +786,19 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
   {
     name: CORE_TOOL_NAMES.BROWSER.FN_RUN,
     description:
-      'Run a saved browser function in a background window of its own (it never touches other tabs; the window closes when the run ends). Returns {status, result | preview | needs | error, trace}. status: ok; preview (write/send without confirm: stopped before its first commit step, nothing changed, window kept 10 min: show the preview to your user, then call again with run_id and confirm:true to commit exactly that); paused (pass the named params with run_id); failed (nothing committed); unknown (a commit step failed or timed out: it MAY have landed; check with verify_hint before anything else, never just rerun). A write may also run in one call with confirm:true; a send always needs the preview first. A failure names the step: fix the definition with chrome_fn_save.',
+      'Run a saved browser function in a background window of its own (it never touches other tabs; the window closes when the run ends). Pass definition instead of name to run an unsaved inline flow with the same validation and write gate. Returns {status, result | preview | needs | error, trace}. status: ok; preview (write/send without confirm: stopped before its first commit step, nothing changed, window kept 10 min: show the preview to your user, then call again with run_id and confirm:true to commit exactly that); paused (pass the named params with run_id); failed (nothing committed); unknown (a commit step failed or timed out: it MAY have landed; check with verify_hint before anything else, never just rerun). A write may also run in one call with confirm:true; a send always needs the preview first. A failure names the step: fix the definition with chrome_fn_save.',
     inputSchema: {
       type: 'object',
       properties: {
-        name: { type: 'string', description: 'Function to run. Not needed with run_id.' },
+        name: {
+          type: 'string',
+          description: 'Saved function to run (alternative to definition). Not needed with run_id.',
+        },
+        definition: {
+          type: 'object',
+          description:
+            'Inline definition to run without saving (same shape as chrome_fn_save; pass name or definition, not both).',
+        },
         params: {
           type: 'object',
           description: 'Values for the function params (see chrome_fn_get).',

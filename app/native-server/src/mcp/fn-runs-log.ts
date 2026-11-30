@@ -36,6 +36,8 @@ export interface FnRunRecord {
   run_id: string;
   fn: string;
   version: number;
+  /** True when run from an inline definition rather than a saved registry entry. */
+  inline?: boolean;
   kind: string;
   phase: FnRunPhase;
   status: FnRunStatus;
@@ -108,7 +110,7 @@ export class FnRunsLog {
   append(record: FnRunRecord): string | null {
     fs.mkdirSync(this.dir, { recursive: true });
     fs.appendFileSync(monthFile(this.dir, new Date(record.ts)), `${JSON.stringify(record)}\n`);
-    if (record.phase === 'commit_start') return null;
+    if (record.phase === 'commit_start' || record.inline) return null;
     try {
       this.updateState(record);
       return null;
