@@ -19,6 +19,11 @@
       <span>{{ getMessage('nsSessionsUnreachable') }}</span>
     </div>
 
+    <div v-else-if="status === 'excluded'" class="card quiet-state">
+      <span class="quiet-dot" aria-hidden="true"></span>
+      <span>{{ getMessage('nsSessionsProfileExcluded') }}</span>
+    </div>
+
     <div v-else-if="entries.length === 0" class="card quiet-state">
       <span>{{ getMessage('nsSessionsEmpty') }}</span>
     </div>
@@ -77,6 +82,19 @@
         </span>
       </button>
     </div>
+
+    <div v-if="status !== 'excluded'" class="card ns-toggle-row">
+      <span class="ns-toggle-label">{{ getMessage('nsAutoShareLabel') }}</span>
+      <button
+        type="button"
+        role="switch"
+        class="switch"
+        :class="{ on: transparentEnabled }"
+        :aria-checked="transparentEnabled"
+        :aria-label="getMessage('nsAutoShareLabel')"
+        @click="emit('toggleTransparent')"
+      ></button>
+    </div>
   </section>
 </template>
 
@@ -85,7 +103,7 @@
  * Active NetSuite sessions list inside the popup.
  *
  * Author: Roman Chikalenko
- * Version: 1.0.0
+ * Version: 1.1.0
  */
 import { getMessage } from '@/utils/i18n';
 import {
@@ -98,16 +116,19 @@ import {
 
 defineProps<{
   entries: NsSessionEntry[];
-  status: 'loading' | 'ready' | 'unreachable';
+  status: 'loading' | 'ready' | 'unreachable' | 'excluded';
   nowMs: number;
   /** sessionKey of the row being opened. */
   openingKey: string | null;
   /** Error text per sessionKey. */
   rowErrors: Record<string, string>;
+  /** Effective transparent sharing state for this profile. */
+  transparentEnabled: boolean;
 }>();
 
 const emit = defineEmits<{
   open: [entry: NsSessionEntry];
+  toggleTransparent: [];
 }>();
 </script>
 
@@ -309,6 +330,51 @@ const emit = defineEmits<{
   color: var(--red);
   line-height: 1.35;
   overflow-wrap: anywhere;
+}
+
+.ns-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 11px;
+}
+
+.ns-toggle-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--label);
+}
+
+.switch {
+  position: relative;
+  width: 32px;
+  height: 18px;
+  border-radius: var(--r-pill);
+  background: var(--border-strong);
+  flex: none;
+  transition: background 140ms ease;
+}
+
+.switch::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: var(--r-pill);
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+  transition: transform 140ms ease;
+}
+
+.switch.on {
+  background: var(--accent);
+}
+
+.switch.on::after {
+  transform: translateX(14px);
 }
 
 .mini-spinner {

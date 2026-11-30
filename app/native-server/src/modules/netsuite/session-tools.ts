@@ -14,6 +14,7 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { NETSUITE_TOOL_NAMES } from '@mokuhub/mokutab-shared';
 import { scrubSecrets, type VaultUri } from '../../mcp/fn-vault';
 import { fingerprint, normalizeAccount, type NsAccount } from './account';
+import { DEFAULT_NS_POLICY, isAccountAllowed, isProfileAllowed, type NsPolicy } from './config';
 import type { ExpectedUsers } from './expected-users';
 import type { NsStoreClient, StoreAnswer } from './store-client';
 
@@ -73,6 +74,7 @@ export interface TabIdentity {
 export interface NsDeps {
   store: NsStoreClient;
   users: ExpectedUsers;
+  config?: () => NsPolicy;
   readCookies(profile: string, host: string): Promise<NsCookie[]>;
   writeCookies(profile: string, host: string, cookies: NsCookie[]): Promise<number>;
   tabIdentity(profile: string, host: string): Promise<TabIdentity | null>;
@@ -198,6 +200,10 @@ export class NsSessionTools {
 
   constructor(private readonly deps: NsDeps) {}
 
+  private policy(): NsPolicy {
+    return this.deps.config ? this.deps.config() : DEFAULT_NS_POLICY;
+  }
+
   owns(name: string): boolean {
     return (Object.values(T) as string[]).includes(name);
   }
@@ -225,12 +231,29 @@ export class NsSessionTools {
       throw new ToolRefusal('UnknownTool', `${name} is not a NetSuite session tool`);
     }
     const account = this.account(args, name !== T.STATUS);
+    const policy = this.policy();
+    const targetProfile = this.softProfile(profile);
+    if (targetProfile && !isProfileAllowed(policy, targetProfile)) {
+      return {
+        state: 'profile_excluded',
+        profile: targetProfile,
+        ...(account ? { account: account.account } : {}),
+        note: `profile "${targetProfile}" is excluded by netsuite config.`,
+      };
+    }
+    if (account && !isAccountAllowed(policy, account.account)) {
+      return {
+        state: 'account_excluded',
+        account: account.account,
+        note: `account ${account.account} is excluded by netsuite config.`,
+      };
+    }
     // No store: answer at once, before any vault read, cookie read or tab script.
     const early = noStoreResult(this.deps.store.precheck(), account?.account);
     if (early) return early;
     switch (name) {
       case T.STATUS:
-        return this.status(account, this.softProfile(profile));
+        return this.status(account, targetProfile);
       case T.ENSURE:
         return this.ensure(account!, args, this.profile(profile), secrets);
       case T.PUBLISH:
@@ -353,6 +376,22 @@ export class NsSessionTools {
   }
 
   async status(account: NsAccount | null, profile: string | null = null): Promise<Json> {
+    const policy = this.policy();
+    if (profile && !isProfileAllowed(policy, profile)) {
+      return {
+        state: 'profile_excluded',
+        profile,
+        ...(account ? { account: account.account } : {}),
+        note: `profile "${profile}" is excluded by netsuite config.`,
+      };
+    }
+    if (account && !isAccountAllowed(policy, account.account)) {
+      return {
+        state: 'account_excluded',
+        account: account.account,
+        note: `account ${account.account} is excluded by netsuite config.`,
+      };
+    }
     const answer = await this.deps.store.request('GET', '/list', {
       query: { account: account?.account },
     });
@@ -362,22 +401,29 @@ export class NsSessionTools {
       throw new ToolRefusal(answer.code, `the store refused the list (${answer.status})`);
     }
     const listed = bodyOf(answer)?.entries;
-    const entries = Array.isArray(listed) ? listed.map(metadataOnly) : [];
+    const entries = Array.isArray(listed)
+      ? listed
+          .map(metadataOnly)
+          .filter((e) => isAccountAllowed(policy, e?.account ?? account?.account))
+      : [];
     // Which user this profile takes for each account (names only): the
     // transparent import follows it, so it is shown, never silent.
     const expected = profile ? this.deps.users.all(profile) : null;
+    const filteredExpected = expected
+      ? Object.fromEntries(
+          Object.entries(expected).filter(
+            ([acct]) => isAccountAllowed(policy, acct) && (!account || acct === account.account),
+          ),
+        )
+      : null;
     return {
       state: 'ok',
       ...(account ? { account: account.account } : {}),
       entries,
-      ...(profile && expected
+      ...(profile && filteredExpected
         ? {
             profile,
-            expected_users: account
-              ? Object.fromEntries(
-                  Object.entries(expected).filter(([acct]) => acct === account.account),
-                )
-              : expected,
+            expected_users: filteredExpected,
           }
         : {}),
     };
@@ -385,10 +431,14 @@ export class NsSessionTools {
 
   // The popup's NetSuite sessions section (metadata only). Every failure is
   // a short code the popup maps to its own text: store_unreachable,
-  // other_user, could_not_check, open_failed.
+  // other_user, could_not_check, open_failed, profile_excluded, account_excluded.
 
   /** The store's live and dying entries, as the popup lists them. */
-  async popupList(): Promise<Json> {
+  async popupList(profile?: string): Promise<Json> {
+    const policy = this.policy();
+    if (profile && !isProfileAllowed(policy, profile)) {
+      return { ok: false, code: 'profile_excluded' };
+    }
     let result: Json;
     try {
       result = await this.status(null);
@@ -401,7 +451,10 @@ export class NsSessionTools {
       return Number.isFinite(ms) && ms > 0 ? ms : null;
     };
     const entries = (result.entries as Json[])
-      .filter((e) => e?.state === 'live' || e?.state === 'dying')
+      .filter(
+        (e) =>
+          (e?.state === 'live' || e?.state === 'dying') && isAccountAllowed(policy, e?.account),
+      )
       .map((e) => ({
         account: e.account,
         user: typeof e.user === 'string' ? e.user : null,
@@ -431,8 +484,11 @@ export class NsSessionTools {
    * tell, changes nothing. Answers the URL the extension opens, never a value.
    */
   async popupOpen(payload: Json, profile: string): Promise<Json> {
+    const policy = this.policy();
+    if (!isProfileAllowed(policy, profile)) return { ok: false, code: 'profile_excluded' };
     const account = normalizeAccount(String(payload?.account ?? ''));
     if (!account) return { ok: false, code: 'open_failed' };
+    if (!isAccountAllowed(policy, account.account)) return { ok: false, code: 'account_excluded' };
     const wanted =
       typeof payload?.user === 'string' && payload.user.trim()
         ? payload.user.trim().toLowerCase()
@@ -498,8 +554,20 @@ export class NsSessionTools {
     return noStoreResult(this.deps.store.precheck()) === null;
   }
 
+  private isExcluded(
+    account: NsAccount,
+    profile: string,
+  ): 'profile_excluded' | 'account_excluded' | null {
+    const policy = this.policy();
+    if (!isProfileAllowed(policy, profile)) return 'profile_excluded';
+    if (!isAccountAllowed(policy, account.account)) return 'account_excluded';
+    return null;
+  }
+
   /** The profile's session changed: publish it; login_at only right after a login. */
   async publishChanged(account: NsAccount, profile: string, afterLogin: boolean): Promise<Json> {
+    const excluded = this.isExcluded(account, profile);
+    if (excluded) return { state: excluded, account: account.account };
     const secrets: string[] = [];
     try {
       return await this.publish(
@@ -518,6 +586,8 @@ export class NsSessionTools {
 
   /** Ensure for the profile's expected user (or the only live one): what a login landing runs. */
   async ensureExpected(account: NsAccount, profile: string): Promise<Json> {
+    const excluded = this.isExcluded(account, profile);
+    if (excluded) return { state: excluded, account: account.account };
     const secrets: string[] = [];
     const remembered = this.deps.users.get(profile, account.account);
     try {
@@ -543,6 +613,7 @@ export class NsSessionTools {
    * this profile remembers it. True when it published.
    */
   async completeUser(account: NsAccount, profile: string): Promise<boolean> {
+    if (this.isExcluded(account, profile)) return false;
     const key = `${profile}|${account.host}`;
     const pending = this.userless.get(key);
     if (!pending) return false;
@@ -559,6 +630,7 @@ export class NsSessionTools {
 
   /** Whether the profile's session for the host is logged in (alive, dead or unknown). */
   async probe(account: NsAccount, profile: string): Promise<'alive' | 'dead' | 'unknown'> {
+    if (this.isExcluded(account, profile)) return 'unknown';
     try {
       return await this.deps.sessionState(profile, account.host);
     } catch {
@@ -571,6 +643,7 @@ export class NsSessionTools {
    * {user, fp, origin}. Empty when the store cannot be asked.
    */
   async liveEntries(account: NsAccount, profile: string): Promise<Json[]> {
+    if (this.isExcluded(account, profile)) return [];
     const answer = await this.deps.store.request('GET', '/list', {
       query: { account: account.account },
       profile,
@@ -598,6 +671,7 @@ export class NsSessionTools {
    * would take turns). With user null, any live entry of the account counts.
    */
   async liveElsewhere(account: NsAccount, profile: string): Promise<boolean> {
+    if (this.isExcluded(account, profile)) return false;
     const identity = await this.deps.tabIdentity(profile, account.host).catch(() => null);
     const user = identity?.user ? identity.user.trim().toLowerCase() : null;
     const answer = await this.deps.store.request('GET', '/list', {
@@ -616,6 +690,7 @@ export class NsSessionTools {
 
   /** The fingerprint of the profile's session cookie for the account, or null. */
   async localFingerprint(account: NsAccount, profile: string): Promise<string | null> {
+    if (this.isExcluded(account, profile)) return null;
     const cookies = await this.deps.readCookies(profile, account.host);
     const session = sessionCookie(cookies, account.host);
     return session && typeof session.value === 'string' ? fingerprint(session.value) : null;
@@ -628,6 +703,7 @@ export class NsSessionTools {
     reason: 'login_redirect' | 'import_bounced' | 'switch' | 'logout' | 'expired',
     profile: string,
   ): Promise<boolean> {
+    if (this.isExcluded(account, profile)) return false;
     const answer = await this.deps.store.request('POST', '/dead', {
       body: {
         account: account.account,
@@ -642,6 +718,7 @@ export class NsSessionTools {
 
   /** POST /touch for the profile's session: matched true/false, or null without a session. */
   async touch(account: NsAccount, profile: string): Promise<boolean | null> {
+    if (this.isExcluded(account, profile)) return null;
     const fp = await this.localFingerprint(account, profile);
     if (!fp) return null;
     const answer = await this.deps.store.request('POST', '/touch', {

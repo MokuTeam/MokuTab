@@ -15,7 +15,7 @@
 import { NativeMessageType } from '@mokuhub/mokutab-shared';
 import { STORAGE_KEYS } from '@/common/constants';
 import { askBridge, onBridgeReady } from '../../bridge-channel';
-import { moduleExplicitlyOn } from '../../extension-module';
+import { moduleExplicitlyOn, moduleSetting } from '../../extension-module';
 import { ACCOUNT_HOST, ownWriteRecent } from './cookies';
 
 export const CHANGE_DEBOUNCE_MS = 1_000;
@@ -45,6 +45,8 @@ const LOGOUT_PATH = /nllogoutnoback\.jsp$|\/logout\.nl$|customerlogout/i;
 export interface NsWatchEnv {
   /** The netsuite module is on (the bridge said so) and this profile did not switch it off. */
   enabled(): Promise<boolean>;
+  /** True when this profile explicitly opted in via nsTransparent: true. */
+  explicitOverride?(): Promise<boolean>;
   ask(type: string, payload: Record<string, unknown>, timeoutMs?: number): Promise<any>;
   navigate(tabId: number, url: string): Promise<void>;
   /** The tab's current URL (null when it is gone). */
@@ -124,6 +126,13 @@ export class NsWatcher {
     });
   }
 
+  private async withOverride(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if ((await this.env.explicitOverride?.()) === true) {
+      return { ...payload, transparent_override: true };
+    }
+    return payload;
+  }
+
   /**
    * Deliver a session change. When it cannot be delivered (no bridge, a
    * closed socket, the module state not pushed yet after a reconnect) it is
@@ -143,7 +152,7 @@ export class NsWatcher {
     try {
       answer = await this.env.ask(
         NativeMessageType.NS_SESSION_CHANGED,
-        { host, after_login: afterLogin },
+        await this.withOverride({ host, after_login: afterLogin }),
         CHANGE_TIMEOUT_MS,
       );
       delivered = true;
@@ -314,7 +323,7 @@ export class NsWatcher {
   private async send(type: string, payload: Record<string, unknown>, timeoutMs?: number) {
     if (!(await this.env.enabled())) return null;
     try {
-      return await this.env.ask(type, payload, timeoutMs);
+      return await this.env.ask(type, await this.withOverride(payload), timeoutMs);
     } catch {
       // No bridge, an older bridge or the module off there: the page works as without the store.
       return null;
@@ -469,9 +478,25 @@ export async function nsTransparentEnabled(): Promise<boolean> {
   if (!(await moduleExplicitlyOn('netsuite'))) return false;
   try {
     const stored = await chrome.storage.local.get([STORAGE_KEYS.NS_TRANSPARENT]);
-    return stored?.[STORAGE_KEYS.NS_TRANSPARENT] !== false;
+    const override = stored?.[STORAGE_KEYS.NS_TRANSPARENT];
+    if (typeof override === 'boolean') return override;
+  } catch {
+    /* fall through to bridge default */
+  }
+  try {
+    return (await moduleSetting('netsuite', 'transparent_default')) !== false;
   } catch {
     return true;
+  }
+}
+
+/** True only when this profile explicitly opted into transparent mode (nsTransparent: true). */
+export async function nsTransparentExplicitOn(): Promise<boolean> {
+  try {
+    const stored = await chrome.storage.local.get([STORAGE_KEYS.NS_TRANSPARENT]);
+    return stored?.[STORAGE_KEYS.NS_TRANSPARENT] === true;
+  } catch {
+    return false;
   }
 }
 
@@ -483,6 +508,7 @@ export function startNsTransparent(): void {
   started = true;
   const watcher = new NsWatcher({
     enabled: nsTransparentEnabled,
+    explicitOverride: nsTransparentExplicitOn,
     ask: (type, payload, timeoutMs) => askBridge(type, payload, timeoutMs),
     navigate: async (tabId, url) => {
       await chrome.tabs.update(tabId, { url });

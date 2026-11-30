@@ -12,6 +12,7 @@ import type { ToolResult } from '@/common/tool-handler';
 import { STORAGE_KEYS } from '@/common/constants';
 import {
   isModuleOn,
+  moduleSettingsOf,
   moduleStatesOf,
   readStoredModulesState,
   type ModuleStates,
@@ -57,6 +58,7 @@ export interface ExtensionModule {
 }
 
 let cache: ModuleStates | null = null;
+let settingsCache: Record<string, Record<string, unknown>> | null = null;
 let loading: Promise<void> | null = null;
 
 /** Load the last pushed state once per service worker life. */
@@ -66,9 +68,16 @@ export function loadModuleStates(): Promise<void> {
     loading = readStoredModulesState().then((stored) => {
       // A push that arrived while this read was pending wins.
       if (!cache) cache = moduleStatesOf(stored);
+      if (!settingsCache) settingsCache = moduleSettingsOf(stored);
     });
   }
   return loading;
+}
+
+/** A single read-only setting pushed by the bridge for a module, or undefined. */
+export async function moduleSetting(id: string, key: string): Promise<unknown> {
+  await loadModuleStates();
+  return settingsCache?.[id]?.[key];
 }
 
 /**
@@ -95,6 +104,7 @@ export async function moduleEnabled(id: string): Promise<boolean> {
 export async function applyBridgeModulesState(payload: unknown): Promise<StoredModulesState> {
   const modules = Array.isArray((payload as any)?.modules) ? (payload as any).modules : [];
   cache = moduleStatesOf({ modules });
+  settingsCache = moduleSettingsOf({ modules });
   const stored: StoredModulesState = { modules, received_at: Date.now() };
   try {
     await chrome.storage.local.set({ [STORAGE_KEYS.MODULES_STATE]: stored });
@@ -113,6 +123,7 @@ export async function applyBridgeModulesState(payload: unknown): Promise<StoredM
  */
 export async function clearModuleStates(): Promise<void> {
   cache = {};
+  settingsCache = {};
   try {
     await chrome.storage.local.remove(STORAGE_KEYS.MODULES_STATE);
   } catch {
@@ -123,5 +134,6 @@ export async function clearModuleStates(): Promise<void> {
 /** Test seam: forget the cached state. */
 export function resetModuleStateCache(): void {
   cache = null;
+  settingsCache = null;
   loading = null;
 }

@@ -5,12 +5,13 @@
 
 import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
 import { STORAGE_KEYS } from '@/common/constants';
-import { moduleStatesOf } from '@/common/module-state';
+import { moduleSettingsOf, moduleStatesOf } from '@/common/module-state';
 import {
   applyBridgeModulesState,
   clearModuleStates,
   moduleEnabled,
   moduleExplicitlyOn,
+  moduleSetting,
   resetModuleStateCache,
 } from '@/entrypoints/background/extension-module';
 import { gateWorkatoContent } from '@/entrypoints/background/modules/workato/content-gate';
@@ -106,6 +107,27 @@ describe('the state the background keeps', () => {
   test('malformed entries are ignored, so the module stays on', () => {
     expect(moduleStatesOf({ modules: [{ id: 'workato', enabled: 'no' }, null] })).toEqual({});
     expect(moduleStatesOf(null)).toEqual({});
+  });
+
+  test('module settings are stored, read by moduleSetting, and cleared on clearModuleStates', async () => {
+    expect(await moduleSetting('netsuite', 'transparent_default')).toBeUndefined();
+    await applyBridgeModulesState({
+      modules: [
+        {
+          id: 'netsuite',
+          title: 'NetSuite',
+          enabled: true,
+          settings: { transparent_default: false },
+        },
+      ],
+    });
+    expect(await moduleSetting('netsuite', 'transparent_default')).toBe(false);
+    expect(moduleSettingsOf(stored[STORAGE_KEYS.MODULES_STATE])).toEqual({
+      netsuite: { transparent_default: false },
+    });
+
+    await clearModuleStates();
+    expect(await moduleSetting('netsuite', 'transparent_default')).toBeUndefined();
   });
 });
 

@@ -56,6 +56,10 @@ const fallbackMessages: Record<string, string> = {
   nsErrorOtherUser:
     'This profile is logged in to the account as another user. Log out there first.',
   nsErrorCouldNotCheck: 'Could not check the open session. Nothing was changed.',
+  nsAutoShareLabel: 'Share sessions automatically',
+  nsSessionsProfileExcluded: 'Excluded for this profile',
+  nsErrorProfileExcluded: 'This profile is excluded by config',
+  nsErrorAccountExcluded: 'This account is excluded by config',
   guideLinkLabel: 'Guide',
   guideLinkTitle: 'View installation guide',
   docsLinkLabel: 'Docs',

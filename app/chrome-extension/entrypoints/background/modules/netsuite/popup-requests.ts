@@ -31,13 +31,17 @@ export type NsPopupCode =
   | 'store_unreachable'
   | 'other_user'
   | 'could_not_check'
-  | 'open_failed';
+  | 'open_failed'
+  | 'profile_excluded'
+  | 'account_excluded';
 const CODES = new Set<string>([
   'module_off',
   'store_unreachable',
   'other_user',
   'could_not_check',
   'open_failed',
+  'profile_excluded',
+  'account_excluded',
 ]);
 
 export interface NsPopupEnv {

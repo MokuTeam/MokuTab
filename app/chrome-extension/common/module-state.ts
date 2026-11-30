@@ -19,6 +19,7 @@ export interface StoredModuleState {
   id: string;
   title: string;
   enabled: boolean;
+  settings?: Record<string, unknown>;
 }
 
 export interface StoredModulesState {
@@ -47,6 +48,25 @@ export function moduleStatesOf(raw: unknown): ModuleStates {
 
 export function isModuleOn(states: ModuleStates, id: string): boolean {
   return states[id] ?? DEFAULT_ENABLED;
+}
+
+/** The id -> settings map of a stored (or pushed) state; anything malformed is skipped. */
+export function moduleSettingsOf(raw: unknown): Record<string, Record<string, unknown>> {
+  const out: Record<string, Record<string, unknown>> = {};
+  const modules = (raw as { modules?: unknown } | null)?.modules;
+  if (!Array.isArray(modules)) return out;
+  for (const entry of modules) {
+    if (
+      entry &&
+      typeof entry.id === 'string' &&
+      entry.settings &&
+      typeof entry.settings === 'object' &&
+      !Array.isArray(entry.settings)
+    ) {
+      out[entry.id] = entry.settings as Record<string, unknown>;
+    }
+  }
+  return out;
 }
 
 export async function readStoredModulesState(): Promise<StoredModulesState | null> {

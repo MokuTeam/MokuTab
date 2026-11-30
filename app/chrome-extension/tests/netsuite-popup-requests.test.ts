@@ -136,6 +136,8 @@ describe('popup NetSuite sessions requests', () => {
     for (const [code, expected] of [
       ['other_user', 'other_user'],
       ['could_not_check', 'could_not_check'],
+      ['profile_excluded', 'profile_excluded'],
+      ['account_excluded', 'account_excluded'],
       ['something_else', 'open_failed'],
     ]) {
       const h = env({ answer: () => ({ ok: false, code }) });

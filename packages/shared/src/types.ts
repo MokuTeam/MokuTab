@@ -58,6 +58,8 @@ export interface ModuleStateEntry {
   id: string;
   title: string;
   enabled: boolean;
+  /** Optional module-specific read-only settings pushed from the bridge. */
+  settings?: Record<string, unknown>;
 }
 
 /** Payload of MODULES_STATE and the answer to MODULES_GET / MODULES_SET. */
