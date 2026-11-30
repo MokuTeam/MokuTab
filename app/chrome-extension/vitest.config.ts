@@ -15,8 +15,8 @@ export default defineConfig({
   test: {
     environment: 'jsdom',
     include: ['tests/**/*.test.ts'],
-    // Same cap as the bridge jest config: MOKUTAB_TEST_WORKERS raises it.
-    maxWorkers: Number(process.env.MOKUTAB_TEST_WORKERS) || 2,
+    // Same cap as the bridge jest config: 2 outside CI, MOKUTAB_TEST_WORKERS raises it.
+    maxWorkers: Number(process.env.MOKUTAB_TEST_WORKERS) || (process.env.CI ? '50%' : 2),
     minWorkers: 1,
     exclude: ['node_modules', '.output', 'dist', '.wxt'],
     setupFiles: ['tests/vitest.setup.ts'],

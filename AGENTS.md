@@ -13,7 +13,7 @@ cd app/native-server && npx tsc --noEmit
 pnpm lint
 ```
 
-Both test configs cap the workers at 2, because a ts-jest worker takes 500-700 MB and the default of one worker per core can push a shared machine into swap. Do not pass a higher `--maxWorkers`; set `MOKUTAB_TEST_WORKERS` only on a machine you have to yourself.
+Outside CI both test configs cap the workers at 2: the default of one worker per core can push a shared machine into swap. The bridge jest config transpiles without type checking to keep each worker near 500 MB, so `npx tsc --noEmit` is the type check and must pass. Do not pass a higher `--maxWorkers`; set `MOKUTAB_TEST_WORKERS` only on a machine you have to yourself.
 
 ## Writing
 
