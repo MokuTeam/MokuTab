@@ -1,10 +1,11 @@
 /**
- * Bridge-wide tab hygiene: per-profile idle close settings, one shared sweep
- * timer, session-close grace, and user-safe auto-closing.
+ * Bridge-wide tab hygiene: per-profile idle close settings, Chrome run-id
+ * invalidation, one shared sweep timer, session-close grace, and user-safe
+ * auto-closing.
  */
 
-import { NativeMessageType } from '@mokuhub/mokutab-shared';
-import { profileRegistry } from '../server/profile-registry';
+import { NativeMessageType, type TabHygieneSettingPayload } from '@mokuhub/mokutab-shared';
+import { profileRegistry, type ProfileRegistry } from '../server/profile-registry';
 import {
   DEFAULT_IDLE_CLOSE_MINUTES,
   SESSION_CLOSE_GRACE_MS,
@@ -13,7 +14,11 @@ import {
   normalizeIdleCloseMinutes,
 } from './tab-leases';
 
+/** If the user accessed the tab more than this long after last_used, forget it. */
+export const USER_VISIT_SLOP_MS = 60_000;
+
 const profileIdleMinutes = new Map<string, number | null>();
+const profileRunIds = new Map<string, string>();
 
 let sweepTimer: NodeJS.Timeout | null = null;
 let sweepScheduledAt: number | null = null;
@@ -32,11 +37,43 @@ export function hasActiveSweepTimer(): boolean {
   return sweepTimer !== null;
 }
 
-/** Configure a profile's idle auto-close minutes (5..1440, or null for Off). */
-export function setProfileIdleMinutes(profile: string, minutes: number | null): number | null {
+/**
+ * Record the profile's current Chrome run id (`chrome.storage.session`). When a
+ * profile reconnects with a new run id (Chrome restarted), forget all leases and
+ * tracked tabs for that profile without closing any restored user tabs.
+ */
+export function updateProfileRunId(profile: string, runId: string): boolean {
+  const previous = profileRunIds.get(profile);
+  profileRunIds.set(profile, runId);
+  if (previous !== undefined && previous !== runId) {
+    const droppedLeases = bridgeLeases.dropProfile(profile);
+    const droppedTracked = bridgeTrackedTabs.dropProfile(profile);
+    if (droppedLeases || droppedTracked) scheduleBridgeSweep();
+    return true;
+  }
+  return false;
+}
+
+/** Configure a profile's idle auto-close minutes (5..1440, or null/0 for Off). */
+export function setProfileIdleMinutes(
+  profile: string,
+  minutes: number | null,
+  now = Date.now(),
+): number | null {
+  const hadPrevious = profileIdleMinutes.has(profile);
+  const previous = getProfileIdleMinutes(profile);
   const normalized = normalizeIdleCloseMinutes(minutes);
   profileIdleMinutes.set(profile, normalized);
-  scheduleBridgeSweep();
+  if (previous !== normalized) {
+    // Refresh last_used when the setting changes (e.g. Off -> On or shorter timeout)
+    // so existing entries do not trigger a burst of immediate closes.
+    bridgeLeases.touchProfile(profile, now);
+    bridgeTrackedTabs.touchProfile(profile, now);
+    stopBridgeSweepTimer();
+    scheduleBridgeSweep(now);
+  } else if (!hadPrevious) {
+    scheduleBridgeSweep(now);
+  }
   return normalized;
 }
 
@@ -55,6 +92,25 @@ export function getProfileIdleMs(profile: string): number | null {
 
 export function clearProfileIdleMinutes(): void {
   profileIdleMinutes.clear();
+  profileRunIds.clear();
+}
+
+/** Wire extension -> bridge tab hygiene settings sync. */
+export function installTabHygieneSync(deps: { registry?: ProfileRegistry } = {}): void {
+  const registry = deps.registry ?? profileRegistry;
+  registry.setRequestHandler(
+    NativeMessageType.TAB_HYGIENE_SET,
+    (payload: TabHygieneSettingPayload, profile: string) => {
+      const raw = payload?.idle_close_minutes;
+      if (raw !== null && (typeof raw !== 'number' || !Number.isFinite(raw))) {
+        throw new Error('idle_close_minutes must be a number (5 to 1440, or 0 for Off) or null');
+      }
+      if (typeof payload?.browser_run_id === 'string' && payload.browser_run_id.trim() !== '') {
+        updateProfileRunId(profile, payload.browser_run_id.trim());
+      }
+      return { idle_close_minutes: setProfileIdleMinutes(profile, raw) };
+    },
+  );
 }
 
 /**
@@ -88,13 +144,22 @@ export function scheduleBridgeSweep(now = Date.now()): void {
   sweepTimer.unref?.();
 }
 
+type AutoCloseOutcome = 'closed' | 'forget' | 'retry';
+
 /**
- * Safely close a tab for hygiene: never closes a leased tab, a gone tab, or
- * the active tab of a focused Chrome window (user is looking at it).
+ * Safely close a tab for hygiene:
+ * - `'forget'` when already gone, leased, or visited by the user after the agent
+ * - `'retry'` when disconnected, errored/timed out, active+focused, or an older
+ *   extension lacks `window_focused` on a tracked tab (re-queued with fresh `last_used`)
+ * - `'closed'` when closed cleanly.
  */
-export async function safeAutoCloseTab(profile: string, tabId: number): Promise<boolean> {
-  if (!profileRegistry.getConnectedProfiles().includes(profile)) return false;
-  if (bridgeLeases.findByTab(profile, tabId)) return false;
+export async function safeAutoCloseTab(
+  profile: string,
+  tabId: number,
+  options: { kind: 'lease' | 'tracked'; lastUsed: number },
+): Promise<AutoCloseOutcome> {
+  if (!profileRegistry.getConnectedProfiles().includes(profile)) return 'retry';
+  if (bridgeLeases.findByTab(profile, tabId)) return 'forget';
 
   try {
     const info = await profileRegistry.sendRequest(
@@ -103,10 +168,23 @@ export async function safeAutoCloseTab(profile: string, tabId: number): Promise<
       NativeMessageType.AGENT_TAB_INFO,
       10_000,
     );
-    if (info?.status !== 'success' || !info?.data) return false;
-    if (info.data.exists === false) return false;
-    if (info.data.active === true && info.data.window_focused === true) return false;
-    if (bridgeLeases.findByTab(profile, tabId)) return false;
+    if (info?.status !== 'success' || !info?.data) return 'retry';
+    if (info.data.exists === false) return 'forget';
+    // Chrome sets window.focused to false whenever another OS app is foreground;
+    // last_accessed catches user visits to the tab even when Chrome is not focused.
+    if (
+      typeof info.data.last_accessed === 'number' &&
+      info.data.last_accessed > options.lastUsed + USER_VISIT_SLOP_MS
+    ) {
+      return 'forget';
+    }
+    if (info.data.active === true && info.data.window_focused === true) return 'retry';
+    // Bridge 2.5 + extension 2.4: older extensions omit window_focused and ignore
+    // skip_if_focused, so fail closed for tracked tabs to protect user tabs.
+    if (options.kind === 'tracked' && typeof info.data.window_focused !== 'boolean') {
+      return 'retry';
+    }
+    if (bridgeLeases.findByTab(profile, tabId)) return 'forget';
 
     const reply = await profileRegistry.sendRequest(
       profile,
@@ -114,46 +192,77 @@ export async function safeAutoCloseTab(profile: string, tabId: number): Promise<
       NativeMessageType.AGENT_TAB_CLOSE,
       15_000,
     );
-    return reply?.status === 'success' && reply?.data?.skipped !== 'active_focused';
+    if (reply?.status !== 'success' || reply?.data?.skipped === 'active_focused') {
+      return 'retry';
+    }
+    return 'closed';
   } catch {
-    return false;
+    return 'retry';
   }
 }
 
 /**
  * Expire and close any lease (non-adopted) or tracked tab past its profile's
  * idle timeout or session-close grace, then update the sweep timer.
+ * Entries whose close is skipped (active+focused, old extension, disconnected,
+ * timeout/error) are put back with `last_used = now` instead of forgotten.
  */
 export async function sweepBridgeTabs(now = Date.now()): Promise<void> {
   const expiredLeases = bridgeLeases.takeExpired(now, getProfileIdleMs);
   const expiredTracked = bridgeTrackedTabs.takeExpired(now, getProfileIdleMs);
   scheduleBridgeSweep(now);
 
-  const targets = new Map<string, { profile: string; tabId: number }>();
+  const tasks: Array<Promise<void>> = [];
+
   for (const lease of expiredLeases) {
-    if (!lease.adopted) {
-      targets.set(`${lease.profile}:${lease.tabId}`, {
-        profile: lease.profile,
-        tabId: lease.tabId,
-      });
-    }
-  }
-  for (const tracked of expiredTracked) {
-    if (!bridgeLeases.findByTab(tracked.profile, tracked.tabId)) {
-      targets.set(`${tracked.profile}:${tracked.tabId}`, {
-        profile: tracked.profile,
-        tabId: tracked.tabId,
-      });
-    }
+    // Adopted tabs and Off profiles are forgotten without closing.
+    if (lease.adopted || getProfileIdleMs(lease.profile) === null) continue;
+    const runIdBefore = profileRunIds.get(lease.profile);
+    tasks.push(
+      safeAutoCloseTab(lease.profile, lease.tabId, {
+        kind: 'lease',
+        lastUsed: lease.last_used,
+      }).then((outcome) => {
+        if (outcome !== 'retry') return;
+        if (profileRunIds.get(lease.profile) !== runIdBefore) return;
+        if (bridgeLeases.get(lease.lease) || bridgeLeases.findByTab(lease.profile, lease.tabId)) {
+          return;
+        }
+        const retryAt = Date.now();
+        const { grace_until: _grace, ...rest } = lease;
+        bridgeLeases.add({ ...rest, last_used: retryAt });
+        scheduleBridgeSweep(retryAt);
+      }),
+    );
   }
 
-  if (targets.size === 0) return;
-  await Promise.all([...targets.values()].map((t) => safeAutoCloseTab(t.profile, t.tabId)));
+  for (const tracked of expiredTracked) {
+    if (bridgeLeases.findByTab(tracked.profile, tracked.tabId)) continue;
+    if (getProfileIdleMs(tracked.profile) === null) continue;
+    const runIdBefore = profileRunIds.get(tracked.profile);
+    tasks.push(
+      safeAutoCloseTab(tracked.profile, tracked.tabId, {
+        kind: 'tracked',
+        lastUsed: tracked.last_used,
+      }).then((outcome) => {
+        if (outcome !== 'retry') return;
+        if (profileRunIds.get(tracked.profile) !== runIdBefore) return;
+        if (bridgeLeases.findByTab(tracked.profile, tracked.tabId)) return;
+        const retryAt = Date.now();
+        if (bridgeTrackedTabs.restore(tracked, retryAt)) {
+          scheduleBridgeSweep(retryAt);
+        }
+      }),
+    );
+  }
+
+  if (tasks.length > 0) await Promise.all(tasks);
 }
 
 /**
  * Mark an MCP session closed: its leases and tracked tabs receive a short
- * grace period before being swept (adopted leases are forgotten without close).
+ * grace period before being swept (adopted leases and Off profiles are forgotten
+ * without closing tabs).
  */
 export function markSessionClosed(sessionKey: string, now = Date.now()): void {
   const graceUntil = now + SESSION_CLOSE_GRACE_MS;

@@ -5,6 +5,7 @@ import {
   MAX_TAB_IDLE_CLOSE_MINUTES,
   MIN_TAB_IDLE_CLOSE_MINUTES,
   createTabHygieneSync,
+  getOrCreateBrowserRunId,
   normalizeTabIdleCloseMinutes,
   readTabIdleCloseMinutes,
   writeTabIdleCloseMinutes,
@@ -69,18 +70,30 @@ describe('tab hygiene extension setting', () => {
     expect(await readTabIdleCloseMinutes(mem.storage)).toBeNull();
   });
 
-  test('pushes current setting on connect and pushes updates on storage change', async () => {
+  test('pushes current setting and browser_run_id on connect and pushes updates on storage change', async () => {
     const mem = memoryStorage({ [STORAGE_KEYS.TAB_IDLE_CLOSE_MINUTES]: 45 });
+    const sessionMem = memoryStorage();
     const push = vi.fn().mockResolvedValue({ idle_close_minutes: 45 });
     const sync = createTabHygieneSync({
       storage: mem.storage,
+      sessionStorage: sessionMem.storage,
       onStorageChanged: mem.onStorageChanged,
       push,
     });
     sync.start();
 
     await sync.pushCurrent();
-    expect(push).toHaveBeenCalledWith({ idle_close_minutes: 45 });
+    const firstPayload = push.mock.calls[0][0];
+    expect(firstPayload.idle_close_minutes).toBe(45);
+    expect(typeof firstPayload.browser_run_id).toBe('string');
+    expect(firstPayload.browser_run_id.length).toBeGreaterThan(0);
+    // Subsequent SW wakeups in the same Chrome run reuse the same run id.
+    expect(await getOrCreateBrowserRunId(sessionMem.storage)).toBe(firstPayload.browser_run_id);
+
+    // Clearing session storage (browser restart) produces a fresh run id.
+    delete sessionMem.store[STORAGE_KEYS.BROWSER_RUN_ID];
+    await sync.pushCurrent();
+    expect(push.mock.calls[1][0].browser_run_id).not.toBe(firstPayload.browser_run_id);
 
     await writeTabIdleCloseMinutes(mem.storage, 15);
     expect(push).toHaveBeenLastCalledWith({ idle_close_minutes: 15 });

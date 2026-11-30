@@ -114,10 +114,15 @@ export const closeUpstreamSession = (): Promise<void> => {
 export const ensureMcpClient = async () => {
   try {
     if (mcpClient) {
-      const pingResult = await mcpClient.ping();
-      if (pingResult) {
-        return mcpClient;
+      try {
+        const pingResult = await mcpClient.ping();
+        if (pingResult) {
+          return mcpClient;
+        }
+      } catch {
+        // Stale client: tear down the old upstream session before replacing it.
       }
+      await closeUpstreamSession();
     }
 
     const config = loadConfig();
@@ -202,7 +207,9 @@ async function main() {
   await getStdioMcpServer().connect(transport);
 }
 
-main().catch((error) => {
-  console.error('Fatal error in the MokuTab stdio server:', error);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((error) => {
+    console.error('Fatal error in the MokuTab stdio server:', error);
+    process.exit(1);
+  });
+}

@@ -1,11 +1,19 @@
-import type { TabHygieneSettingPayload } from '@mokuhub/mokutab-shared';
+import {
+  DEFAULT_IDLE_CLOSE_MINUTES,
+  MAX_IDLE_CLOSE_MINUTES,
+  MIN_IDLE_CLOSE_MINUTES,
+  normalizeIdleCloseMinutes,
+  type IdleCloseMinutes,
+  type TabHygieneSettingPayload,
+} from '@mokuhub/mokutab-shared';
 import { STORAGE_KEYS } from './constants';
 
-export const DEFAULT_TAB_IDLE_CLOSE_MINUTES = 30;
-export const MIN_TAB_IDLE_CLOSE_MINUTES = 5;
-export const MAX_TAB_IDLE_CLOSE_MINUTES = 1440;
+export const DEFAULT_TAB_IDLE_CLOSE_MINUTES = DEFAULT_IDLE_CLOSE_MINUTES;
+export const MIN_TAB_IDLE_CLOSE_MINUTES = MIN_IDLE_CLOSE_MINUTES;
+export const MAX_TAB_IDLE_CLOSE_MINUTES = MAX_IDLE_CLOSE_MINUTES;
 
-export type TabIdleCloseMinutes = number | null;
+export type TabIdleCloseMinutes = IdleCloseMinutes;
+export const normalizeTabIdleCloseMinutes = normalizeIdleCloseMinutes;
 
 export interface TabHygieneStorageArea {
   get(keys: string | string[]): Promise<Record<string, unknown>>;
@@ -23,36 +31,21 @@ export interface StorageChangedEventLike {
 
 export interface TabHygieneSyncDeps {
   storage: Pick<TabHygieneStorageArea, 'get'>;
+  sessionStorage?: TabHygieneStorageArea;
   onStorageChanged: StorageChangedEventLike;
   push: (payload: TabHygieneSettingPayload) => Promise<unknown>;
 }
 
-/**
- * Normalize a stored or user-entered idle close value.
- * `null`, `0`, or `'off'` disables auto-closing; missing or non-numeric values
- * fall back to 30 minutes; numbers are rounded and clamped to 5..1440.
- */
-export function normalizeTabIdleCloseMinutes(raw: unknown): TabIdleCloseMinutes {
-  if (raw === null || raw === 0) return null;
-  if (typeof raw === 'string') {
-    const trimmed = raw.trim().toLowerCase();
-    if (trimmed === 'off') return null;
-    if (trimmed === '') return DEFAULT_TAB_IDLE_CLOSE_MINUTES;
-    const parsed = Number(trimmed);
-    if (!Number.isFinite(parsed)) return DEFAULT_TAB_IDLE_CLOSE_MINUTES;
-    if (parsed === 0) return null;
-    return Math.min(
-      MAX_TAB_IDLE_CLOSE_MINUTES,
-      Math.max(MIN_TAB_IDLE_CLOSE_MINUTES, Math.round(parsed)),
-    );
-  }
-  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
-    return DEFAULT_TAB_IDLE_CLOSE_MINUTES;
-  }
-  return Math.min(
-    MAX_TAB_IDLE_CLOSE_MINUTES,
-    Math.max(MIN_TAB_IDLE_CLOSE_MINUTES, Math.round(raw)),
-  );
+let cachedIdleCloseMinutes: TabIdleCloseMinutes = DEFAULT_TAB_IDLE_CLOSE_MINUTES;
+let fallbackBrowserRunId: string | null = null;
+
+/** Latest idle-close setting known in this worker (defaults to 30). */
+export function getCachedTabIdleCloseMinutes(): TabIdleCloseMinutes {
+  return cachedIdleCloseMinutes;
+}
+
+export function setCachedTabIdleCloseMinutes(value: TabIdleCloseMinutes): void {
+  cachedIdleCloseMinutes = value;
 }
 
 /** Read this profile's idle tab auto-close minutes (default 30, or null for Off). */
@@ -61,7 +54,9 @@ export async function readTabIdleCloseMinutes(
 ): Promise<TabIdleCloseMinutes> {
   try {
     const result = await storage.get([STORAGE_KEYS.TAB_IDLE_CLOSE_MINUTES]);
-    return normalizeTabIdleCloseMinutes(result?.[STORAGE_KEYS.TAB_IDLE_CLOSE_MINUTES]);
+    const normalized = normalizeTabIdleCloseMinutes(result?.[STORAGE_KEYS.TAB_IDLE_CLOSE_MINUTES]);
+    cachedIdleCloseMinutes = normalized;
+    return normalized;
   } catch {
     return DEFAULT_TAB_IDLE_CLOSE_MINUTES;
   }
@@ -74,20 +69,48 @@ export async function writeTabIdleCloseMinutes(
 ): Promise<TabIdleCloseMinutes> {
   const normalized = normalizeTabIdleCloseMinutes(value);
   await storage.set({ [STORAGE_KEYS.TAB_IDLE_CLOSE_MINUTES]: normalized });
+  cachedIdleCloseMinutes = normalized;
   return normalized;
 }
 
 /**
- * Sync the profile's idle tab setting to the bridge on connect and on every
- * chrome.storage.local change. Errors (disconnected or older bridge) are swallowed
- * so background listeners never raise unhandled rejections.
+ * Random per-Chrome-process id stored in chrome.storage.session so it survives
+ * service-worker restarts but resets whenever Chrome restarts.
+ */
+export async function getOrCreateBrowserRunId(
+  sessionStorage?: TabHygieneStorageArea,
+): Promise<string> {
+  if (sessionStorage) {
+    try {
+      const stored = await sessionStorage.get([STORAGE_KEYS.BROWSER_RUN_ID]);
+      const existing = stored?.[STORAGE_KEYS.BROWSER_RUN_ID];
+      if (typeof existing === 'string' && existing.trim() !== '') {
+        fallbackBrowserRunId = existing;
+        return existing;
+      }
+      const created = crypto.randomUUID();
+      fallbackBrowserRunId = created;
+      await sessionStorage.set({ [STORAGE_KEYS.BROWSER_RUN_ID]: created });
+      return created;
+    } catch {
+      // Fall back to worker-scoped id when session storage is unavailable.
+    }
+  }
+  if (!fallbackBrowserRunId) fallbackBrowserRunId = crypto.randomUUID();
+  return fallbackBrowserRunId;
+}
+
+/**
+ * Sync the profile's idle tab setting (and browser run id on connect) to the
+ * bridge on connect and on every chrome.storage.local change. Errors are
+ * swallowed so background listeners never raise unhandled rejections.
  */
 export function createTabHygieneSync(deps: TabHygieneSyncDeps) {
   let active = false;
 
-  const pushValue = async (minutes: TabIdleCloseMinutes): Promise<void> => {
+  const pushPayload = async (payload: TabHygieneSettingPayload): Promise<void> => {
     try {
-      await deps.push({ idle_close_minutes: minutes });
+      await deps.push(payload);
     } catch {
       // Disconnected or older bridge; the next connect will push again.
     }
@@ -99,7 +122,8 @@ export function createTabHygieneSync(deps: TabHygieneSyncDeps) {
     const minutes = normalizeTabIdleCloseMinutes(
       changes[STORAGE_KEYS.TAB_IDLE_CLOSE_MINUTES]?.newValue,
     );
-    void pushValue(minutes);
+    cachedIdleCloseMinutes = minutes;
+    void pushPayload({ idle_close_minutes: minutes });
   };
 
   return {
@@ -115,7 +139,13 @@ export function createTabHygieneSync(deps: TabHygieneSyncDeps) {
     },
     async pushCurrent(): Promise<void> {
       const minutes = await readTabIdleCloseMinutes(deps.storage);
-      await pushValue(minutes);
+      const runId = deps.sessionStorage
+        ? await getOrCreateBrowserRunId(deps.sessionStorage)
+        : undefined;
+      await pushPayload({
+        idle_close_minutes: minutes,
+        ...(runId ? { browser_run_id: runId } : {}),
+      });
     },
   };
 }

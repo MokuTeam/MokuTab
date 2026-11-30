@@ -416,6 +416,7 @@ const modulePopup = createModulePopupHandlers({
 /** Push per-profile idle tab setting on connect and whenever storage changes. */
 const tabHygieneSync = createTabHygieneSync({
   storage: chrome.storage.local,
+  sessionStorage: chrome.storage.session,
   onStorageChanged: chrome.storage.onChanged,
   push: (payload) => bridgeRequests.request(wsClient, NativeMessageType.TAB_HYGIENE_SET, payload),
 });

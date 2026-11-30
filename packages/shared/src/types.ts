@@ -72,8 +72,10 @@ export interface ModulesStatePayload {
 
 /** Payload of TAB_HYGIENE_SET (extension -> bridge, per profile). */
 export interface TabHygieneSettingPayload {
-  /** Minutes of idleness before closing agent tabs (5 to 1440), or null for Off. */
+  /** Minutes of idleness before closing agent tabs (5 to 1440), or null/0 for Off. */
   idle_close_minutes: number | null;
+  /** Random id held in chrome.storage.session so a Chrome restart invalidates old tab ids. */
+  browser_run_id?: string;
 }
 
 export interface NativeMessage<P = any, E = any> {

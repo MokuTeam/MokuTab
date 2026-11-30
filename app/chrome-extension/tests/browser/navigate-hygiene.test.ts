@@ -34,13 +34,14 @@ describe('navigate reporting for tab hygiene', () => {
     };
   });
 
-  test('opening a new tab in an existing window reports tabId and opened_new_tab: true', async () => {
+  test('opening a new tab in an existing window reports tabId, opened_new_tab, opened_tab_ids, and note', async () => {
     const res = await navigateTool.execute({
       url: 'https://example.com/new',
       settle: false,
       background: true,
     });
     expect(res.isError).toBe(false);
+    expect(res.opened_tab_ids).toEqual([401]);
     const payload = JSON.parse((res.content[0] as any).text);
     expect(payload).toMatchObject({
       success: true,
@@ -48,9 +49,12 @@ describe('navigate reporting for tab hygiene', () => {
       windowId: 10,
       opened_new_tab: true,
     });
+    expect(payload.note).toContain(
+      'close after 30 min idle unless leased with chrome_lease_tab adopt_tab_id',
+    );
   });
 
-  test('opening a new window reports top-level tabId, tabs, and opened_new_tab: true', async () => {
+  test('opening a new window reports top-level tabId, tabs, opened_new_tab, and opened_tab_ids', async () => {
     const res = await navigateTool.execute({
       url: 'https://example.com/win',
       newWindow: true,
@@ -58,6 +62,7 @@ describe('navigate reporting for tab hygiene', () => {
       background: true,
     });
     expect(res.isError).toBe(false);
+    expect(res.opened_tab_ids).toEqual([402]);
     const payload = JSON.parse((res.content[0] as any).text);
     expect(payload).toMatchObject({
       success: true,
@@ -66,9 +71,12 @@ describe('navigate reporting for tab hygiene', () => {
       opened_new_tab: true,
       tabs: [{ tabId: 402, url: 'https://example.com/win' }],
     });
+    expect(payload.note).toContain(
+      'close after 30 min idle unless leased with chrome_lease_tab adopt_tab_id',
+    );
   });
 
-  test('reusing an existing tab does not report opened_new_tab', async () => {
+  test('reusing an existing tab does not report opened_new_tab or opened_tab_ids', async () => {
     (chrome.tabs.query as any) = vi
       .fn()
       .mockResolvedValue([
@@ -80,6 +88,7 @@ describe('navigate reporting for tab hygiene', () => {
       background: true,
     });
     expect(res.isError).toBe(false);
+    expect(res.opened_tab_ids).toBeUndefined();
     const payload = JSON.parse((res.content[0] as any).text);
     expect(payload.tabId).toBe(99);
     expect(payload.opened_new_tab).toBeUndefined();
@@ -87,10 +96,14 @@ describe('navigate reporting for tab hygiene', () => {
 });
 
 describe('agentTabInfo and safe closeAgentTab', () => {
-  test('skips closing when the tab is active in a focused window', async () => {
-    (chrome.tabs.get as any) = vi
-      .fn()
-      .mockResolvedValue({ id: 55, windowId: 1, url: 'https://x.test', active: true });
+  test('skips closing when the tab is active in a focused window and reports last_accessed', async () => {
+    (chrome.tabs.get as any) = vi.fn().mockResolvedValue({
+      id: 55,
+      windowId: 1,
+      url: 'https://x.test',
+      active: true,
+      lastAccessed: 1_700_000_000_000,
+    });
     (chrome as any).windows = {
       get: vi.fn().mockResolvedValue({ id: 1, focused: true }),
     };
@@ -101,6 +114,7 @@ describe('agentTabInfo and safe closeAgentTab', () => {
       tabId: 55,
       active: true,
       window_focused: true,
+      last_accessed: 1_700_000_000_000,
     });
 
     await expect(closeAgentTab(55, { skipIfFocused: true })).resolves.toEqual({

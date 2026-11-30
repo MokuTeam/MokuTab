@@ -117,6 +117,8 @@ export interface AgentTabInfo {
   active?: boolean;
   /** Whether its window currently has OS/browser focus. */
   window_focused?: boolean;
+  /** Epoch ms when Chrome last accessed this tab (when available). */
+  last_accessed?: number;
   /** The wait ran out before the tab finished loading. */
   timed_out?: boolean;
 }
@@ -154,10 +156,14 @@ async function describeTabWithFocus(
   const info = describeTab(tabId, tab, timedOut);
   if (!tab) return info;
   const active = Boolean(tab.active);
+  // Chrome sets window.focused to false whenever another OS app is in the foreground,
+  // so report last_accessed too to let the bridge tell whether the user visited it.
+  const lastAccessed = (tab as { lastAccessed?: unknown }).lastAccessed;
   return {
     ...info,
     active,
     window_focused: active ? await isWindowFocused(tab.windowId) : false,
+    ...(typeof lastAccessed === 'number' ? { last_accessed: lastAccessed } : {}),
   };
 }
 

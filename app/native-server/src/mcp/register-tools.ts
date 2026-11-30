@@ -56,11 +56,12 @@ import {
   bridgeLeases,
   bridgeTrackedTabs,
   extractClosedTabIds,
-  extractNavigatedTabId,
-  extractOpenedTabIds,
+  extractResultTabId,
   leaseResult,
   newLeaseId,
   newSessionKey,
+  takeOpenedTabIds,
+  toolTargetsTab,
   withLeasedTabs,
   strictTabsFromEnv,
   strictTabsViolation,
@@ -527,6 +528,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
   // leased tab. One bridge-wide sweep timer expires idle leases and tracked tabs.
   const leases = bridgeLeases;
   const sessionKey = newSessionKey();
+  let closed = false;
 
   const closeLeaseTab = async (lease: TabLease): Promise<string | null> => {
     try {
@@ -649,7 +651,11 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       // Adopting a tracked tab moves it out of idle tracking into lease rules.
       bridgeTrackedTabs.untrack(target, tabId);
     }
-    scheduleBridgeSweep(now);
+    if (closed) {
+      markSessionClosed(sessionKey, now);
+    } else {
+      scheduleBridgeSweep(now);
+    }
     const idleMinutes = getProfileIdleMinutes(target);
     const idleNote =
       idleMinutes === null
@@ -1094,7 +1100,22 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       // several extension tools in sequence. Returned as is, like before.
       if (owner?.handle) {
         const handled = owner.handle(name, effectiveArgs || {}, moduleContext(routingProfile));
-        if (handled) return handled;
+        if (handled) {
+          const settledHandled = await handled;
+          if (
+            !settledHandled.isError &&
+            effectiveProfile &&
+            typeof effectiveArgs?.tabId !== 'number' &&
+            toolTargetsTab(name)
+          ) {
+            const now = Date.now();
+            const reported = extractResultTabId(settledHandled);
+            if (reported !== null)
+              bridgeTrackedTabs.touch(effectiveProfile, reported, now, sessionKey);
+            else bridgeTrackedTabs.touchSessionInProfile(effectiveProfile, sessionKey, now);
+          }
+          return settledHandled;
+        }
       }
 
       // `chrome_bridge_info` reports this build's own identity, locally.
@@ -1109,28 +1130,36 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
         );
       }
 
-      const recordTabHygieneAfterCall = (result: CallToolResult | undefined) => {
-        if (!effectiveProfile) return;
+      const recordTabHygieneAfterCall = (result: CallToolResult | undefined): any => {
+        const { tabIds: openedIds, cleaned } = takeOpenedTabIds(result);
+        if (!effectiveProfile) return cleaned;
         const now = Date.now();
         let changed = false;
-        for (const id of extractOpenedTabIds(name, result)) {
+        for (const id of openedIds) {
           if (!leases.findByTab(effectiveProfile, id)) {
             bridgeTrackedTabs.track(effectiveProfile, id, sessionKey, now);
             changed = true;
           }
         }
-        if (name === CORE_TOOL_NAMES.BROWSER.NAVIGATE) {
-          const reused = extractNavigatedTabId(result);
-          if (reused !== null) {
-            bridgeTrackedTabs.touch(effectiveProfile, reused, now, sessionKey);
+        if (typeof effectiveArgs?.tabId !== 'number' && toolTargetsTab(name) && !cleaned?.isError) {
+          const reported = extractResultTabId(cleaned);
+          if (reported !== null) {
+            bridgeTrackedTabs.touch(effectiveProfile, reported, now, sessionKey);
+          } else {
+            bridgeTrackedTabs.touchSessionInProfile(effectiveProfile, sessionKey, now);
           }
         }
         if (name === CORE_TOOL_NAMES.BROWSER.CLOSE_TABS) {
-          for (const id of extractClosedTabIds(result)) {
+          for (const id of extractClosedTabIds(cleaned)) {
             if (bridgeTrackedTabs.untrack(effectiveProfile, id)) changed = true;
           }
         }
-        if (changed) scheduleBridgeSweep(now);
+        if (openedIds.length > 0 && closed) {
+          markSessionClosed(sessionKey, now);
+        } else if (changed) {
+          scheduleBridgeSweep(now);
+        }
+        return cleaned;
       };
 
       const response = await sendRequestToExtension(
@@ -1143,18 +1172,18 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
         routingProfile,
       );
       if (response.status === 'success') {
-        recordTabHygieneAfterCall(response.data);
+        const toolResult = recordTabHygieneAfterCall(response.data);
         if (prepared?.finish) {
-          return await prepared.finish(response.data, {
+          return await prepared.finish(toolResult, {
             profile: routingProfile,
             args: effectiveArgs,
           });
         }
-        if (fetchOutFile) return finishFetchToFile(fetchOutFile, response.data);
+        if (fetchOutFile) return finishFetchToFile(fetchOutFile, toolResult);
         // A call whose job is to change the pinned context: a pin on the profile
         // that just switched follows it, or its next call reports ContextChanged.
         if (hooks?.isContextChanging(name) && session && session.profile === routingProfile) {
-          const followed = hooks.follow(response.data, session.modules[owner!.id]);
+          const followed = hooks.follow(toolResult, session.modules[owner!.id]);
           if (followed) {
             session = {
               ...session,
@@ -1166,7 +1195,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
         // Single return path for a routed tool response: spill a large result
         // to disk first (the context block is kept out of the file), then stamp
         // the profile into the context block (only this side knows the name).
-        return stampContextBlock(applyAutoFile(name, autoFilePlan, response.data), routingProfile);
+        return stampContextBlock(applyAutoFile(name, autoFilePlan, toolResult), routingProfile);
       } else {
         return {
           content: [
@@ -1198,7 +1227,6 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
   const handleToolCallWithCancel = (name: string, args: any, signal?: AbortSignal) =>
     raceAbort(handleToolCall(name, args, signal), signal).then(foldToolResult);
 
-  let closed = false;
   const close = () => {
     if (closed) return;
     closed = true;

@@ -3,6 +3,8 @@ import type { CallToolResult, TextContent, ImageContent } from '@modelcontextpro
 export interface ToolResult extends CallToolResult {
   content: (TextContent | ImageContent)[];
   isError: boolean;
+  /** Structured side field consumed and stripped by the bridge; not shown in content. */
+  opened_tab_ids?: number[];
 }
 
 export interface ToolExecutor {

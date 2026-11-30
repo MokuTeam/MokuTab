@@ -16,7 +16,6 @@ import {
 import { INSTALLED_MODULES } from '../modules';
 import type { BridgeModule } from '../mcp/module-api';
 import { moduleSwitch, type ModuleSwitch } from '../mcp/module-switch';
-import { setProfileIdleMinutes } from '../mcp/tab-hygiene';
 import { profileRegistry, type ProfileRegistry } from './profile-registry';
 
 export function modulesState(
@@ -41,7 +40,6 @@ export interface ModuleSyncDeps {
   registry?: ProfileRegistry;
   switches?: ModuleSwitch;
   modules?: readonly Pick<BridgeModule, 'id' | 'title' | 'extensionRequests' | 'settings'>[];
-  setIdleMinutes?: (profile: string, minutes: number | null) => number | null;
 }
 
 /** Wire the switch to the extension connection. Returns an undo for tests. */
@@ -49,7 +47,6 @@ export function installModuleSync(deps: ModuleSyncDeps = {}): () => void {
   const registry = deps.registry ?? profileRegistry;
   const switches = deps.switches ?? moduleSwitch;
   const modules = deps.modules ?? INSTALLED_MODULES;
-  const setIdle = deps.setIdleMinutes ?? setProfileIdleMinutes;
   const state = () => modulesState(modules, switches);
 
   registry.setRequestHandler(NativeMessageType.MODULES_GET, () => state());
@@ -64,13 +61,6 @@ export function installModuleSync(deps: ModuleSyncDeps = {}): () => void {
     if (typeof enabled !== 'boolean') throw new Error('enabled must be true or false');
     switches.set(id, enabled);
     return state();
-  });
-  registry.setRequestHandler(NativeMessageType.TAB_HYGIENE_SET, (payload: any, profile: string) => {
-    const raw = payload?.idle_close_minutes;
-    if (raw !== null && (typeof raw !== 'number' || !Number.isFinite(raw))) {
-      throw new Error('idle_close_minutes must be a number (5 to 1440) or null');
-    }
-    return { idle_close_minutes: setIdle(profile, raw) };
   });
   // Requests a module takes from the extension on its own (NetSuite transparent
   // mode), refused while that module is off.
