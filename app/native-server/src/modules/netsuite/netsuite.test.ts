@@ -2352,24 +2352,61 @@ describe('probe identity and no_tab publish', () => {
     expect(clock - start).toBe(0);
   });
 
-  test('tab identity wins over probe identity including role and role_id', async () => {
+  test('probe wins over a disagreeing tab with role null and role_id from probe', async () => {
     const h = toolsWith(
       { 'POST /entry': () => ({ status: 200, body: { ok: true, stored: true, generation: 3 } }) },
       {
         cookies: [cookie('JSESSIONID', SECRET)],
-        identity: { user: 'tab.user@example.com', role: 'Administrator', role_id: '3' },
-        probe: { state: 'alive', identity: { user: USER, role_id: '1009' } },
+        identity: { user: 'a@example.com', role: 'Administrator', role_id: '3' },
+        probe: { state: 'alive', identity: { user: 'b@example.com', role_id: '1009' } },
       },
     );
     const res = await h.tools.publishChanged(normalizeAccount('1234567_SB1')!, 'work', false);
     expect(res).toMatchObject({
       state: 'published',
-      user: 'tab.user@example.com',
+      user: 'b@example.com',
+      user_source: 'probe',
+      role: null,
+    });
+    expect(h.store.calls[0].body).toMatchObject({
+      user: 'b@example.com',
+      role: null,
+      role_id: '1009',
+    });
+
+    // UserMismatch compares the vault user against the chosen (probe) user, not the stale tab.
+    h.browser.identity = {
+      user: 'Support_User@example.com',
+      role: 'Administrator',
+      role_id: '3',
+    };
+    const refused = await h.tools.call(
+      'netsuite_session_publish',
+      { account: '1234567_SB1', vault_item: ITEM },
+      'work',
+    );
+    expect(parse(refused).error.code).toBe('UserMismatch');
+    expect(h.store.calls).toHaveLength(1);
+  });
+
+  test('matching tab and probe keep role and role_id from tab with user_source tab', async () => {
+    const h = toolsWith(
+      { 'POST /entry': () => ({ status: 200, body: { ok: true, stored: true, generation: 4 } }) },
+      {
+        cookies: [cookie('JSESSIONID', SECRET)],
+        identity: { user: 'A@Example.com', role: 'Administrator', role_id: '3' },
+        probe: { state: 'alive', identity: { user: 'a@example.com', role_id: '1009' } },
+      },
+    );
+    const res = await h.tools.publishChanged(normalizeAccount('1234567_SB1')!, 'work', false);
+    expect(res).toMatchObject({
+      state: 'published',
+      user: 'a@example.com',
       user_source: 'tab',
       role: 'Administrator',
     });
     expect(h.store.calls[0].body).toMatchObject({
-      user: 'tab.user@example.com',
+      user: 'a@example.com',
       role: 'Administrator',
       role_id: '3',
     });
@@ -2452,7 +2489,7 @@ describe('probe identity and no_tab publish', () => {
     expect(noTab.sleeps).toEqual([]);
   });
 
-  test('popupOpen falls back to probe identity when no tab is open and no user is remembered', async () => {
+  test('popupOpen prefers probe identity over tab and remembered user', async () => {
     const h = toolsWith(
       {
         'GET /list': () => ({
@@ -2460,26 +2497,25 @@ describe('probe identity and no_tab publish', () => {
           body: {
             ok: true,
             entries: [
-              { account: '1234567', user: USER, state: 'live', fp: '11111111' },
-              { account: '1234567', user: 'other@example.com', state: 'live', fp: '22222222' },
+              { account: '1234567', user: 'a@example.com', state: 'live', fp: '11111111' },
+              { account: '1234567', user: 'b@example.com', state: 'live', fp: '22222222' },
             ],
           },
         }),
       },
       {
         cookies: [cookie('JSESSIONID', SECRET, '1234567.app.netsuite.com')],
-        identity: { user: null, role: null, role_id: null, no_tab: true },
-        probe: { state: 'alive', identity: { user: USER, role_id: '1009' } },
+        identity: { user: 'a@example.com', role: 'Administrator', role_id: '3' },
+        probe: { state: 'alive', identity: { user: 'b@example.com', role_id: '1009' } },
       },
     );
-    expect(await h.tools.popupOpen({ account: '1234567', user: USER }, 'work')).toEqual({
+    h.users.set('work', '1234567', 'a@example.com');
+    expect(await h.tools.popupOpen({ account: '1234567', user: 'b@example.com' }, 'work')).toEqual({
       ok: true,
       url: 'https://1234567.app.netsuite.com/app/center/card.nl',
       action: 'opened',
     });
-    expect(
-      await h.tools.popupOpen({ account: '1234567', user: 'other@example.com' }, 'work'),
-    ).toEqual({
+    expect(await h.tools.popupOpen({ account: '1234567', user: 'a@example.com' }, 'work')).toEqual({
       ok: false,
       code: 'other_user',
     });

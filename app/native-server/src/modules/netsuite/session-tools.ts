@@ -555,10 +555,12 @@ export class NsSessionTools {
         const probed = await this.probeDetailed(account, profile);
         if (probed.state === 'unknown') return { ok: false, code: 'could_not_check' };
         if (probed.state === 'alive') {
-          const identity = await this.deps.tabIdentity(profile, account.host).catch(() => null);
-          const current = identity?.user
-            ? identity.user.trim().toLowerCase()
-            : (probed.identity?.user ?? this.deps.users.get(profile, account.account));
+          let current: string | null = probed.identity?.user ?? null;
+          if (!current) {
+            const identity = await this.deps.tabIdentity(profile, account.host).catch(() => null);
+            current = identity?.user ? identity.user.trim().toLowerCase() : null;
+          }
+          if (!current) current = this.deps.users.get(profile, account.account);
           if (!current || !user) return { ok: false, code: 'could_not_check' };
           if (current !== user.toLowerCase()) return { ok: false, code: 'other_user' };
           return { ok: true, url, action: 'opened' };
@@ -1003,18 +1005,19 @@ export class NsSessionTools {
     const probeUser = probeResult.identity?.user
       ? probeResult.identity.user.trim().toLowerCase()
       : null;
-    const liveUser = tabUser ?? probeUser;
+    const liveUser = probeUser ?? tabUser;
+    const tabAgrees = Boolean(tabUser && liveUser === tabUser);
     const fromVault = await this.vaultUser(args.vault_item, account);
     if (liveUser && fromVault && liveUser !== fromVault) {
       throw new ToolRefusal(
         'UserMismatch',
-        tabUser
+        tabAgrees
           ? "the account's open tab is logged in as another user than the vault item's; nothing was sent"
           : "the profile's session is logged in as another user than the vault item's; nothing was sent",
       );
     }
     let who: Who;
-    if (tabUser) who = { user: tabUser, source: 'tab' };
+    if (tabAgrees) who = { user: liveUser!, source: 'tab' };
     else if (probeUser) who = { user: probeUser, source: 'probe' };
     else if (args.transparent === true) {
       // Reported by the extension, not asked for: without an open tab or probe
@@ -1027,8 +1030,10 @@ export class NsSessionTools {
       const remembered = this.deps.users.get(profile, account.account);
       who = { user: remembered, source: remembered ? 'remembered' : null };
     }
-    const role = tabUser ? (identity?.role ?? null) : null;
-    const roleId = tabUser ? (identity?.role_id ?? null) : (probeResult.identity?.role_id ?? null);
+    const role = tabAgrees ? (identity?.role ?? null) : null;
+    const roleId = tabAgrees
+      ? (identity?.role_id ?? null)
+      : (probeResult.identity?.role_id ?? null);
     const fp = fingerprint(session.value);
     const now = this.deps.now();
     // Whether this account can be renewed without a person (the item has a
