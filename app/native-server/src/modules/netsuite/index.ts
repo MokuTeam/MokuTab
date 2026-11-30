@@ -60,15 +60,30 @@ function liveTools(): NsSessionTools {
       },
       tabIdentity: async (profile, host) => {
         const data = await ask(profile, NativeMessageType.NS_TAB_IDENTITY, { host });
-        return (data?.identity ?? null) as TabIdentity | null;
+        if (data?.identity) return data.identity as TabIdentity;
+        if (data?.no_tab === true) return { user: null, role: null, role_id: null, no_tab: true };
+        return null;
       },
       sessionState: async (profile, host) => {
         try {
           const data = await ask(profile, NativeMessageType.NS_SESSION_PROBE, { host }, 12_000);
-          return data?.state === 'alive' || data?.state === 'dead' ? data.state : 'unknown';
+          const state = data?.state === 'alive' || data?.state === 'dead' ? data.state : 'unknown';
+          if (
+            state === 'alive' &&
+            data?.identity &&
+            typeof data.identity.user === 'string' &&
+            data.identity.user.trim()
+          ) {
+            const role_id =
+              typeof data.identity.role_id === 'string' && data.identity.role_id.trim()
+                ? data.identity.role_id.trim()
+                : null;
+            return { state, identity: { user: data.identity.user.trim().toLowerCase(), role_id } };
+          }
+          return { state };
         } catch {
           // An extension without the probe, or one that did not answer: not known.
-          return 'unknown';
+          return { state: 'unknown' };
         }
       },
       vaultUris: (item) => vault.uris(item),

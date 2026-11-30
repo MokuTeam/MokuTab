@@ -69,7 +69,22 @@ export interface TabIdentity {
   user: string | null;
   role: string | null;
   role_id: string | null;
+  no_tab?: boolean;
 }
+
+export type SessionState = 'alive' | 'dead' | 'unknown';
+
+export interface ProbeIdentity {
+  user: string;
+  role_id: string | null;
+}
+
+export interface SessionProbeResult {
+  state: SessionState;
+  identity?: ProbeIdentity;
+}
+
+export type SessionStateAnswer = SessionState | SessionProbeResult;
 
 export interface NsDeps {
   store: NsStoreClient;
@@ -81,9 +96,10 @@ export interface NsDeps {
   /**
    * Whether the profile's session for the host is logged in: dead only when
    * card.nl lands on a login page of the host; unknown when that could not be
-   * told (network, 429, 5xx, an older extension).
+   * told (network, 429, 5xx, an older extension). When alive, may carry the
+   * user email and role_id extracted from the probe response.
    */
-  sessionState(profile: string, host: string): Promise<'alive' | 'dead' | 'unknown'>;
+  sessionState(profile: string, host: string): Promise<SessionStateAnswer>;
   vaultUris(item: string): Promise<VaultUri[]>;
   /** The username of a vault item (never its password). */
   vaultUsername(item: string): Promise<string>;
@@ -96,10 +112,31 @@ export interface NsDeps {
 }
 
 type Json = Record<string, any>;
-type UserSource = 'args' | 'vault' | 'remembered' | 'tab';
+type UserSource = 'args' | 'vault' | 'remembered' | 'tab' | 'probe';
 interface Who {
   user: string | null;
   source: UserSource | null;
+}
+
+function normalizeProbe(answer: SessionStateAnswer): SessionProbeResult {
+  if (typeof answer === 'string') return { state: answer };
+  const state: SessionState =
+    answer?.state === 'alive' || answer?.state === 'dead' ? answer.state : 'unknown';
+  if (
+    state === 'alive' &&
+    typeof answer?.identity?.user === 'string' &&
+    answer.identity.user.trim()
+  ) {
+    const role_id =
+      typeof answer.identity.role_id === 'string' && answer.identity.role_id.trim()
+        ? answer.identity.role_id.trim()
+        : null;
+    return {
+      state,
+      identity: { user: answer.identity.user.trim().toLowerCase(), role_id },
+    };
+  }
+  return { state };
 }
 
 class ToolRefusal extends Error {
@@ -515,13 +552,15 @@ export class NsSessionTools {
         return { ok: false, code: 'could_not_check' };
       }
       if (local) {
-        const state = await this.probe(account, profile);
-        if (state === 'unknown') return { ok: false, code: 'could_not_check' };
-        if (state === 'alive') {
-          const identity = await this.deps.tabIdentity(profile, account.host).catch(() => null);
-          const current = identity?.user
-            ? identity.user.trim().toLowerCase()
-            : this.deps.users.get(profile, account.account);
+        const probed = await this.probeDetailed(account, profile);
+        if (probed.state === 'unknown') return { ok: false, code: 'could_not_check' };
+        if (probed.state === 'alive') {
+          let current: string | null = probed.identity?.user ?? null;
+          if (!current) {
+            const identity = await this.deps.tabIdentity(profile, account.host).catch(() => null);
+            current = identity?.user ? identity.user.trim().toLowerCase() : null;
+          }
+          if (!current) current = this.deps.users.get(profile, account.account);
           if (!current || !user) return { ok: false, code: 'could_not_check' };
           if (current !== user.toLowerCase()) return { ok: false, code: 'other_user' };
           return { ok: true, url, action: 'opened' };
@@ -628,14 +667,18 @@ export class NsSessionTools {
     return result.state === 'published' || result.state === 'unchanged';
   }
 
-  /** Whether the profile's session for the host is logged in (alive, dead or unknown). */
-  async probe(account: NsAccount, profile: string): Promise<'alive' | 'dead' | 'unknown'> {
-    if (this.isExcluded(account, profile)) return 'unknown';
+  private async probeDetailed(account: NsAccount, profile: string): Promise<SessionProbeResult> {
+    if (this.isExcluded(account, profile)) return { state: 'unknown' };
     try {
-      return await this.deps.sessionState(profile, account.host);
+      return normalizeProbe(await this.deps.sessionState(profile, account.host));
     } catch {
-      return 'unknown';
+      return { state: 'unknown' };
     }
+  }
+
+  /** Whether the profile's session for the host is logged in (alive, dead or unknown). */
+  async probe(account: NsAccount, profile: string): Promise<SessionState> {
+    return (await this.probeDetailed(account, profile)).state;
   }
 
   /**
@@ -812,7 +855,7 @@ export class NsSessionTools {
     for (const c of local) if (typeof c?.value === 'string') secrets.push(c.value);
     const localSession = sessionCookie(local, account.host);
     if (localSession && fingerprint(localSession.value) === fp) {
-      const probed = await this.deps.sessionState(profile, account.host);
+      const { state: probed } = normalizeProbe(await this.deps.sessionState(profile, account.host));
       if (probed === 'alive') {
         if (entryUser) this.deps.users.set(profile, account.account, entryUser);
         return { state: 'already_live', ...meta };
@@ -902,44 +945,48 @@ export class NsSessionTools {
         note: `no ${SESSION_COOKIE} for ${account.host} in this profile`,
       };
     }
-    let probeState: 'alive' | 'dead' | 'unknown' | null = null;
-    let abortProbe: () => void = () => undefined;
-    const probeAborted = new Promise<'aborted'>((resolve) => {
-      abortProbe = () => resolve('aborted');
+    let probeDone: SessionProbeResult | null = null;
+    let stopWait: () => void = () => undefined;
+    const waitStopped = new Promise<'stopped'>((resolve) => {
+      stopWait = () => resolve('stopped');
     });
+    const shouldStopWait = () =>
+      probeDone !== null && (probeDone.state !== 'alive' || Boolean(probeDone.identity?.user));
     const probePromise = this.deps.sessionState(profile, account.host).then(
-      (state) => {
-        probeState = state;
-        if (state !== 'alive') abortProbe();
-        return state;
+      (raw) => {
+        const res = normalizeProbe(raw);
+        probeDone = res;
+        if (res.state !== 'alive' || Boolean(res.identity?.user)) stopWait();
+        return res;
       },
       (err) => {
-        probeState = 'unknown';
-        abortProbe();
+        probeDone = { state: 'unknown' };
+        stopWait();
         throw err;
       },
     );
-    const probeEnded = () => probeState === 'dead' || probeState === 'unknown';
     const waitIdentity = async (): Promise<TabIdentity | null> => {
       let id = await this.deps.tabIdentity(profile, account.host).catch(() => null);
-      if (args.transparent !== true || id?.user) return id;
+      if (args.transparent !== true || id?.user || id?.no_tab) return id;
       // A tab right after a login may still be loading: wait for it a while
-      // rather than store a session without its user, unless the probe fails.
+      // rather than store a session without its user, unless the probe settles
+      // with a user or non-alive state, or no tab of the host is open.
       const deadline = this.deps.now() + IDENTITY_WAIT_MS;
-      while (!id?.user && !probeEnded()) {
+      while (!id?.user && !id?.no_tab && !shouldStopWait()) {
         const remaining = deadline - this.deps.now();
         if (remaining <= 0) break;
         const step = Math.min(IDENTITY_POLL_MS, remaining);
         const outcome = await Promise.race([
           this.deps.sleep(step).then(() => 'slept' as const),
-          probeAborted,
+          waitStopped,
         ]);
-        if (outcome === 'aborted' || probeEnded()) break;
+        if (outcome === 'stopped' || shouldStopWait()) break;
         id = await this.deps.tabIdentity(profile, account.host).catch(() => null);
       }
       return id;
     };
-    const [probed, identity] = await Promise.all([probePromise, waitIdentity()]);
+    const [probeResult, identity] = await Promise.all([probePromise, waitIdentity()]);
+    const probed = probeResult.state;
     if (probed === 'dead') {
       return {
         state: 'no_session',
@@ -955,18 +1002,26 @@ export class NsSessionTools {
       };
     }
     const tabUser = identity?.user ? identity.user.trim().toLowerCase() : null;
+    const probeUser = probeResult.identity?.user
+      ? probeResult.identity.user.trim().toLowerCase()
+      : null;
+    const liveUser = probeUser ?? tabUser;
+    const tabAgrees = Boolean(tabUser && liveUser === tabUser);
     const fromVault = await this.vaultUser(args.vault_item, account);
-    if (tabUser && fromVault && tabUser !== fromVault) {
+    if (liveUser && fromVault && liveUser !== fromVault) {
       throw new ToolRefusal(
         'UserMismatch',
-        "the account's open tab is logged in as another user than the vault item's; nothing was sent",
+        tabAgrees
+          ? "the account's open tab is logged in as another user than the vault item's; nothing was sent"
+          : "the profile's session is logged in as another user than the vault item's; nothing was sent",
       );
     }
     let who: Who;
-    if (tabUser) who = { user: tabUser, source: 'tab' };
+    if (tabAgrees) who = { user: liveUser!, source: 'tab' };
+    else if (probeUser) who = { user: probeUser, source: 'probe' };
     else if (args.transparent === true) {
-      // Reported by the extension, not asked for: without an open tab the user
-      // is not known, and a remembered user may be someone else's session.
+      // Reported by the extension, not asked for: without an open tab or probe
+      // identity the user is not known, and a remembered user may be someone else's.
       who = { user: null, source: null };
     } else if (fromVault) who = { user: fromVault, source: 'vault' };
     else if (typeof args.user === 'string' && args.user.trim()) {
@@ -975,6 +1030,10 @@ export class NsSessionTools {
       const remembered = this.deps.users.get(profile, account.account);
       who = { user: remembered, source: remembered ? 'remembered' : null };
     }
+    const role = tabAgrees ? (identity?.role ?? null) : null;
+    const roleId = tabAgrees
+      ? (identity?.role_id ?? null)
+      : (probeResult.identity?.role_id ?? null);
     const fp = fingerprint(session.value);
     const now = this.deps.now();
     // Whether this account can be renewed without a person (the item has a
@@ -987,8 +1046,8 @@ export class NsSessionTools {
         account: account.account,
         user: who.user,
         host: account.host,
-        role: identity?.role ?? null,
-        role_id: identity?.role_id ?? null,
+        role,
+        role_id: roleId,
         fp,
         cookies: forStore(cookies),
         origin: { machine: this.deps.machine, profile },
@@ -1027,7 +1086,7 @@ export class NsSessionTools {
       state: bodyOf(answer)?.stored === false ? 'unchanged' : 'published',
       account: account.account,
       ...this.userFields(who.user, who.source),
-      role: identity?.role ?? null,
+      role,
       fp,
       generation: bodyOf(answer)?.generation ?? null,
     };

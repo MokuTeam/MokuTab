@@ -132,15 +132,151 @@ const LOGIN_PATH = /\/app\/login\/|\/pages\/customerlogin|loginchallenge|\/next\
 
 export type NsSessionState = 'alive' | 'dead' | 'unknown';
 
+export interface NsProbeIdentity {
+  user: string;
+  role_id: string | null;
+}
+
+export interface NsProbeResult {
+  state: NsSessionState;
+  identity?: NsProbeIdentity;
+}
+
+const STRICT_EMAIL =
+  /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const ROLE_ID_RE = /^[0-9A-Za-z_.-]{1,64}$/;
+const MAX_FIELDS_SCAN = 8192;
+
+function validEmail(raw: string): string | null {
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized || normalized.length > 254 || !STRICT_EMAIL.test(normalized)) return null;
+  const at = normalized.indexOf('@');
+  const local = normalized.slice(0, at);
+  if (local.length > 64 || local.startsWith('.') || local.endsWith('.') || local.includes('..')) {
+    return null;
+  }
+  return Array.from(normalized).join('');
+}
+
+function validRoleId(raw: unknown): string | null {
+  const str =
+    typeof raw === 'number' && Number.isFinite(raw)
+      ? String(raw)
+      : typeof raw === 'string'
+        ? raw.trim()
+        : '';
+  if (!str || !ROLE_ID_RE.test(str)) return null;
+  return Array.from(str).join('');
+}
+
+function sliceBalancedObject(text: string, startBrace: number): string | null {
+  const end = Math.min(text.length, startBrace + MAX_FIELDS_SCAN);
+  let depth = 0;
+  let quote: '"' | "'" | null = null;
+  let escaped = false;
+  for (let i = startBrace; i < end; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '{') {
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return text.slice(startBrace, i + 1);
+    }
+  }
+  return null;
+}
+
+/**
+ * Extract only the user email and role id from a live NetSuite page HTML:
+ * the HTML comment EMAIL [...] first, else "user_name" of api.fields.set;
+ * role_id from "user_role" of api.fields.set. Never returns or logs anything
+ * else from the page.
+ */
+export function extractProbeIdentity(html: string): NsProbeIdentity | null {
+  let commentEmail: string | null = null;
+  const commentRe = /<!--([\s\S]*?)-->/g;
+  for (const m of html.matchAll(commentRe)) {
+    const emailMatch = /\bEMAIL\s*\[\s*([^\]]+?)\s*\]/.exec(m[1]);
+    if (emailMatch) {
+      const candidate = validEmail(emailMatch[1]);
+      if (candidate) {
+        commentEmail = candidate;
+        break;
+      }
+    }
+  }
+
+  let apiUserName: string | null = null;
+  let apiUserRole: unknown = null;
+  const fieldsRe = /['"]api\.fields\.set['"]\s*,\s*\{/g;
+  for (const m of html.matchAll(fieldsRe)) {
+    const braceStart = (m.index ?? 0) + m[0].length - 1;
+    const slice = sliceBalancedObject(html, braceStart);
+    if (!slice) continue;
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      const val = JSON.parse(slice);
+      if (val && typeof val === 'object' && !Array.isArray(val)) {
+        parsed = val as Record<string, unknown>;
+      }
+    } catch {
+      parsed = null;
+    }
+    if (parsed) {
+      if (apiUserName === null && typeof parsed.user_name === 'string') {
+        apiUserName = parsed.user_name;
+      }
+      if (apiUserRole === null && parsed.user_role !== undefined && parsed.user_role !== null) {
+        apiUserRole = parsed.user_role;
+      }
+    } else {
+      if (apiUserName === null) {
+        const u = /['"]user_name['"]\s*:\s*['"]([^'"]+)['"]/.exec(slice);
+        if (u) apiUserName = u[1];
+      }
+      if (apiUserRole === null) {
+        const r = /['"]user_role['"]\s*:\s*(?:(\d+)|['"]([^'"]+)['"])/.exec(slice);
+        if (r) apiUserRole = r[1] ?? r[2];
+      }
+    }
+    if (apiUserName !== null && apiUserRole !== null) break;
+  }
+
+  const user = commentEmail ?? (apiUserName ? validEmail(apiUserName) : null);
+  if (!user) return null;
+  return { user, role_id: validRoleId(apiUserRole) };
+}
+
+function cancelBody(response: Response): void {
+  try {
+    void response.body?.cancel().catch(() => {});
+  } catch {
+    /* no body */
+  }
+}
+
 /**
  * Whether this profile's session for the host is logged in, by where card.nl
  * ends with the profile's cookies (redirects followed: a role's home page may
  * be another page, mainsetup.nl). Dead only on a login page of the account
  * host; the role chooser (chooserole.nl) is a live session waiting for a pick.
  * A network error, 429, 5xx, any other error status or another host is
- * unknown: never taken for dead.
+ * unknown: never taken for dead. When alive, reads the response text solely
+ * to extract { user, role_id } and discards the page HTML immediately.
  */
-export async function probeNsSession(payload: any): Promise<{ state: NsSessionState }> {
+export async function probeNsSession(payload: any): Promise<NsProbeResult> {
   const host = accountHost(payload);
   let response: Response;
   // The probe's own request may make NetSuite set a cookie (a login page
@@ -159,30 +295,49 @@ export async function probeNsSession(payload: any): Promise<{ state: NsSessionSt
     probing.set(host, Math.max(0, (probing.get(host) ?? 1) - 1));
     quietFor(host, PROBE_QUIET_AFTER_MS);
   }
-  // Only the URL matters: never read (or keep) the page.
-  try {
-    void response.body?.cancel().catch(() => {});
-  } catch {
-    /* no body */
-  }
   let final: URL;
   try {
     final = new URL(response.url);
   } catch {
+    cancelBody(response);
     return { state: 'unknown' };
   }
-  if (final.hostname !== host) return { state: 'unknown' };
-  if (/chooserole\.nl$/i.test(final.pathname)) return { state: 'alive' };
-  if (LOGIN_PATH.test(final.pathname)) return { state: 'dead' };
-  return { state: response.ok ? 'alive' : 'unknown' };
+  if (final.hostname !== host) {
+    cancelBody(response);
+    return { state: 'unknown' };
+  }
+  const isChooser = /chooserole\.nl$/i.test(final.pathname);
+  if (!isChooser && LOGIN_PATH.test(final.pathname)) {
+    cancelBody(response);
+    return { state: 'dead' };
+  }
+  if (!isChooser && !response.ok) {
+    cancelBody(response);
+    return { state: 'unknown' };
+  }
+  if (typeof response.text === 'function') {
+    let html: string | null = null;
+    try {
+      html = await response.text();
+    } catch {
+      return { state: 'alive' };
+    }
+    const identity = html ? extractProbeIdentity(html) : null;
+    html = null;
+    return identity ? { state: 'alive', identity } : { state: 'alive' };
+  }
+  cancelBody(response);
+  return { state: 'alive' };
 }
 
 /** The user and role of an open, logged-in tab of the account (MAIN world nlapiGetContext). */
 export async function nsTabIdentity(payload: any): Promise<{
   identity: { user: string | null; role: string | null; role_id: string | null } | null;
+  no_tab?: boolean;
 }> {
   const host = accountHost(payload);
   const tabs = await chrome.tabs.query({ url: `https://${host}/*` });
+  if (tabs.length === 0) return { identity: null, no_tab: true };
   const candidates = tabs
     .filter(
       (t) =>
