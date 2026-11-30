@@ -19,6 +19,8 @@ import {
   vaultItemIsFor,
   type NsCookie,
   type NsDeps,
+  type SessionStateAnswer,
+  type TabIdentity,
 } from './session-tools';
 import { NsStoreClient, parseTokenFile, type StoreIo } from './store-client';
 import { IMPORT_GUARD_MS, NsTransparent, TOUCH_EVERY_MS, targetUrl } from './transparent';
@@ -194,8 +196,8 @@ describe('store client', () => {
 interface FakeBrowser {
   cookies: NsCookie[];
   written: NsCookie[][];
-  identity: { user: string | null; role: string | null; role_id: string | null } | null;
-  probe: 'alive' | 'dead' | 'unknown';
+  identity: TabIdentity | null;
+  probe: SessionStateAnswer;
 }
 
 const ITEM = '081555dc-d350-485b-99ae-b4ed017046b4';
@@ -2272,5 +2274,214 @@ describe('operator config controls', () => {
     expect(
       await tr.onChanged({ host: '1234567.app.netsuite.com', transparent_override: true }, 'work'),
     ).toEqual({ state: 'published' });
+  });
+});
+
+describe('probe identity and no_tab publish', () => {
+  const USER = 'user@example.com';
+
+  test('no open tab + probe identity publishes at once with user_source probe and no 15 s wait', async () => {
+    const h = toolsWith(
+      { 'POST /entry': () => ({ status: 200, body: { ok: true, stored: true, generation: 2 } }) },
+      {
+        cookies: [cookie('JSESSIONID', SECRET)],
+        identity: { user: null, role: null, role_id: null, no_tab: true },
+        probe: { state: 'alive', identity: { user: 'User@Example.com', role_id: '1009' } },
+      },
+    );
+    const res = await h.tools.publishChanged(normalizeAccount('1234567_SB1')!, 'work', true);
+    expect(res).toMatchObject({
+      state: 'published',
+      account: '1234567_SB1',
+      user: USER,
+      user_source: 'probe',
+      role: null,
+      generation: 2,
+    });
+    expect(h.sleeps).toEqual([]);
+    expect(h.store.calls[0].body).toMatchObject({
+      account: '1234567_SB1',
+      user: USER,
+      role: null,
+      role_id: '1009',
+    });
+    expect(h.users.get('work', '1234567_SB1')).toBe(USER);
+  });
+
+  test('loading tab + delayed probe identity cancels the 15 s wait as soon as probe settles', async () => {
+    const clock = Date.parse('2026-11-30T15:00:00Z');
+    const store = fakeStore({
+      'POST /entry': () => ({ status: 200, body: { ok: true, stored: true, generation: 1 } }),
+    });
+    const { client } = clientWith(store.fetchFn);
+    const usersFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ns-probe-id-')), 'u.json');
+    let resolveProbe: (v: SessionStateAnswer) => void = () => undefined;
+    const sleeps: number[] = [];
+    const tools = new NsSessionTools({
+      store: client,
+      users: new ExpectedUsers(
+        () => usersFile,
+        () => clock,
+        () => [],
+      ),
+      readCookies: async () => [cookie('JSESSIONID', SECRET)],
+      writeCookies: async () => 1,
+      tabIdentity: async () => null,
+      sessionState: () =>
+        new Promise<SessionStateAnswer>((resolve) => {
+          resolveProbe = resolve;
+        }),
+      vaultUris: async () => [],
+      vaultUsername: async () => USER,
+      connectedProfiles: () => ['work'],
+      machine: 'laptop',
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        return new Promise<void>(() => undefined);
+      },
+      now: () => clock,
+    });
+    const start = clock;
+    const pending = tools.publishChanged(normalizeAccount('1234567_SB1')!, 'work', true);
+    await Promise.resolve();
+    await Promise.resolve();
+    resolveProbe({ state: 'alive', identity: { user: USER, role_id: '1009' } });
+    const res = await pending;
+    expect(res).toMatchObject({ state: 'published', user: USER, user_source: 'probe' });
+    expect(sleeps).toHaveLength(1);
+    expect(clock - start).toBe(0);
+  });
+
+  test('tab identity wins over probe identity including role and role_id', async () => {
+    const h = toolsWith(
+      { 'POST /entry': () => ({ status: 200, body: { ok: true, stored: true, generation: 3 } }) },
+      {
+        cookies: [cookie('JSESSIONID', SECRET)],
+        identity: { user: 'tab.user@example.com', role: 'Administrator', role_id: '3' },
+        probe: { state: 'alive', identity: { user: USER, role_id: '1009' } },
+      },
+    );
+    const res = await h.tools.publishChanged(normalizeAccount('1234567_SB1')!, 'work', false);
+    expect(res).toMatchObject({
+      state: 'published',
+      user: 'tab.user@example.com',
+      user_source: 'tab',
+      role: 'Administrator',
+    });
+    expect(h.store.calls[0].body).toMatchObject({
+      user: 'tab.user@example.com',
+      role: 'Administrator',
+      role_id: '3',
+    });
+  });
+
+  test('UserMismatch also applies to probe identity when no tab is open', async () => {
+    const h = toolsWith(
+      { 'POST /entry': () => ({ status: 200, body: { ok: true, stored: true, generation: 1 } }) },
+      {
+        cookies: [cookie('JSESSIONID', SECRET)],
+        identity: { user: null, role: null, role_id: null, no_tab: true },
+        probe: { state: 'alive', identity: { user: USER, role_id: '1009' } },
+      },
+      { totp: true },
+    );
+    const refused = await h.tools.call(
+      'netsuite_session_publish',
+      { account: '1234567_SB1', vault_item: ITEM },
+      'work',
+    );
+    expect(parse(refused).error.code).toBe('UserMismatch');
+    expect(JSON.stringify(refused).toLowerCase()).not.toContain('support_user');
+    expect(h.store.calls).toEqual([]);
+
+    // Matching probe user succeeds and still sets auto_renew from the checked vault item.
+    h.browser.probe = {
+      state: 'alive',
+      identity: { user: 'Support_User@example.com', role_id: '1009' },
+    };
+    const ok = parse(
+      await h.tools.call(
+        'netsuite_session_publish',
+        { account: '1234567_SB1', vault_item: ITEM },
+        'work',
+      ),
+    );
+    expect(ok).toMatchObject({
+      state: 'published',
+      user: 'support_user@example.com',
+      user_source: 'probe',
+    });
+    expect(h.store.calls[0].body).toMatchObject({
+      user: 'support_user@example.com',
+      role_id: '1009',
+      auto_renew: true,
+    });
+  });
+
+  test('probe without identity keeps the 15 s wait for loading tabs and stops at once on no_tab', async () => {
+    const loading = toolsWith(
+      { 'POST /entry': () => ({ status: 200, body: { ok: true, stored: true, generation: 1 } }) },
+      {
+        cookies: [cookie('JSESSIONID', SECRET)],
+        identity: null,
+        probe: { state: 'alive' },
+      },
+    );
+    const loadingRes = await loading.tools.publishChanged(
+      normalizeAccount('1234567_SB1')!,
+      'work',
+      false,
+    );
+    expect(loadingRes).toMatchObject({ state: 'published', user: null });
+    expect(loading.sleeps).toEqual(Array(15).fill(1_000));
+
+    const noTab = toolsWith(
+      { 'POST /entry': () => ({ status: 200, body: { ok: true, stored: true, generation: 1 } }) },
+      {
+        cookies: [cookie('JSESSIONID', SECRET)],
+        identity: { user: null, role: null, role_id: null, no_tab: true },
+        probe: { state: 'alive' },
+      },
+    );
+    const noTabRes = await noTab.tools.publishChanged(
+      normalizeAccount('1234567_SB1')!,
+      'work',
+      false,
+    );
+    expect(noTabRes).toMatchObject({ state: 'published', user: null });
+    expect(noTab.sleeps).toEqual([]);
+  });
+
+  test('popupOpen falls back to probe identity when no tab is open and no user is remembered', async () => {
+    const h = toolsWith(
+      {
+        'GET /list': () => ({
+          status: 200,
+          body: {
+            ok: true,
+            entries: [
+              { account: '1234567', user: USER, state: 'live', fp: '11111111' },
+              { account: '1234567', user: 'other@example.com', state: 'live', fp: '22222222' },
+            ],
+          },
+        }),
+      },
+      {
+        cookies: [cookie('JSESSIONID', SECRET, '1234567.app.netsuite.com')],
+        identity: { user: null, role: null, role_id: null, no_tab: true },
+        probe: { state: 'alive', identity: { user: USER, role_id: '1009' } },
+      },
+    );
+    expect(await h.tools.popupOpen({ account: '1234567', user: USER }, 'work')).toEqual({
+      ok: true,
+      url: 'https://1234567.app.netsuite.com/app/center/card.nl',
+      action: 'opened',
+    });
+    expect(
+      await h.tools.popupOpen({ account: '1234567', user: 'other@example.com' }, 'work'),
+    ).toEqual({
+      ok: false,
+      code: 'other_user',
+    });
   });
 });

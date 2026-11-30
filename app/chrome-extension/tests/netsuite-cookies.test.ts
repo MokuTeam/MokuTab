@@ -5,6 +5,7 @@
 
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import {
+  extractProbeIdentity,
   nsTabIdentity,
   probeNsSession,
   readNsCookies,
@@ -145,6 +146,106 @@ describe('probeNsSession', () => {
       expect(await probeNsSession({ host: HOST })).toEqual({ state: 'unknown' });
     }
   });
+
+  const htmlAnswer = (html: string, path = '/app/center/card.nl') =>
+    vi.fn(
+      async () =>
+        ({
+          ok: true,
+          status: 200,
+          url: `https://${HOST}${path}`,
+          text: async () => html,
+          body: { cancel },
+        }) as any,
+    );
+
+  test('extracts email from HTML comment when alive, with no other page strings kept', async () => {
+    const html =
+      '<!-- COMPID [ 1234567 ]  EMAIL [ User@Example.com ] URL [ /app/center/card.nl ] -->' +
+      '<html><body>Welcome Secret Token</body></html>';
+    (globalThis as any).fetch = htmlAnswer(html);
+    const res = await probeNsSession({ host: HOST });
+    expect(res).toEqual({
+      state: 'alive',
+      identity: { user: 'user@example.com', role_id: null },
+    });
+    expect(JSON.stringify(res)).not.toContain('Secret');
+  });
+
+  test('extracts user_name and user_role from api.fields.set when comment is absent', async () => {
+    const html =
+      '<script>NL.call("api.fields.set", {"user_id":"1234567_919423","user_name":"User@Example.com","user_role":1009,"secret":"do-not-keep"});</script>';
+    (globalThis as any).fetch = htmlAnswer(html);
+    const res = await probeNsSession({ host: HOST });
+    expect(res).toEqual({
+      state: 'alive',
+      identity: { user: 'user@example.com', role_id: '1009' },
+    });
+    expect(JSON.stringify(res)).not.toContain('919423');
+    expect(JSON.stringify(res)).not.toContain('do-not-keep');
+  });
+
+  test('prefers comment email over api.fields.set user_name while still taking role_id', async () => {
+    const html =
+      '<!-- COMPID [ 1234567 ]  EMAIL [ Comment.User@Example.com ] URL [ /app/center/card.nl ] -->' +
+      '<script>x("api.fields.set", {"user_name":"api.user@example.com","user_role":1009});</script>';
+    (globalThis as any).fetch = htmlAnswer(html);
+    expect(await probeNsSession({ host: HOST })).toEqual({
+      state: 'alive',
+      identity: { user: 'comment.user@example.com', role_id: '1009' },
+    });
+  });
+
+  test('returns no identity when neither form is present or email is malformed', async () => {
+    (globalThis as any).fetch = htmlAnswer('<html><body><div>Logged in</div></body></html>');
+    expect(await probeNsSession({ host: HOST })).toEqual({ state: 'alive' });
+
+    for (const bad of ['not-an-email', 'user@localhost', 'a b@example.com', '.a@example.com']) {
+      expect(extractProbeIdentity(`<!-- EMAIL [ ${bad} ] -->`)).toBeNull();
+      expect(
+        extractProbeIdentity(
+          `<script>f("api.fields.set", {"user_name":"${bad}","user_role":3})</script>`,
+        ),
+      ).toBeNull();
+    }
+  });
+
+  test('ignores unrelated emails elsewhere in the page body', async () => {
+    const withComment =
+      '<div>body@example.com</div>' +
+      '<!-- COMPID [ 1234567 ]  EMAIL [ user@example.com ] URL [ /app/center/card.nl ] -->' +
+      '<script>var contact = "other@example.com";</script>';
+    expect(extractProbeIdentity(withComment)).toEqual({
+      user: 'user@example.com',
+      role_id: null,
+    });
+
+    const bodyOnly = '<div>body@example.com</div><script>var x = "other@example.com";</script>';
+    expect(extractProbeIdentity(bodyOnly)).toBeNull();
+  });
+
+  test('dead and unknown responses cancel the body and never read HTML', async () => {
+    const text = vi.fn(async () => '<!-- EMAIL [ user@example.com ] -->');
+    (globalThis as any).fetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      url: `https://${HOST}/app/login/secure/enterpriselogin.nl`,
+      text,
+      body: { cancel },
+    }));
+    expect(await probeNsSession({ host: HOST })).toEqual({ state: 'dead' });
+    expect(text).not.toHaveBeenCalled();
+
+    (globalThis as any).fetch = vi.fn(async () => ({
+      ok: false,
+      status: 503,
+      url: `https://${HOST}/app/center/card.nl`,
+      text,
+      body: { cancel },
+    }));
+    expect(await probeNsSession({ host: HOST })).toEqual({ state: 'unknown' });
+    expect(text).not.toHaveBeenCalled();
+  });
 });
 
 describe('the module gate', () => {
@@ -263,5 +364,10 @@ describe('nsTabIdentity', () => {
       executeScript: vi.fn(async () => [{ result: null }]),
     };
     expect(await nsTabIdentity({ host: HOST })).toEqual({ identity: null });
+
+    (globalThis as any).chrome.tabs = {
+      query: vi.fn(async () => []),
+    };
+    expect(await nsTabIdentity({ host: HOST })).toEqual({ identity: null, no_tab: true });
   });
 });

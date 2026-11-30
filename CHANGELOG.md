@@ -4,6 +4,12 @@ All notable changes to MokuTab, called WorkatoMCP before 2.0. Versions refer to 
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions. Dates are the commit dates of the corresponding release.
 
+## Unreleased
+
+### Fixed
+
+- **NetSuite transparent publish without an open tab.** `probeNsSession` extracts only the validated lower-case email (from the `EMAIL [...]` HTML comment first, else `user_name` in `api.fields.set`) and `user_role` from a live `card.nl` response and drops the HTML immediately. `nsTabIdentity` returns `no_tab: true` when no tab of the account host is open so `publish()` stops waiting at once instead of polling for 15 s, falls back to the probe identity (`user_source: "probe"` when no open tab gave the user), enforces `UserMismatch` against whichever identity was found, and reuses the probe identity as a fallback in `popupOpen`.
+
 ## bridge 2.4.3 · shared 2.4.3 (2026-11-30)
 
 ### Added
