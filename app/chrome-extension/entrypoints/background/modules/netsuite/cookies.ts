@@ -183,9 +183,18 @@ export async function nsTabIdentity(payload: any): Promise<{
 }> {
   const host = accountHost(payload);
   const tabs = await chrome.tabs.query({ url: `https://${host}/*` });
-  const candidates = tabs.filter(
-    (t) => typeof t.id === 'number' && t.status === 'complete' && !/\/login\//.test(t.url || ''),
-  );
+  const candidates = tabs
+    .filter(
+      (t) =>
+        typeof t.id === 'number' &&
+        !LOGIN_PATH.test(t.url || '') &&
+        !LOGIN_PATH.test(t.pendingUrl || ''),
+    )
+    .sort((a, b) => {
+      const activeDiff = Number(Boolean(b.active)) - Number(Boolean(a.active));
+      if (activeDiff !== 0) return activeDiff;
+      return Number(b.status === 'complete') - Number(a.status === 'complete');
+    });
   for (const tab of candidates) {
     try {
       const [frame] = await chrome.scripting.executeScript({
@@ -196,10 +205,12 @@ export async function nsTabIdentity(payload: any): Promise<{
             const w = window as any;
             if (typeof w.nlapiGetContext !== 'function') return null;
             const c = w.nlapiGetContext();
+            const rawEmail = c?.getEmail ? String(c.getEmail()).trim() : '';
+            if (!rawEmail) return null;
             return {
-              user: c.getEmail ? String(c.getEmail()) : null,
-              role: c.getRole ? String(c.getRole()) : null,
-              role_id: c.getRoleId ? String(c.getRoleId()) : null,
+              user: rawEmail,
+              role: c?.getRole ? String(c.getRole()) : null,
+              role_id: c?.getRoleId ? String(c.getRoleId()) : null,
             };
           } catch {
             return null;

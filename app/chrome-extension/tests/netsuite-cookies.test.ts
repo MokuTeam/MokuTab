@@ -5,6 +5,7 @@
 
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import {
+  nsTabIdentity,
   probeNsSession,
   readNsCookies,
   writeNsCookies,
@@ -175,5 +176,92 @@ describe('the module gate', () => {
       error: 'the NetSuite module is switched off',
     });
     expect(handler).not.toHaveBeenCalled();
+  });
+});
+
+describe('nsTabIdentity', () => {
+  test('reads nlapiGetContext from loading or complete non-login tabs, prioritizing active then complete', async () => {
+    const queried: number[] = [];
+    (globalThis as any).chrome.tabs = {
+      query: vi.fn(async () => [
+        {
+          id: 1,
+          active: false,
+          status: 'complete',
+          url: `https://${HOST}/app/login/secure/enterpriselogin.nl`,
+        },
+        {
+          id: 2,
+          active: true,
+          status: 'loading',
+          url: `https://${HOST}/app/center/card.nl`,
+          pendingUrl: `https://${HOST}/app/login/secure/enterpriselogin.nl`,
+        },
+        {
+          id: 3,
+          active: false,
+          status: 'loading',
+          url: `https://${HOST}/app/center/card.nl`,
+        },
+        {
+          id: 4,
+          active: false,
+          status: 'complete',
+          url: `https://${HOST}/app/center/card.nl`,
+        },
+        {
+          id: 5,
+          active: true,
+          status: 'loading',
+          url: `https://${HOST}/app/center/card.nl`,
+        },
+      ]),
+    };
+    (globalThis as any).chrome.scripting = {
+      executeScript: vi.fn(async ({ target }: any) => {
+        queried.push(target.tabId);
+        if (target.tabId === 5) return [{ result: null }];
+        if (target.tabId === 4) {
+          return [{ result: { user: 'a@example.com', role: '3', role_id: 'admin' } }];
+        }
+        return [{ result: { user: 'b@example.com', role: '3', role_id: 'user' } }];
+      }),
+    };
+    const out = await nsTabIdentity({ host: HOST });
+    // Tab 1 (login url) and Tab 2 (login pendingUrl) skipped; Tab 5 (active) tried first, then Tab 4 (complete).
+    expect(queried).toEqual([5, 4]);
+    expect(out).toEqual({ identity: { user: 'a@example.com', role: '3', role_id: 'admin' } });
+  });
+
+  test('reads nlapiGetContext from a loading tab when no complete tab exists and returns null if unavailable', async () => {
+    (globalThis as any).chrome.tabs = {
+      query: vi.fn(async () => [
+        { id: 10, active: true, status: 'loading', url: `https://${HOST}/app/center/card.nl` },
+      ]),
+    };
+    (globalThis as any).chrome.scripting = {
+      executeScript: vi.fn(async ({ func }: any) => {
+        (globalThis as any).window = {
+          nlapiGetContext: () => ({
+            getEmail: () => '  user@example.com  ',
+            getRole: () => 3,
+            getRoleId: () => 'customrole3',
+          }),
+        };
+        try {
+          return [{ result: func() }];
+        } finally {
+          delete (globalThis as any).window;
+        }
+      }),
+    };
+    expect(await nsTabIdentity({ host: HOST })).toEqual({
+      identity: { user: 'user@example.com', role: '3', role_id: 'customrole3' },
+    });
+
+    (globalThis as any).chrome.scripting = {
+      executeScript: vi.fn(async () => [{ result: null }]),
+    };
+    expect(await nsTabIdentity({ host: HOST })).toEqual({ identity: null });
   });
 });

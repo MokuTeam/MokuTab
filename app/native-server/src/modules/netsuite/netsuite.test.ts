@@ -995,14 +995,14 @@ describe('transparent mode (bridge)', () => {
     expect(off.store.calls).toEqual([]);
   });
 
-  test('a changed session: user from the tab only (null after 30 s without one, never the remembered user); login_at only after a login', async () => {
+  test('a changed session: user from the tab only (null after 15 s without one, never the remembered user); login_at only after a login', async () => {
     const t = setup(
       { cookies: [cookie('JSESSIONID', SECRET)], identity: null },
       { remembered: 'someone.else@example.com' },
     );
     expect(await t.tr.onChanged({ host: HOST }, 'work')).toEqual({ state: 'published' });
-    // It waited for a tab: 10 polls of 3 s.
-    expect(t.sleeps).toEqual(Array(10).fill(3_000));
+    // It waited for a tab: 15 polls of 1 s.
+    expect(t.sleeps).toEqual(Array(15).fill(1_000));
     const first = t.store.calls.find((c) => c.route === '/entry')!;
     expect(first.body.user).toBeNull();
     expect(first.body.login_at).toBeNull();
@@ -1021,7 +1021,7 @@ describe('transparent mode (bridge)', () => {
     (t.tools as any).deps.tabIdentity = async (...a: any[]) =>
       ++polls >= 3 ? { user: USER, role: '3', role_id: 'x' } : real(...a);
     await t.tr.onChanged({ host: HOST }, 'work');
-    expect(t.sleeps).toEqual([3_000, 3_000]);
+    expect(t.sleeps).toEqual([1_000, 1_000]);
     expect(t.s.entry?.user).toBe(USER);
   });
 
@@ -1658,5 +1658,341 @@ describe('phase 2 acceptance fixes', () => {
       /^\[ns-transparent\] activity 1234567_SB2 profile=work -> error Error \d+ms$/,
     );
     expect(lines.join('\n')).not.toContain(SECRET);
+  });
+});
+
+describe('phase 2 follow-ups', () => {
+  const NEW = 'JSESS-FOLLOWUP-9999bbbb';
+  const USER = 'support_user@example.com';
+
+  function statefulStore() {
+    const s = {
+      entries: [] as Array<{
+        user: string | null;
+        value: string;
+        generation: number;
+        origin: any;
+        live: boolean;
+      }>,
+      dead: new Set<string>(),
+    };
+    const routes: Parameters<typeof fakeStore>[0] = {
+      'GET /list': () => ({
+        status: 200,
+        body: {
+          ok: true,
+          entries: s.entries
+            .filter((e) => e.live)
+            .map((e) => ({
+              account: '1234567_SB2',
+              user: e.user,
+              state: 'live',
+              fp: fingerprint(e.value),
+              generation: e.generation,
+              origin: e.origin,
+            })),
+        },
+      }),
+      'GET /entry': (_b, q) => {
+        const live = s.entries.filter((e) => e.live);
+        const wanted = q.get('user');
+        if (wanted) {
+          const hit = live.find((e) => e.user === wanted);
+          return hit
+            ? {
+                status: 200,
+                body: entryBody({
+                  user: hit.user,
+                  generation: hit.generation,
+                  cookies: [cookie('JSESSIONID', hit.value)],
+                }),
+              }
+            : { status: 404, body: { ok: false, code: 'none' } };
+        }
+        if (live.length === 0) return { status: 404, body: { ok: false, code: 'none' } };
+        if (live.length > 1) {
+          return {
+            status: 409,
+            body: {
+              ok: false,
+              code: 'ambiguous_user',
+              users: live.map((e, i) => ({ user: e.user, last_activity: 1000 + i })),
+            },
+          };
+        }
+        const only = live[0];
+        return {
+          status: 200,
+          body: entryBody({
+            user: only.user,
+            generation: only.generation,
+            cookies: [cookie('JSESSIONID', only.value)],
+          }),
+        };
+      },
+      'POST /dead': (b) => {
+        const hit = s.entries.find((e) => e.live && fingerprint(e.value) === b.fp);
+        if (hit) {
+          hit.live = false;
+          s.dead.add(b.fp);
+        }
+        return { status: 200, body: { ok: true, matched: !!hit } };
+      },
+    };
+    return { s, routes };
+  }
+
+  test('publish runs probe and tab identity wait in parallel', async () => {
+    let clock = Date.parse('2026-11-26T15:00:00Z');
+    const store = fakeStore({
+      'POST /entry': () => ({ status: 200, body: { ok: true, stored: true, generation: 1 } }),
+    });
+    const { client } = clientWith(store.fetchFn);
+    const usersFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ns-par-')), 'u.json');
+    let resolveProbe: (v: 'alive' | 'dead' | 'unknown') => void = () => undefined;
+    let idPolls = 0;
+    const tools = new NsSessionTools({
+      store: client,
+      users: new ExpectedUsers(
+        () => usersFile,
+        () => clock,
+        () => [],
+      ),
+      readCookies: async () => [cookie('JSESSIONID', SECRET)],
+      writeCookies: async () => 1,
+      tabIdentity: async () => {
+        idPolls += 1;
+        return idPolls >= 2 ? { user: USER, role: '3', role_id: 'x' } : null;
+      },
+      sessionState: () =>
+        new Promise<'alive' | 'dead' | 'unknown'>((resolve) => {
+          resolveProbe = resolve;
+        }),
+      vaultUris: async () => [],
+      vaultUsername: async () => USER,
+      connectedProfiles: () => ['work'],
+      machine: 'laptop',
+      sleep: async (ms) => {
+        clock += ms;
+      },
+      now: () => clock,
+    });
+    const start = clock;
+    const pending = tools.publishChanged(normalizeAccount('1234567_SB2')!, 'work', true);
+    await Promise.resolve();
+    await Promise.resolve();
+    // Both sessionState and tabIdentity started before either completed.
+    expect(idPolls).toBeGreaterThanOrEqual(1);
+    resolveProbe('alive');
+    const res = await pending;
+    expect(res).toMatchObject({ state: 'published', user: USER });
+    expect(clock - start).toBe(1_000);
+  });
+
+  test('dead or unknown probe cancels the transparent identity wait immediately', async () => {
+    for (const probeState of ['dead', 'unknown'] as const) {
+      const clock = Date.parse('2026-11-26T15:00:00Z');
+      const store = fakeStore({
+        'POST /entry': () => ({ status: 200, body: { ok: true, stored: true, generation: 1 } }),
+      });
+      const { client } = clientWith(store.fetchFn);
+      const usersFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ns-abort-')), 'u.json');
+      const sleeps: number[] = [];
+      let resolveProbe: (v: 'alive' | 'dead' | 'unknown') => void = () => undefined;
+      const tools = new NsSessionTools({
+        store: client,
+        users: new ExpectedUsers(
+          () => usersFile,
+          () => clock,
+          () => [],
+        ),
+        readCookies: async () => [cookie('JSESSIONID', SECRET)],
+        writeCookies: async () => 1,
+        tabIdentity: async () => null,
+        sessionState: () =>
+          new Promise<'alive' | 'dead' | 'unknown'>((resolve) => {
+            resolveProbe = resolve;
+          }),
+        vaultUris: async () => [],
+        vaultUsername: async () => USER,
+        connectedProfiles: () => ['work'],
+        machine: 'laptop',
+        sleep: async (ms) => {
+          sleeps.push(ms);
+          return new Promise<void>(() => undefined);
+        },
+        now: () => clock,
+      });
+      const pending = tools.publishChanged(normalizeAccount('1234567_SB2')!, 'work', true);
+      await Promise.resolve();
+      await Promise.resolve();
+      resolveProbe(probeState);
+      const res = await pending;
+      expect(res.state).toBe(probeState === 'dead' ? 'no_session' : 'probe_unknown');
+      expect(sleeps).toHaveLength(1);
+      expect(store.calls).toEqual([]);
+    }
+  });
+
+  test('heal poll: cheap GET /list when empty, imports expected user when it appears', async () => {
+    const { s, routes } = statefulStore();
+    const t = toolsWith(routes, { cookies: [], probe: 'dead' });
+    t.users.set('work', '1234567_SB2', USER);
+    let now = Date.parse('2026-11-26T15:00:00Z');
+    const tr = new NsTransparent(t.tools, { isOn: () => true, now: () => now });
+
+    expect(await tr.onLanding({ host: HOST, kind: 'tab', tab_id: 7, poll: true }, 'work')).toEqual({
+      action: 'none',
+      reason: 'none',
+    });
+    // Empty store: only GET /list ran; no cookie read, no probe, no GET /entry.
+    expect(t.store.calls.map((c) => `${c.method} ${c.route}`)).toEqual(['GET /list']);
+    expect(t.touched).toEqual([]);
+
+    // Another user logs in while we expect USER: still none, nothing written.
+    s.entries.push({
+      user: 'other@example.com',
+      value: OTHER,
+      generation: 1,
+      origin: { machine: 'server-2', profile: 'other' },
+      live: true,
+    });
+    expect(await tr.onLanding({ host: HOST, kind: 'tab', tab_id: 7, poll: true }, 'work')).toEqual({
+      action: 'none',
+      reason: 'none',
+    });
+    expect(t.browser.written).toEqual([]);
+
+    // Expected user appears: imports and navigates without leaking cookie values.
+    now += 3_000;
+    s.entries.push({
+      user: USER,
+      value: SECRET,
+      generation: 2,
+      origin: { machine: 'server-2', profile: 'other' },
+      live: true,
+    });
+    const healed = await tr.onLanding(
+      { host: HOST, kind: 'tab', tab_id: 7, target: '/app/center/card.nl?x=1', poll: true },
+      'work',
+    );
+    expect(healed).toEqual({
+      action: 'navigate',
+      url: `https://${HOST}/app/center/card.nl?x=1`,
+      fp: fingerprint(SECRET),
+    });
+    expect(t.browser.written).toHaveLength(1);
+    expect(JSON.stringify(healed)).not.toContain(SECRET);
+  });
+
+  test('heal poll without remembered user: single live user imports and remembers; two live users stops', async () => {
+    const single = statefulStore();
+    single.s.entries.push({
+      user: USER,
+      value: SECRET,
+      generation: 1,
+      origin: { machine: 'server-2', profile: 'other' },
+      live: true,
+    });
+    const t1 = toolsWith(single.routes, { cookies: [], probe: 'dead' });
+    const tr1 = new NsTransparent(t1.tools, { isOn: () => true, now: () => 1_000_000 });
+    expect(
+      await tr1.onLanding({ host: HOST, kind: 'tab', tab_id: 5, poll: true }, 'work'),
+    ).toMatchObject({ action: 'navigate', fp: fingerprint(SECRET) });
+    expect(t1.users.get('work', '1234567_SB2')).toBe(USER);
+
+    const two = statefulStore();
+    two.s.entries.push(
+      {
+        user: 'a@example.com',
+        value: SECRET,
+        generation: 1,
+        origin: { machine: 'server-2', profile: 'p1' },
+        live: true,
+      },
+      {
+        user: 'b@example.com',
+        value: OTHER,
+        generation: 1,
+        origin: { machine: 'server-2', profile: 'p2' },
+        live: true,
+      },
+    );
+    const t2 = toolsWith(two.routes, { cookies: [], probe: 'dead' });
+    const tr2 = new NsTransparent(t2.tools, { isOn: () => true, now: () => 1_000_000 });
+    expect(await tr2.onLanding({ host: HOST, kind: 'tab', tab_id: 5, poll: true }, 'work')).toEqual(
+      { action: 'none', reason: 'several_users' },
+    );
+    expect(t2.browser.written).toEqual([]);
+  });
+
+  test('heal poll never overwrites a live or unknown local session and respects bounce loop guard', async () => {
+    const live = statefulStore();
+    live.s.entries.push({
+      user: USER,
+      value: SECRET,
+      generation: 2,
+      origin: { machine: 'server-2', profile: 'other' },
+      live: true,
+    });
+    const tLive = toolsWith(live.routes, {
+      cookies: [cookie('JSESSIONID', OTHER)],
+      probe: 'alive',
+    });
+    tLive.users.set('work', '1234567_SB2', USER);
+    const trLive = new NsTransparent(tLive.tools, { isOn: () => true, now: () => 1_000_000 });
+    expect(
+      await trLive.onLanding({ host: HOST, kind: 'tab', tab_id: 7, poll: true }, 'work'),
+    ).toMatchObject({ action: 'navigate', reason: 'already_live' });
+    expect(tLive.browser.written).toEqual([]);
+
+    const tUnknown = toolsWith(live.routes, {
+      cookies: [cookie('JSESSIONID', OTHER)],
+      probe: 'unknown',
+    });
+    tUnknown.users.set('work', '1234567_SB2', USER);
+    const trUnknown = new NsTransparent(tUnknown.tools, { isOn: () => true, now: () => 1_000_000 });
+    expect(
+      await trUnknown.onLanding({ host: HOST, kind: 'tab', tab_id: 7, poll: true }, 'work'),
+    ).toEqual({ action: 'none', reason: 'probe_unknown' });
+    expect(tUnknown.browser.written).toEqual([]);
+
+    // Bounce guard: after import + bounce, polling the same fp hits loop_guard; newer fp imports.
+    const bounce = statefulStore();
+    bounce.s.entries.push({
+      user: USER,
+      value: SECRET,
+      generation: 1,
+      origin: { machine: 'server-2', profile: 'other' },
+      live: true,
+    });
+    const tBounce = toolsWith(bounce.routes, { cookies: [], probe: 'alive' });
+    tBounce.users.set('work', '1234567_SB2', USER);
+    const trBounce = new NsTransparent(tBounce.tools, { isOn: () => true, now: () => 1_000_000 });
+    await trBounce.onLanding({ host: HOST, kind: 'tab', tab_id: 7 }, 'work');
+    tBounce.browser.probe = 'dead';
+    // Re-publish same SECRET as if not dropped, then bounce on landing.
+    await trBounce.onLanding({ host: HOST, kind: 'tab', tab_id: 7 }, 'work');
+    bounce.s.entries.push({
+      user: USER,
+      value: SECRET,
+      generation: 2,
+      origin: { machine: 'server-2', profile: 'other' },
+      live: true,
+    });
+    expect(
+      await trBounce.onLanding({ host: HOST, kind: 'tab', tab_id: 7, poll: true }, 'work'),
+    ).toEqual({ action: 'none', reason: 'loop_guard' });
+    bounce.s.entries.forEach((e) => (e.live = false));
+    bounce.s.entries.push({
+      user: USER,
+      value: NEW,
+      generation: 3,
+      origin: { machine: 'server-2', profile: 'other' },
+      live: true,
+    });
+    expect(
+      await trBounce.onLanding({ host: HOST, kind: 'tab', tab_id: 7, poll: true }, 'work'),
+    ).toMatchObject({ action: 'navigate', fp: fingerprint(NEW) });
   });
 });

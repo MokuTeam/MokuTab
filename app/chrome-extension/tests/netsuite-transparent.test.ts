@@ -19,6 +19,8 @@ import {
   CHANGE_DEBOUNCE_MS,
   CHANGE_MIN_INTERVAL_MS,
   FETCH_LANDING_MS,
+  HEAL_POLL_MS,
+  HEAL_WINDOW_MS,
   LANDING_REPEAT_MS,
   NsWatcher,
   type NsWatchEnv,
@@ -107,13 +109,13 @@ function noValues(sent: Sent[]) {
   expect(text).not.toContain(VALUE);
   for (const s of sent) {
     for (const key of Object.keys(s.payload)) {
-      expect(['host', 'after_login', 'kind', 'tab_id', 'target', 'reason']).toContain(key);
+      expect(['host', 'after_login', 'kind', 'tab_id', 'target', 'reason', 'poll']).toContain(key);
     }
   }
 }
 
 describe('publish on a new JSESSIONID', () => {
-  test('debounced 3 s per host, host only, after_login after a login step', async () => {
+  test('debounced 1 s per host, host only, after_login after a login step', async () => {
     const h = harness();
     h.watcher.onCookieChanged(changed());
     h.watcher.onCookieChanged(changed());
@@ -200,7 +202,7 @@ describe('publish on a new JSESSIONID', () => {
 });
 
 describe('publish loop guards', () => {
-  test('ns_session_changed at most every 30 s per host; the later change is sent, not dropped', async () => {
+  test('ns_session_changed at most every 10 s per host; the later change is sent, not dropped', async () => {
     const h = harness();
     h.watcher.onCookieChanged(changed());
     await h.advance(CHANGE_DEBOUNCE_MS);
@@ -211,6 +213,42 @@ describe('publish loop guards', () => {
     expect(h.sent).toHaveLength(1);
     await h.advance(CHANGE_MIN_INTERVAL_MS);
     expect(h.sent).toHaveLength(2);
+  });
+
+  test('login step or non-login commit after no_session releases cooldown so the next change publishes in 1 s', async () => {
+    let state = 'no_session';
+    const h = harness({ answer: () => ({ state }) });
+    // First JSESSIONID during login page gets no_session.
+    h.watcher.onCookieChanged(changed());
+    await h.advance(CHANGE_DEBOUNCE_MS);
+    expect(h.sent).toHaveLength(1);
+
+    // Another cookie change inside cooldown is deferred.
+    state = 'published';
+    h.watcher.onCookieChanged(changed());
+    await h.advance(CHANGE_DEBOUNCE_MS);
+    expect(h.sent).toHaveLength(1);
+
+    // Completing a non-login page commit after no_session clears the cooldown.
+    await h.watcher.onCommitted({
+      url: `https://${HOST}/app/center/card.nl`,
+      frameId: 0,
+      tabId: 1,
+    });
+    await h.advance(CHANGE_DEBOUNCE_MS);
+    expect(h.sent).toHaveLength(2);
+
+    // Login step also clears cooldown for a subsequent change without waiting 10 s.
+    h.watcher.onCookieChanged(changed());
+    await h.advance(CHANGE_DEBOUNCE_MS);
+    expect(h.sent).toHaveLength(2);
+    await h.watcher.onCommitted({
+      url: `https://${HOST}/app/login/secure/authenticaterole.nl`,
+      frameId: 0,
+      tabId: 1,
+    });
+    await h.advance(CHANGE_DEBOUNCE_MS);
+    expect(h.sent).toHaveLength(3);
   });
 
   test('cookie changes caused by our own session probe are not taken for a new session', async () => {
@@ -460,9 +498,11 @@ describe('wiring', () => {
     chrome.cookies = { onChanged: add() };
     chrome.webNavigation = { onCommitted: add(), onBeforeNavigate: add() };
     chrome.webRequest = { onBeforeRedirect: add(), onCompleted: add() };
+    chrome.tabs = { onRemoved: add() };
     startNsTransparent();
     startNsTransparent();
     expect(chrome.cookies.onChanged.addListener).toHaveBeenCalledTimes(1);
+    expect(chrome.tabs.onRemoved.addListener).toHaveBeenCalledTimes(1);
     expect(chrome.webNavigation.onCommitted.addListener.mock.calls[0][1]).toEqual({
       url: [{ hostSuffix: '.app.netsuite.com' }],
     });
@@ -470,5 +510,174 @@ describe('wiring', () => {
       urls: ['https://*.app.netsuite.com/*'],
       types: ['main_frame', 'xmlhttprequest'],
     });
+  });
+});
+
+describe('heal after a lost race', () => {
+  const loginUrl = (target = '/app/center/card.nl?x=1') =>
+    `https://${HOST}/app/login/secure/enterpriselogin.nl?c=1234567_SB2&redirect=${encodeURIComponent(target)}`;
+
+  test('polls every 3 s on none or locked_by, heals and navigates on navigate, then stops', async () => {
+    for (const reason of ['none', 'locked_by']) {
+      let polls = 0;
+      const h = harness({
+        answer: (s) => {
+          if (s.payload.poll) {
+            polls += 1;
+            if (polls === 3) {
+              return { action: 'navigate', url: `https://${HOST}/app/center/card.nl?x=1` };
+            }
+          }
+          return { action: 'none', reason };
+        },
+      });
+      await h.watcher.onCommitted({ url: loginUrl(), frameId: 0, tabId: 7 });
+      expect(h.sent).toHaveLength(1);
+      await h.advance(HEAL_POLL_MS);
+      await h.advance(HEAL_POLL_MS);
+      expect(h.navigated).toEqual([]);
+      await h.advance(HEAL_POLL_MS);
+      expect(h.sent).toHaveLength(4);
+      expect(h.sent.slice(1).map((s) => s.payload)).toEqual([
+        { host: HOST, kind: 'tab', tab_id: 7, target: '/app/center/card.nl?x=1', poll: true },
+        { host: HOST, kind: 'tab', tab_id: 7, target: '/app/center/card.nl?x=1', poll: true },
+        { host: HOST, kind: 'tab', tab_id: 7, target: '/app/center/card.nl?x=1', poll: true },
+      ]);
+      expect(h.navigated).toEqual([{ tabId: 7, url: `https://${HOST}/app/center/card.nl?x=1` }]);
+      await h.advance(HEAL_POLL_MS * 5);
+      expect(h.sent).toHaveLength(4);
+      noValues(h.sent);
+    }
+  });
+
+  test('does not start watcher on several_users, probe_unknown, loop_guard, or module_off', async () => {
+    for (const reason of ['several_users', 'probe_unknown', 'loop_guard', 'module_off']) {
+      const h = harness({ answer: () => ({ action: 'none', reason }) });
+      await h.watcher.onCommitted({ url: loginUrl(), frameId: 0, tabId: 7 });
+      await h.advance(HEAL_POLL_MS * 5);
+      expect(h.sent).toHaveLength(1);
+    }
+  });
+
+  test('stops after 60 s window with no further requests', async () => {
+    const h = harness({ answer: () => ({ action: 'none', reason: 'none' }) });
+    await h.watcher.onCommitted({ url: loginUrl(), frameId: 0, tabId: 7 });
+    for (let elapsed = 0; elapsed < HEAL_WINDOW_MS + HEAL_POLL_MS * 5; elapsed += HEAL_POLL_MS) {
+      await h.advance(HEAL_POLL_MS);
+    }
+    const polls = h.sent.filter((s) => s.payload.poll === true);
+    expect(polls).toHaveLength(20);
+    noValues(h.sent);
+  });
+
+  test('stops when tab leaves login page or closes, and never navigates a tab that left in flight', async () => {
+    let tabUrl = loginUrl();
+    const left = harness({
+      tabUrl: async () => tabUrl,
+      answer: () => ({ action: 'none', reason: 'none' }),
+    });
+    await left.watcher.onCommitted({ url: loginUrl(), frameId: 0, tabId: 7 });
+    await left.advance(HEAL_POLL_MS);
+    expect(left.sent).toHaveLength(2);
+    await left.watcher.onCommitted({
+      url: `https://${HOST}/app/center/card.nl`,
+      frameId: 0,
+      tabId: 7,
+    });
+    await left.advance(HEAL_POLL_MS * 5);
+    expect(left.sent).toHaveLength(2);
+
+    // Tab closes via onTabRemoved.
+    const closed = harness({ answer: () => ({ action: 'none', reason: 'none' }) });
+    await closed.watcher.onCommitted({ url: loginUrl(), frameId: 0, tabId: 9 });
+    closed.watcher.onTabRemoved(9);
+    await closed.advance(HEAL_POLL_MS * 5);
+    expect(closed.sent).toHaveLength(1);
+
+    // Tab navigated elsewhere while poll request was in flight: never pulled back.
+    let resolvePoll: (v: any) => void = () => undefined;
+    const inflight = harness({
+      tabUrl: async () => tabUrl,
+      answer: (s) => {
+        if (s.payload.poll) {
+          return new Promise((resolve) => {
+            resolvePoll = resolve;
+          });
+        }
+        return { action: 'none', reason: 'none' };
+      },
+    });
+    tabUrl = loginUrl();
+    await inflight.watcher.onCommitted({ url: loginUrl(), frameId: 0, tabId: 11 });
+    await inflight.advance(HEAL_POLL_MS);
+    tabUrl = 'https://mail.example.com/inbox';
+    resolvePoll({ action: 'navigate', url: `https://${HOST}/app/center/card.nl` });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(inflight.navigated).toEqual([]);
+  });
+
+  test('one watcher per profile and account: two tabs share one timer and both navigate to their targets', async () => {
+    const aliveTabs = new Set([7, 8]);
+    let polls = 0;
+    const h = harness({
+      tabUrl: async (tabId) => (aliveTabs.has(tabId) ? loginUrl() : null),
+      answer: (s) => {
+        if (s.payload.poll) {
+          polls += 1;
+          if (polls === 2) {
+            return {
+              action: 'navigate',
+              url: `https://${HOST}${String(s.payload.target ?? '/app/center/card.nl')}`,
+            };
+          }
+        }
+        return { action: 'none', reason: 'none' };
+      },
+    });
+    await h.watcher.onCommitted({ url: loginUrl('/app/center/card.nl?t=1'), frameId: 0, tabId: 7 });
+    await h.watcher.onCommitted({
+      url: loginUrl('/app/crm/support/supportcase.nl?id=9'),
+      frameId: 0,
+      tabId: 8,
+    });
+    await h.advance(HEAL_POLL_MS);
+    expect(h.sent.filter((s) => s.payload.poll === true)).toHaveLength(1);
+    // Closing tab 7 keeps watching for tab 8.
+    aliveTabs.delete(7);
+    h.watcher.onTabRemoved(7);
+    await h.advance(HEAL_POLL_MS);
+    expect(h.sent.filter((s) => s.payload.poll === true)).toHaveLength(2);
+    expect(h.navigated).toEqual([
+      { tabId: 8, url: `https://${HOST}/app/crm/support/supportcase.nl?id=9` },
+    ]);
+
+    // When both are open and heal arrives, both navigate to their own targets.
+    let polls2 = 0;
+    const both = harness({
+      answer: (s) => {
+        if (s.payload.poll) {
+          polls2 += 1;
+          if (polls2 === 1) {
+            return { action: 'navigate', url: `https://${HOST}/app/center/card.nl?t=1` };
+          }
+        }
+        return { action: 'none', reason: 'none' };
+      },
+    });
+    await both.watcher.onCommitted({
+      url: loginUrl('/app/center/card.nl?t=1'),
+      frameId: 0,
+      tabId: 1,
+    });
+    await both.watcher.onCommitted({
+      url: loginUrl('/app/crm/support/supportcase.nl?id=2'),
+      frameId: 0,
+      tabId: 2,
+    });
+    await both.advance(HEAL_POLL_MS);
+    expect(both.navigated).toEqual([
+      { tabId: 1, url: `https://${HOST}/app/center/card.nl?t=1` },
+      { tabId: 2, url: `https://${HOST}/app/crm/support/supportcase.nl?id=2` },
+    ]);
   });
 });

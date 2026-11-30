@@ -24,9 +24,9 @@ export const LOCK_POLL_MS = 3_000;
 export const MAX_LOCK_WAIT_MS = 110_000;
 /** A checked vault username is reused this long (names only, never a password). */
 export const VAULT_USER_TTL_MS = 10 * 60 * 1000;
-/** A transparent publish waits this long for an open tab to tell the user, polling every 3 s. */
-export const IDENTITY_WAIT_MS = 30_000;
-export const IDENTITY_POLL_MS = 3_000;
+/** A transparent publish waits this long for an open tab to tell the user, polling every 1 s. */
+export const IDENTITY_WAIT_MS = 15_000;
+export const IDENTITY_POLL_MS = 1_000;
 
 function uriHost(uri: string): string | null {
   try {
@@ -825,7 +825,44 @@ export class NsSessionTools {
         note: `no ${SESSION_COOKIE} for ${account.host} in this profile`,
       };
     }
-    const probed = await this.deps.sessionState(profile, account.host);
+    let probeState: 'alive' | 'dead' | 'unknown' | null = null;
+    let abortProbe: () => void = () => undefined;
+    const probeAborted = new Promise<'aborted'>((resolve) => {
+      abortProbe = () => resolve('aborted');
+    });
+    const probePromise = this.deps.sessionState(profile, account.host).then(
+      (state) => {
+        probeState = state;
+        if (state !== 'alive') abortProbe();
+        return state;
+      },
+      (err) => {
+        probeState = 'unknown';
+        abortProbe();
+        throw err;
+      },
+    );
+    const probeEnded = () => probeState === 'dead' || probeState === 'unknown';
+    const waitIdentity = async (): Promise<TabIdentity | null> => {
+      let id = await this.deps.tabIdentity(profile, account.host).catch(() => null);
+      if (args.transparent !== true || id?.user) return id;
+      // A tab right after a login may still be loading: wait for it a while
+      // rather than store a session without its user, unless the probe fails.
+      const deadline = this.deps.now() + IDENTITY_WAIT_MS;
+      while (!id?.user && !probeEnded()) {
+        const remaining = deadline - this.deps.now();
+        if (remaining <= 0) break;
+        const step = Math.min(IDENTITY_POLL_MS, remaining);
+        const outcome = await Promise.race([
+          this.deps.sleep(step).then(() => 'slept' as const),
+          probeAborted,
+        ]);
+        if (outcome === 'aborted' || probeEnded()) break;
+        id = await this.deps.tabIdentity(profile, account.host).catch(() => null);
+      }
+      return id;
+    };
+    const [probed, identity] = await Promise.all([probePromise, waitIdentity()]);
     if (probed === 'dead') {
       return {
         state: 'no_session',
@@ -839,17 +876,6 @@ export class NsSessionTools {
         account: account.account,
         note: 'whether the session is logged in could not be checked; nothing was sent: try again.',
       };
-    }
-    // The tab's user first; with a vault item too, both must be the same user.
-    let identity = await this.deps.tabIdentity(profile, account.host).catch(() => null);
-    if (args.transparent === true) {
-      // A tab right after a login may still be loading: wait for it a while
-      // rather than store a session without its user.
-      for (let waited = 0; !identity?.user && waited < IDENTITY_WAIT_MS; ) {
-        await this.deps.sleep(IDENTITY_POLL_MS);
-        waited += IDENTITY_POLL_MS;
-        identity = await this.deps.tabIdentity(profile, account.host).catch(() => null);
-      }
     }
     const tabUser = identity?.user ? identity.user.trim().toLowerCase() : null;
     const fromVault = await this.vaultUser(args.vault_item, account);
