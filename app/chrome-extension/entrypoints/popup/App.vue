@@ -87,7 +87,9 @@
         :now-ms="nowMs"
         :opening-key="openingNsKey"
         :row-errors="nsRowErrors"
+        :transparent-enabled="nsTransparentEffective"
         @open="handleOpenNsSession"
+        @toggle-transparent="toggleNsTransparent"
       />
 
       <!-- Module switches: one per machine, kept in the bridge -->
@@ -179,7 +181,7 @@
  * Displays connection state, active NetSuite sessions, module switches, and collapsible settings.
  *
  * Author: Roman Chikalenko
- * Version: 1.6.0
+ * Version: 1.7.0
  */
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { BACKGROUND_MESSAGE_TYPES } from '@/common/message-types';
@@ -189,12 +191,16 @@ import { RefreshIcon } from './components/icons';
 import NsSessionsSection from './components/NsSessionsSection.vue';
 import SettingsSection from './components/SettingsSection.vue';
 import {
+  bridgeTransparentDefault,
+  effectiveTransparent,
   fetchNsSessions,
   NETSUITE_MODULE_ID,
   NS_SESSIONS_REFRESH_MS,
   errorMessageKey,
   openNsSession,
+  readNsTransparentOverride,
   sessionKey,
+  writeNsTransparentOverride,
   type NsSessionEntry,
   type RuntimeSender,
 } from './ns-sessions';
@@ -228,6 +234,7 @@ interface PopupModule {
   title: string;
   description?: string;
   enabled: boolean;
+  settings?: Record<string, unknown>;
 }
 type ModulesBridge = 'connected' | 'disconnected' | 'unsupported';
 
@@ -250,7 +257,11 @@ const isNetsuiteEnabled = computed(() =>
   modules.value.some((module) => module.id === NETSUITE_MODULE_ID && module.enabled),
 );
 const nsSessions = ref<NsSessionEntry[]>([]);
-const nsSessionsStatus = ref<'loading' | 'ready' | 'unreachable'>('loading');
+const nsSessionsStatus = ref<'loading' | 'ready' | 'unreachable' | 'excluded'>('loading');
+const nsTransparentOverride = ref<boolean | null>(null);
+const nsTransparentEffective = computed(() =>
+  effectiveTransparent(nsTransparentOverride.value, bridgeTransparentDefault(modules.value)),
+);
 const openingNsKey = ref<string | null>(null);
 const nsRowErrors = ref<Record<string, string>>({});
 const nowMs = ref(Date.now());
@@ -258,6 +269,20 @@ let nsRefreshTimer: ReturnType<typeof setInterval> | null = null;
 let nsFetchSeq = 0;
 
 const sendRuntimeMessage: RuntimeSender = (message) => chrome.runtime.sendMessage(message);
+
+const loadNsTransparentOverride = async () => {
+  nsTransparentOverride.value = await readNsTransparentOverride(chrome.storage.local);
+};
+
+const toggleNsTransparent = async () => {
+  const next = !nsTransparentEffective.value;
+  try {
+    await writeNsTransparentOverride(chrome.storage.local, next);
+    nsTransparentOverride.value = next;
+  } catch (error) {
+    console.error('Failed to save NetSuite transparent setting:', error);
+  }
+};
 
 const stopNsRefreshTimer = () => {
   if (nsRefreshTimer !== null) {
@@ -364,16 +389,26 @@ const toggleModule = async (module: PopupModule) => {
 
 const onModulesChanged = (payload: any) => {
   const wasEnabled = isNetsuiteEnabled.value;
-  const pushed = new Map<string, boolean>();
+  const pushed = new Map<string, { enabled: boolean; settings?: Record<string, unknown> }>();
   for (const entry of Array.isArray(payload?.modules) ? payload.modules : []) {
     if (entry && typeof entry.id === 'string' && typeof entry.enabled === 'boolean') {
-      pushed.set(entry.id, entry.enabled);
+      pushed.set(entry.id, {
+        enabled: entry.enabled,
+        ...(entry.settings && typeof entry.settings === 'object'
+          ? { settings: entry.settings }
+          : {}),
+      });
     }
   }
-  modules.value = modules.value.map((module) => ({
-    ...module,
-    enabled: pushed.get(module.id) ?? module.enabled,
-  }));
+  modules.value = modules.value.map((module) => {
+    const next = pushed.get(module.id);
+    if (!next) return module;
+    return {
+      ...module,
+      enabled: next.enabled,
+      ...(next.settings ? { settings: next.settings } : {}),
+    };
+  });
   refreshNsAfterModules(wasEnabled);
 };
 
@@ -490,6 +525,7 @@ const refreshServerStatus = async () => {
 const refreshAll = async () => {
   await refreshServerStatus();
   await loadModules();
+  await loadNsTransparentOverride();
   if (isNetsuiteEnabled.value) {
     await loadNsSessions(true);
   }
@@ -597,6 +633,7 @@ const setupServerStatusListener = () => {
 onMounted(async () => {
   await loadPortPreference();
   await loadProfileNamePreference();
+  await loadNsTransparentOverride();
   await checkNativeConnection();
   await checkServerStatus();
 

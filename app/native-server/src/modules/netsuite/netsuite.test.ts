@@ -2,8 +2,16 @@ import { describe, expect, jest, test } from '@jest/globals';
 import * as os from 'os';
 import * as path from 'path';
 import * as fs from 'fs';
-import { accountFromHost, fingerprint, normalizeAccount } from './account';
+import { accountFromHost, fingerprint, normalizeAccount, normalizeAccountOrHost } from './account';
+import {
+  DEFAULT_NS_POLICY,
+  NsConfigReader,
+  isAccountAllowed,
+  isProfileAllowed,
+  type NsPolicy,
+} from './config';
 import { ExpectedUsers, mergeExpectedUsers } from './expected-users';
+import { ModuleSwitch } from '../../mcp/module-switch';
 import { logged } from './index';
 import {
   NsSessionTools,
@@ -202,6 +210,7 @@ function toolsWith(
     profiles?: string[];
     vaultUris?: string[];
     totp?: boolean | 'throw';
+    policy?: NsPolicy;
   } = {},
 ) {
   const store = fakeStore(routes);
@@ -221,6 +230,7 @@ function toolsWith(
       () => clock,
       () => [],
     ),
+    ...(opts.policy ? { config: () => opts.policy! } : {}),
     readCookies: async () => {
       touched.push('readCookies');
       return b.cookies;
@@ -1994,5 +2004,273 @@ describe('phase 2 follow-ups', () => {
     expect(
       await trBounce.onLanding({ host: HOST, kind: 'tab', tab_id: 7, poll: true }, 'work'),
     ).toMatchObject({ action: 'navigate', fp: fingerprint(NEW) });
+  });
+});
+
+describe('operator config controls', () => {
+  test('normalizeAccountOrHost accepts account ids and account hosts', () => {
+    expect(normalizeAccountOrHost('1234567_sb1')?.account).toBe('1234567_SB1');
+    expect(normalizeAccountOrHost('1234567-sb1.app.netsuite.com')?.account).toBe('1234567_SB1');
+    expect(normalizeAccountOrHost('td3125712.app.netsuite.com')?.account).toBe('TD3125712');
+    expect(normalizeAccountOrHost('system.netsuite.com')).toBeNull();
+  });
+
+  test('NsConfigReader reads defaults, reloads on mtime/size change, keeps last good on malformed JSON, and preserves keys on ModuleSwitch.set', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ns-cfg-'));
+    const file = path.join(dir, 'config.json');
+    const logs: string[] = [];
+    const reader = new NsConfigReader(
+      () => file,
+      (msg) => logs.push(msg),
+    );
+
+    expect(reader.read()).toEqual(DEFAULT_NS_POLICY);
+
+    fs.writeFileSync(
+      file,
+      '\uFEFF' +
+        JSON.stringify({
+          modules: { netsuite: true },
+          netsuite: {
+            deny_accounts: ['1234567-sb1.app.netsuite.com', 'bad-entry'],
+            allow_accounts: ['1234567', '1234567_sb1', 'td3125712'],
+            profiles: ['work', ''],
+            transparent_default: false,
+          },
+        }),
+    );
+    const first = reader.read();
+    expect(first.transparentDefault).toBe(false);
+    expect([...first.denyAccounts]).toEqual(['1234567_SB1']);
+    expect([...(first.allowAccounts ?? [])]).toEqual(['1234567', '1234567_SB1', 'TD3125712']);
+    expect([...(first.profiles ?? [])]).toEqual(['work']);
+    expect(isAccountAllowed(first, '1234567')).toBe(true);
+    // deny_accounts wins over allow_accounts.
+    expect(isAccountAllowed(first, '1234567_SB1')).toBe(false);
+    expect(isAccountAllowed(first, '7654321')).toBe(false);
+    expect(isProfileAllowed(first, 'work')).toBe(true);
+    expect(isProfileAllowed(first, 'personal')).toBe(false);
+
+    // Malformed edit keeps the last good policy and logs once per file signature.
+    fs.writeFileSync(file, '{not valid json');
+    const mtimePlus = new Date(Date.now() + 2000);
+    fs.utimesSync(file, mtimePlus, mtimePlus);
+    const countBefore = logs.length;
+    expect(reader.read()).toEqual(first);
+    expect(reader.read()).toEqual(first);
+    expect(logs.length - countBefore).toBe(1);
+
+    // Empty allow_accounts or profiles excludes all; ModuleSwitch.set preserves netsuite config.
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        modules: { netsuite: true },
+        netsuite: { allow_accounts: [], profiles: [], transparent_default: false },
+      }),
+    );
+    const mtime2 = new Date(Date.now() + 4000);
+    fs.utimesSync(file, mtime2, mtime2);
+    const sw = new ModuleSwitch(
+      () => file,
+      () => undefined,
+    );
+    sw.set('netsuite', false);
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+    expect(saved.modules.netsuite).toBe(false);
+    expect(saved.netsuite).toEqual({
+      allow_accounts: [],
+      profiles: [],
+      transparent_default: false,
+    });
+    const emptyPolicy = reader.read();
+    expect(isAccountAllowed(emptyPolicy, '1234567')).toBe(false);
+    expect(isProfileAllowed(emptyPolicy, 'work')).toBe(false);
+
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test('excluded accounts return account_excluded across all netsuite_session_* tools with zero side effects', async () => {
+    const policy: NsPolicy = {
+      denyAccounts: new Set(['1234567_SB2']),
+      allowAccounts: new Set(['1234567', '1234567_SB2']),
+      profiles: null,
+      transparentDefault: true,
+    };
+    const h = toolsWith(
+      {
+        'GET /list': () => ({
+          status: 200,
+          body: {
+            ok: true,
+            entries: [
+              { account: '1234567', user: 'a@example.com', state: 'live', fp: '11111111' },
+              { account: '1234567_SB2', user: 'b@example.com', state: 'live', fp: '22222222' },
+              { account: '7654321', user: 'c@example.com', state: 'live', fp: '33333333' },
+            ],
+          },
+        }),
+      },
+      { cookies: [cookie('JSESSIONID', SECRET)] },
+      { policy },
+    );
+    h.users.set('work', '1234567', 'a@example.com');
+    h.users.set('work', '1234567_SB2', 'b@example.com');
+    h.users.set('work', '7654321', 'c@example.com');
+
+    for (const excluded of ['1234567_SB2', '7654321']) {
+      for (const tool of [
+        'netsuite_session_status',
+        'netsuite_session_ensure',
+        'netsuite_session_publish',
+        'netsuite_session_lock',
+        'netsuite_session_unlock',
+      ]) {
+        const res = parse(await h.tools.call(tool, { account: excluded }, 'work'));
+        expect(res).toMatchObject({ state: 'account_excluded', account: excluded });
+        expect(JSON.stringify(res)).not.toContain(SECRET);
+      }
+    }
+    expect(h.store.calls).toEqual([]);
+    expect(h.touched).toEqual([]);
+
+    // Status without account filters out denied and not-allowed entries and expected_users.
+    const status = parse(await h.tools.call('netsuite_session_status', {}, 'work'));
+    expect(status.state).toBe('ok');
+    expect(status.entries.map((e: any) => e.account)).toEqual(['1234567']);
+    expect(status.expected_users).toEqual({ '1234567': 'a@example.com' });
+  });
+
+  test('excluded profiles return profile_excluded from tools and popup, and drop transparent events', async () => {
+    const policy: NsPolicy = {
+      denyAccounts: new Set(),
+      allowAccounts: null,
+      profiles: new Set(['work']),
+      transparentDefault: true,
+    };
+    const h = toolsWith(
+      {
+        'GET /list': () => ({
+          status: 200,
+          body: {
+            ok: true,
+            entries: [
+              { account: '1234567_SB2', user: 'a@example.com', state: 'live', fp: '11111111' },
+            ],
+          },
+        }),
+      },
+      { cookies: [cookie('JSESSIONID', SECRET)] },
+      { policy, profiles: ['personal'] },
+    );
+    for (const tool of [
+      'netsuite_session_status',
+      'netsuite_session_ensure',
+      'netsuite_session_publish',
+      'netsuite_session_lock',
+      'netsuite_session_unlock',
+    ]) {
+      const args = tool === 'netsuite_session_status' ? {} : { account: '1234567_SB2' };
+      const res = parse(await h.tools.call(tool, args, 'personal'));
+      expect(res).toMatchObject({ state: 'profile_excluded', profile: 'personal' });
+    }
+    expect(await h.tools.popupList('personal')).toEqual({ ok: false, code: 'profile_excluded' });
+    expect(await h.tools.popupOpen({ account: '1234567_SB2' }, 'personal')).toEqual({
+      ok: false,
+      code: 'profile_excluded',
+    });
+
+    const tr = new NsTransparent(h.tools, {
+      isOn: () => true,
+      policy: () => policy,
+      now: () => 1_000_000,
+    });
+    expect(await tr.onChanged({ host: HOST }, 'personal')).toEqual({
+      state: 'skipped',
+      reason: 'profile_excluded',
+    });
+    expect(await tr.onLanding({ host: HOST, kind: 'tab' }, 'personal')).toEqual({
+      action: 'none',
+      reason: 'profile_excluded',
+    });
+    expect(await tr.onActivity({ host: HOST }, 'personal')).toEqual({
+      state: 'skipped',
+      reason: 'profile_excluded',
+    });
+    expect(await tr.onEnding({ host: HOST, reason: 'logout' }, 'personal')).toEqual({
+      state: 'skipped',
+      reason: 'profile_excluded',
+    });
+    expect(h.store.calls).toEqual([]);
+    expect(h.touched).toEqual([]);
+  });
+
+  test('popupList filters excluded accounts, popupOpen refuses them, and transparent_default controls transparent events', async () => {
+    const policy: NsPolicy = {
+      denyAccounts: new Set(['1234567_SB2']),
+      allowAccounts: null,
+      profiles: new Set(['work']),
+      transparentDefault: false,
+    };
+    const h = toolsWith(
+      {
+        'GET /list': () => ({
+          status: 200,
+          body: {
+            ok: true,
+            entries: [
+              { account: '1234567', user: 'a@example.com', state: 'live', fp: '11111111' },
+              { account: '1234567_SB2', user: 'b@example.com', state: 'live', fp: '22222222' },
+            ],
+          },
+        }),
+        'POST /entry': () => ({ status: 200, body: { ok: true, stored: true, generation: 1 } }),
+      },
+      { cookies: [cookie('JSESSIONID', SECRET, '1234567.app.netsuite.com')], probe: 'alive' },
+      { policy },
+    );
+
+    const list = await h.tools.popupList('work');
+    expect(list.ok).toBe(true);
+    expect(list.entries.map((e: any) => e.account)).toEqual(['1234567']);
+    expect(await h.tools.popupOpen({ account: '1234567_SB2' }, 'work')).toEqual({
+      ok: false,
+      code: 'account_excluded',
+    });
+
+    const tr = new NsTransparent(h.tools, {
+      isOn: () => true,
+      policy: () => policy,
+      now: () => 1_000_000,
+    });
+
+    // Denied account is dropped even with transparent_override: true.
+    expect(await tr.onChanged({ host: HOST, transparent_override: true }, 'work')).toEqual({
+      state: 'skipped',
+      reason: 'account_excluded',
+    });
+    expect(
+      await tr.onLanding({ host: HOST, kind: 'tab', transparent_override: true }, 'work'),
+    ).toEqual({ action: 'none', reason: 'account_excluded' });
+
+    // transparent_default: false drops events without override, allows with transparent_override: true.
+    expect(await tr.onChanged({ host: '1234567.app.netsuite.com' }, 'work')).toEqual({
+      state: 'skipped',
+      reason: 'transparent_off',
+    });
+    expect(await tr.onLanding({ host: '1234567.app.netsuite.com', kind: 'tab' }, 'work')).toEqual({
+      action: 'none',
+      reason: 'transparent_off',
+    });
+    expect(await tr.onActivity({ host: '1234567.app.netsuite.com' }, 'work')).toEqual({
+      state: 'skipped',
+      reason: 'transparent_off',
+    });
+    expect(
+      await tr.onEnding({ host: '1234567.app.netsuite.com', reason: 'logout' }, 'work'),
+    ).toEqual({ state: 'skipped', reason: 'transparent_off' });
+
+    expect(
+      await tr.onChanged({ host: '1234567.app.netsuite.com', transparent_override: true }, 'work'),
+    ).toEqual({ state: 'published' });
   });
 });

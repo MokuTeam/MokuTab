@@ -146,6 +146,11 @@ export interface BridgeModule {
   ): Promise<CallToolResult> | undefined;
   session?: ModuleSessionHooks;
   /**
+   * Optional module-specific settings pushed alongside the module's enabled
+   * state in modules_state (read-only metadata for the extension).
+   */
+  settings?(): Record<string, unknown> | undefined;
+  /**
    * Requests the extension sends this module on its own (not tool calls), by
    * message type, answered over the extension connection with the profile
    * they came from. Registered by the running bridge; refused while the

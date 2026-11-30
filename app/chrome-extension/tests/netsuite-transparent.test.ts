@@ -14,6 +14,7 @@ import {
 import { applyBridgeModulesState } from '@/entrypoints/background/extension-module';
 import {
   nsTransparentEnabled,
+  nsTransparentExplicitOn,
   startNsTransparent,
   ACTIVITY_EVERY_MS,
   CHANGE_DEBOUNCE_MS,
@@ -472,7 +473,7 @@ describe('wiring', () => {
     expect(h.sent).toEqual([]);
   });
 
-  test('transparent mode needs the module explicitly on and the profile switch not off', async () => {
+  test('transparent mode respects module switch, per-profile override, and bridge transparent_default', async () => {
     const store: Record<string, unknown> = {};
     (globalThis as any).chrome.storage.local.get = vi.fn(async (keys: string[]) =>
       Object.fromEntries(keys.filter((k) => k in store).map((k) => [k, store[k]])),
@@ -484,12 +485,66 @@ describe('wiring', () => {
       modules: [{ id: 'netsuite', title: 'NetSuite', enabled: false }],
     });
     expect(await nsTransparentEnabled()).toBe(false);
+
+    // Bridge transparent_default: false + unset override -> false.
     await applyBridgeModulesState({
-      modules: [{ id: 'netsuite', title: 'NetSuite', enabled: true }],
+      modules: [
+        {
+          id: 'netsuite',
+          title: 'NetSuite',
+          enabled: true,
+          settings: { transparent_default: false },
+        },
+      ],
     });
+    expect(await nsTransparentEnabled()).toBe(false);
+    expect(await nsTransparentExplicitOn()).toBe(false);
+
+    // Explicit per-profile override true beats transparent_default: false.
+    store.nsTransparent = true;
     expect(await nsTransparentEnabled()).toBe(true);
+    expect(await nsTransparentExplicitOn()).toBe(true);
+
+    // Bridge transparent_default: true + explicit false -> false.
+    await applyBridgeModulesState({
+      modules: [
+        {
+          id: 'netsuite',
+          title: 'NetSuite',
+          enabled: true,
+          settings: { transparent_default: true },
+        },
+      ],
+    });
     store.nsTransparent = false;
     expect(await nsTransparentEnabled()).toBe(false);
+    expect(await nsTransparentExplicitOn()).toBe(false);
+
+    // Unset override + bridge transparent_default: true -> true.
+    delete store.nsTransparent;
+    expect(await nsTransparentEnabled()).toBe(true);
+  });
+
+  test('watcher includes transparent_override only when explicitOverride is true', async () => {
+    const h = harness({ explicitOverride: async () => true });
+    h.watcher.onCookieChanged(changed());
+    await h.advance(CHANGE_DEBOUNCE_MS);
+    await h.watcher.onCommitted({
+      url: `https://${HOST}/app/login/secure/enterpriselogin.nl`,
+      frameId: 0,
+      tabId: 3,
+    });
+    expect(h.sent[0].payload).toEqual({
+      host: HOST,
+      after_login: false,
+      transparent_override: true,
+    });
+    expect(h.sent[1].payload).toEqual({
+      host: HOST,
+      kind: 'tab',
+      tab_id: 3,
+      transparent_override: true,
+    });
   });
 
   test('start registers the listeners once, filtered to NetSuite account hosts', () => {
@@ -550,8 +605,16 @@ describe('heal after a lost race', () => {
     }
   });
 
-  test('does not start watcher on several_users, probe_unknown, loop_guard, or module_off', async () => {
-    for (const reason of ['several_users', 'probe_unknown', 'loop_guard', 'module_off']) {
+  test('does not start watcher on several_users, probe_unknown, loop_guard, module_off, or exclusions', async () => {
+    for (const reason of [
+      'several_users',
+      'probe_unknown',
+      'loop_guard',
+      'module_off',
+      'account_excluded',
+      'profile_excluded',
+      'transparent_off',
+    ]) {
       const h = harness({ answer: () => ({ action: 'none', reason }) });
       await h.watcher.onCommitted({ url: loginUrl(), frameId: 0, tabId: 7 });
       await h.advance(HEAL_POLL_MS * 5);

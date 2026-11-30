@@ -260,5 +260,21 @@
   "nsErrorCouldNotCheck": {
     "message": "Could not check the open session. Nothing was changed.",
     "description": "Open refused: the local session could not be checked"
+  },
+  "nsAutoShareLabel": {
+    "message": "Share sessions automatically",
+    "description": "Toggle label for automatic NetSuite session sharing in this Chrome profile"
+  },
+  "nsSessionsProfileExcluded": {
+    "message": "Excluded for this profile",
+    "description": "NetSuite sessions section when the current Chrome profile is excluded by config"
+  },
+  "nsErrorProfileExcluded": {
+    "message": "This profile is excluded by config",
+    "description": "Open or list refused: this Chrome profile is excluded by NetSuite config"
+  },
+  "nsErrorAccountExcluded": {
+    "message": "This account is excluded by config",
+    "description": "Open refused: this NetSuite account is excluded by config"
   }
 }

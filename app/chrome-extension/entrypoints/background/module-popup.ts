@@ -24,6 +24,8 @@ export interface ModulePopupDeps {
   applyState: (payload: unknown) => Promise<unknown>;
   /** The id -> on map last stored. */
   storedStates: () => Promise<ModuleStates>;
+  /** The id -> settings map last stored. */
+  storedSettings?: () => Promise<Record<string, Record<string, unknown>>>;
   /** Every module compiled into the extension. */
   modules: readonly PopupModuleInfo[];
 }
@@ -32,7 +34,7 @@ export interface ModulesReply {
   success: boolean;
   bridge: ModulesBridge;
   error?: string;
-  modules: Array<PopupModuleInfo & { enabled: boolean }>;
+  modules: Array<PopupModuleInfo & { enabled: boolean; settings?: Record<string, unknown> }>;
 }
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -42,7 +44,12 @@ export function createModulePopupHandlers(deps: ModulePopupDeps) {
     bridge: ModulesBridge,
     extra: { success?: boolean; error?: string } = {},
   ): Promise<ModulesReply> => {
-    const states = await deps.storedStates();
+    const [states, settings] = await Promise.all([
+      deps.storedStates(),
+      deps.storedSettings
+        ? deps.storedSettings()
+        : Promise.resolve({} as Record<string, Record<string, unknown>>),
+    ]);
     return {
       success: extra.success ?? true,
       bridge,
@@ -52,6 +59,7 @@ export function createModulePopupHandlers(deps: ModulePopupDeps) {
         title: module.title,
         description: module.description,
         enabled: states[module.id] ?? DEFAULT_ENABLED,
+        ...(settings[module.id] ? { settings: settings[module.id] } : {}),
       })),
     };
   };

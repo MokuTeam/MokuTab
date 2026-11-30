@@ -27,6 +27,11 @@ export function accountFromHost(host: unknown): NsAccount | null {
   return match ? normalizeAccount(match[1]) : null;
 }
 
+/** Accept either an account id (1234567_SB1) or an account host (1234567-sb1.app.netsuite.com). */
+export function normalizeAccountOrHost(input: unknown): NsAccount | null {
+  return normalizeAccount(input) ?? accountFromHost(input);
+}
+
 /** The only trace of a session value that leaves the store: 8 hex chars of its sha256. */
 export function fingerprint(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex').slice(0, 8);

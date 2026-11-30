@@ -19,25 +19,27 @@ import { moduleSwitch, type ModuleSwitch } from '../mcp/module-switch';
 import { profileRegistry, type ProfileRegistry } from './profile-registry';
 
 export function modulesState(
-  modules: readonly Pick<BridgeModule, 'id' | 'title'>[],
+  modules: readonly Pick<BridgeModule, 'id' | 'title' | 'settings'>[],
   switches: Pick<ModuleSwitch, 'snapshot'>,
 ): ModulesStatePayload {
   const states = switches.snapshot(modules.map((module) => module.id));
   return {
-    modules: modules.map(
-      (module): ModuleStateEntry => ({
+    modules: modules.map((module): ModuleStateEntry => {
+      const settings = module.settings?.();
+      return {
         id: module.id,
         title: module.title,
         enabled: states[module.id],
-      }),
-    ),
+        ...(settings && Object.keys(settings).length > 0 ? { settings } : {}),
+      };
+    }),
   };
 }
 
 export interface ModuleSyncDeps {
   registry?: ProfileRegistry;
   switches?: ModuleSwitch;
-  modules?: readonly Pick<BridgeModule, 'id' | 'title' | 'extensionRequests'>[];
+  modules?: readonly Pick<BridgeModule, 'id' | 'title' | 'extensionRequests' | 'settings'>[];
 }
 
 /** Wire the switch to the extension connection. Returns an undo for tests. */

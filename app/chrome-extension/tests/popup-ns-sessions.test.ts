@@ -7,7 +7,9 @@
 
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import {
+  bridgeTransparentDefault,
   effectiveExpiry,
+  effectiveTransparent,
   fetchNsSessions,
   formatLastActivity,
   formatTimeLeft,
@@ -15,8 +17,10 @@ import {
   NS_SESSION_MESSAGES,
   errorMessageKey,
   openNsSession,
+  readNsTransparentOverride,
   sessionKey,
   splitAccountId,
+  writeNsTransparentOverride,
   type NsSessionEntry,
 } from '@/entrypoints/popup/ns-sessions';
 
@@ -117,6 +121,15 @@ describe('fetchNsSessions', () => {
     expect('unexpected' in result.entries[0]).toBe(false);
   });
 
+  test('returns excluded when background reports profile_excluded', async () => {
+    expect(
+      await fetchNsSessions(async () => ({ ok: false, code: 'profile_excluded' }), 3000, NOW),
+    ).toEqual({
+      status: 'excluded',
+      entries: [],
+    });
+  });
+
   test('returns unreachable on error reply, empty reply, or rejection', async () => {
     expect(await fetchNsSessions(async () => ({ ok: false, error: 'down' }), 3000, NOW)).toEqual({
       status: 'unreachable',
@@ -184,7 +197,46 @@ describe('row keys and error texts', () => {
     expect(errorMessageKey('store_unreachable')).toBe('nsErrorStoreUnreachable');
     expect(errorMessageKey('other_user')).toBe('nsErrorOtherUser');
     expect(errorMessageKey('could_not_check')).toBe('nsErrorCouldNotCheck');
+    expect(errorMessageKey('profile_excluded')).toBe('nsErrorProfileExcluded');
+    expect(errorMessageKey('account_excluded')).toBe('nsErrorAccountExcluded');
     expect(errorMessageKey('open_failed')).toBe('nsSessionOpenFailed');
     expect(errorMessageKey('anything')).toBe('nsSessionOpenFailed');
+  });
+});
+
+describe('transparent toggle helpers', () => {
+  test('effectiveTransparent uses per-profile override when set, else bridge default', () => {
+    expect(effectiveTransparent(null, true)).toBe(true);
+    expect(effectiveTransparent(null, false)).toBe(false);
+    expect(effectiveTransparent(undefined, undefined)).toBe(true);
+    expect(effectiveTransparent(true, false)).toBe(true);
+    expect(effectiveTransparent(false, true)).toBe(false);
+  });
+
+  test('bridgeTransparentDefault reads transparent_default from netsuite module entry', () => {
+    expect(bridgeTransparentDefault([])).toBe(true);
+    expect(bridgeTransparentDefault([{ id: 'netsuite' }])).toBe(true);
+    expect(
+      bridgeTransparentDefault([{ id: 'netsuite', settings: { transparent_default: false } }]),
+    ).toBe(false);
+  });
+
+  test('readNsTransparentOverride and writeNsTransparentOverride persist nsTransparent', async () => {
+    const store: Record<string, unknown> = {};
+    const storage = {
+      get: async (keys: string | string[]) => {
+        const list = Array.isArray(keys) ? keys : [keys];
+        return Object.fromEntries(list.filter((k) => k in store).map((k) => [k, store[k]]));
+      },
+      set: async (items: Record<string, unknown>) => {
+        Object.assign(store, items);
+      },
+    };
+    expect(await readNsTransparentOverride(storage)).toBeNull();
+    await writeNsTransparentOverride(storage, false);
+    expect(store.nsTransparent).toBe(false);
+    expect(await readNsTransparentOverride(storage)).toBe(false);
+    await writeNsTransparentOverride(storage, true);
+    expect(await readNsTransparentOverride(storage)).toBe(true);
   });
 });

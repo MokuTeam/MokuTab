@@ -17,7 +17,7 @@ import { runWatchProbe } from './watch-probe';
 import { applyBridgeModulesState, clearModuleStates, moduleExplicitlyOn } from './extension-module';
 import { answerModuleBridgeRequest, findModuleBridgeRequest } from './module-bridge-requests';
 import { EXTENSION_MODULES } from './modules';
-import { moduleStatesOf, readStoredModulesState } from '@/common/module-state';
+import { moduleSettingsOf, moduleStatesOf, readStoredModulesState } from '@/common/module-state';
 import { BridgeRequests } from './bridge-requests';
 import { notifyBridgeReady, setBridgeSender } from './bridge-channel';
 import { createModulePopupHandlers } from './module-popup';
@@ -408,6 +408,7 @@ const modulePopup = createModulePopupHandlers({
   requests: bridgeRequests,
   applyState: onBridgeModulesState,
   storedStates: async () => moduleStatesOf(await readStoredModulesState()),
+  storedSettings: async () => moduleSettingsOf(await readStoredModulesState()),
   modules: EXTENSION_MODULES,
 });
 

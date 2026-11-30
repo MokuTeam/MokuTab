@@ -161,4 +161,55 @@ describe('requests a module takes from the extension', () => {
     expect(seen).toHaveLength(1);
     undoLocal();
   });
+
+  test('module settings are included in modules_state and modules_get/set replies', async () => {
+    const local = new ProfileRegistry();
+    let transparentDefault = false;
+    const undoLocal = installModuleSync({
+      registry: local,
+      switches,
+      modules: [
+        {
+          id: 'netsuite',
+          title: 'NetSuite',
+          settings: () => ({ transparent_default: transparentDefault }),
+        },
+      ],
+    });
+    const socket = new FakeSocket();
+    local.register('work', socket);
+    expect(stateMessages(socket)).toEqual([
+      {
+        type: NativeMessageType.MODULES_STATE,
+        payload: {
+          modules: [
+            {
+              id: 'netsuite',
+              title: 'NetSuite',
+              enabled: false,
+              settings: { transparent_default: false },
+            },
+          ],
+        },
+      },
+    ]);
+
+    transparentDefault = true;
+    socket.fromExtension({ type: NativeMessageType.MODULES_GET, requestId: 's1' });
+    await flush();
+    expect(socket.sent.find((m) => m.responseToRequestId === 's1')?.payload).toEqual({
+      status: 'success',
+      data: {
+        modules: [
+          {
+            id: 'netsuite',
+            title: 'NetSuite',
+            enabled: false,
+            settings: { transparent_default: true },
+          },
+        ],
+      },
+    });
+    undoLocal();
+  });
 });

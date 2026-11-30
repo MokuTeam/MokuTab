@@ -13,6 +13,7 @@
  */
 
 import { accountFromHost, type NsAccount } from './account';
+import { DEFAULT_NS_POLICY, isAccountAllowed, isProfileAllowed, type NsPolicy } from './config';
 import type { NsSessionTools } from './session-tools';
 
 /** One import per host and profile in this window (plus one retry after a bounce). */
@@ -28,6 +29,8 @@ type Json = Record<string, any>;
 export interface NsTransparentDeps {
   /** Whether the netsuite module is on (read per report: it can change at any time). */
   isOn(): boolean;
+  /** Operator config policy (read per report so config.json edits take effect at once). */
+  policy?(): NsPolicy;
   now(): number;
 }
 
@@ -55,11 +58,17 @@ export class NsTransparent {
     private readonly deps: NsTransparentDeps,
   ) {}
 
-  /** The account of a reported host, when the module is on and the store usable. */
-  private ready(payload: any): NsAccount | { reason: string } {
+  /** The account of a reported host, when the module, profile, account and store allow it. */
+  private ready(payload: any, profile: string): NsAccount | { reason: string } {
     if (!this.deps.isOn()) return { reason: 'module_off' };
+    const policy = this.deps.policy ? this.deps.policy() : DEFAULT_NS_POLICY;
+    if (!isProfileAllowed(policy, profile)) return { reason: 'profile_excluded' };
     const account = accountFromHost(payload?.host);
     if (!account) return { reason: 'not_an_account_host' };
+    if (!isAccountAllowed(policy, account.account)) return { reason: 'account_excluded' };
+    if (!policy.transparentDefault && payload?.transparent_override !== true) {
+      return { reason: 'transparent_off' };
+    }
     if (!this.tools.storeReady()) return { reason: 'no_store' };
     return account;
   }
@@ -87,7 +96,7 @@ export class NsTransparent {
 
   /** ns_session_changed {host, after_login?}: publish the new session (user from the tab only). */
   async onChanged(payload: any, profile: string): Promise<Json> {
-    const account = this.ready(payload);
+    const account = this.ready(payload, profile);
     if ('reason' in account) return { state: 'skipped', reason: account.reason };
     const result = await this.tools.publishChanged(account, profile, payload?.after_login === true);
     return { state: result.state ?? 'error' };
@@ -109,7 +118,7 @@ export class NsTransparent {
    */
   async onLanding(payload: any, profile: string): Promise<Json> {
     if (payload?.poll === true) return this.onLandingPoll(payload, profile);
-    const account = this.ready(payload);
+    const account = this.ready(payload, profile);
     if ('reason' in account) return { action: 'none', reason: account.reason };
     const expected = this.tools.expectedUser(profile, account);
     const key = `${profile}|${account.host}`;
@@ -170,7 +179,7 @@ export class NsTransparent {
    * import once a matching live session appears.
    */
   private async onLandingPoll(payload: any, profile: string): Promise<Json> {
-    const account = this.ready(payload);
+    const account = this.ready(payload, profile);
     if ('reason' in account) return { action: 'none', reason: account.reason };
     const live = await this.tools.liveEntries(account, profile).catch(() => []);
     const expected = this.tools.expectedUser(profile, account);
@@ -217,7 +226,7 @@ export class NsTransparent {
 
   /** ns_activity {host}: the account was used; tell the store, at most every 2 minutes. */
   async onActivity(payload: any, profile: string): Promise<Json> {
-    const account = this.ready(payload);
+    const account = this.ready(payload, profile);
     if ('reason' in account) return { state: 'skipped', reason: account.reason };
     const key = `${profile}|${account.host}`;
     const now = this.deps.now();
@@ -248,7 +257,7 @@ export class NsTransparent {
    * replaces the entry, and another account's host stays alive.
    */
   async onEnding(payload: any, profile: string): Promise<Json> {
-    const account = this.ready(payload);
+    const account = this.ready(payload, profile);
     if ('reason' in account) return { state: 'skipped', reason: account.reason };
     if (payload?.reason !== 'logout') return { state: 'ignored', reason: 'switch' };
     const fp = await this.tools.localFingerprint(account, profile).catch(() => null);

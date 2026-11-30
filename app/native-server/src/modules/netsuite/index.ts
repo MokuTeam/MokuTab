@@ -13,6 +13,7 @@ import type { BridgeModule } from '../../mcp/module-api';
 import { bitwardenVault } from '../../mcp/fn-vault';
 import { profileRegistry } from '../../server/profile-registry';
 import { ExpectedUsers } from './expected-users';
+import { NsConfigReader } from './config';
 import { NsSessionTools, type NsCookie, type NsDeps, type TabIdentity } from './session-tools';
 import { NsStoreClient } from './store-client';
 import { NsTransparent } from './transparent';
@@ -39,6 +40,7 @@ async function ask(
 }
 
 let toolsInstance: NsSessionTools | null = null;
+const nsConfig = new NsConfigReader();
 
 /** The live tools; tests build their own NsSessionTools with fakes. */
 function liveTools(): NsSessionTools {
@@ -47,6 +49,7 @@ function liveTools(): NsSessionTools {
     const deps: NsDeps = {
       store: new NsStoreClient(undefined, {}, { version: serverVersion(), machine: os.hostname() }),
       users: new ExpectedUsers(),
+      config: () => nsConfig.read(),
       readCookies: async (profile, host) => {
         const data = await ask(profile, NativeMessageType.NS_COOKIES_READ, { host });
         return Array.isArray(data?.cookies) ? (data.cookies as NsCookie[]) : [];
@@ -87,6 +90,7 @@ function transparent(): NsTransparent {
   if (!transparentInstance) {
     transparentInstance = new NsTransparent(liveTools(), {
       isOn: () => moduleSwitch.isEnabled(NETSUITE_MODULE.id),
+      policy: () => nsConfig.read(),
       now: () => Date.now(),
     });
   }
@@ -137,6 +141,7 @@ export const netsuiteModule: BridgeModule = {
   readOnlyTools: NETSUITE_MODULE.readOnlyTools,
   destructiveTools: NETSUITE_MODULE.destructiveTools,
   owns: (name) => OWNED.has(name),
+  settings: () => ({ transparent_default: nsConfig.read().transparentDefault }),
   // Every tool runs here: the store is reached from this process only.
   handle(name, args, ctx) {
     if (!OWNED.has(name)) return undefined;
@@ -157,7 +162,7 @@ export const netsuiteModule: BridgeModule = {
       transparent().onEnding(payload, profile),
     ),
     // The popup's NetSuite sessions section: the list, and a click that opens one.
-    [NativeMessageType.NS_POPUP_LIST]: () => liveTools().popupList(),
+    [NativeMessageType.NS_POPUP_LIST]: (_payload, profile) => liveTools().popupList(profile),
     [NativeMessageType.NS_POPUP_OPEN]: (payload, profile) =>
       liveTools().popupOpen(payload, profile),
   },

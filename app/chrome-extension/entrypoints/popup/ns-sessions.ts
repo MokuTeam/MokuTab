@@ -2,9 +2,10 @@
  * NetSuite session store message contract and formatting helpers for the popup.
  *
  * Author: Roman Chikalenko
- * Version: 1.0.0
+ * Version: 1.1.0
  */
 
+import { STORAGE_KEYS } from '@/common/constants';
 import { getMessage } from '@/utils/i18n';
 
 export const NETSUITE_MODULE_ID = 'netsuite';
@@ -60,7 +61,9 @@ export type NsSessionErrorCode =
   | 'store_unreachable'
   | 'other_user'
   | 'could_not_check'
-  | 'open_failed';
+  | 'open_failed'
+  | 'profile_excluded'
+  | 'account_excluded';
 
 export type NsSessionOpenResponse =
   | { ok: true; tabId: number }
@@ -68,7 +71,8 @@ export type NsSessionOpenResponse =
 
 export type NsSessionsFetchResult =
   | { status: 'ready'; entries: NsSessionEntry[] }
-  | { status: 'unreachable'; entries: [] };
+  | { status: 'unreachable'; entries: [] }
+  | { status: 'excluded'; entries: [] };
 
 export type NsSessionOpenResult =
   | { ok: true; tabId: number }
@@ -80,6 +84,8 @@ const ERROR_CODES: readonly NsSessionErrorCode[] = [
   'other_user',
   'could_not_check',
   'open_failed',
+  'profile_excluded',
+  'account_excluded',
 ];
 
 /** The message key for an error code (unknown codes read as a failed open). */
@@ -93,6 +99,10 @@ export function errorMessageKey(code: unknown): string {
       return 'nsErrorOtherUser';
     case 'could_not_check':
       return 'nsErrorCouldNotCheck';
+    case 'profile_excluded':
+      return 'nsErrorProfileExcluded';
+    case 'account_excluded':
+      return 'nsErrorAccountExcluded';
     default:
       return 'nsSessionOpenFailed';
   }
@@ -249,8 +259,14 @@ export async function fetchNsSessions(
     if (!raw || typeof raw !== 'object') {
       return { status: 'unreachable', entries: [] };
     }
-    const response = raw as Partial<NsSessionsListResponse>;
-    if (response.ok !== true || !Array.isArray(response.entries)) {
+    const response = raw as { ok?: unknown; code?: unknown; entries?: unknown };
+    if (response.ok !== true) {
+      if (response.code === 'profile_excluded') {
+        return { status: 'excluded', entries: [] };
+      }
+      return { status: 'unreachable', entries: [] };
+    }
+    if (!Array.isArray(response.entries)) {
       return { status: 'unreachable', entries: [] };
     }
     const entries = response.entries
@@ -289,4 +305,47 @@ export async function openNsSession(
   } catch {
     return { ok: false, code: 'open_failed' };
   }
+}
+
+export interface StorageAreaLike {
+  get(keys: string | string[]): Promise<Record<string, unknown>>;
+  set(items: Record<string, unknown>): Promise<void>;
+}
+
+/** Effective transparent state: per-profile override wins; when unset, bridge default applies. */
+export function effectiveTransparent(
+  profileOverride: boolean | null | undefined,
+  bridgeDefault: boolean | null | undefined,
+): boolean {
+  if (typeof profileOverride === 'boolean') return profileOverride;
+  return bridgeDefault !== false;
+}
+
+/** Extract netsuite transparent_default from the module list returned by the background. */
+export function bridgeTransparentDefault(
+  modules: readonly { id: string; settings?: Record<string, unknown> }[],
+): boolean {
+  const ns = modules.find((m) => m.id === NETSUITE_MODULE_ID);
+  return ns?.settings?.transparent_default !== false;
+}
+
+/** Read this profile's nsTransparent override from storage, or null when unset. */
+export async function readNsTransparentOverride(
+  storage: Pick<StorageAreaLike, 'get'>,
+): Promise<boolean | null> {
+  try {
+    const stored = await storage.get([STORAGE_KEYS.NS_TRANSPARENT]);
+    const val = stored?.[STORAGE_KEYS.NS_TRANSPARENT];
+    return typeof val === 'boolean' ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Persist this profile's nsTransparent override in storage. */
+export async function writeNsTransparentOverride(
+  storage: Pick<StorageAreaLike, 'set'>,
+  enabled: boolean,
+): Promise<void> {
+  await storage.set({ [STORAGE_KEYS.NS_TRANSPARENT]: enabled });
 }
