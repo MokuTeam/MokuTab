@@ -252,7 +252,7 @@ function openUpgrade(): Promise<void> {
           <section class="welcome-card p-6">
             <h2 class="welcome-title text-lg font-medium">What your agents can do</h2>
             <p class="welcome-muted text-sm mt-2">
-              <strong>52 core tools</strong> that act in your own tabs, profiles and signed-in
+              <strong>53 core tools</strong> that act in your own tabs, profiles and signed-in
               sessions. No API tokens.
             </p>
             <ul class="welcome-muted text-sm mt-3 space-y-1.5 list-disc list-inside">
