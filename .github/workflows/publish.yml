@@ -1,0 +1,118 @@
+name: Publish to npm
+
+# Publishes @mokuhub/mokutab-shared and then @mokuhub/mokutab-bridge through
+# npm trusted publishing (OIDC): no token and no OTP, provenance included.
+# The trusted publisher on npmjs.com names this file, so keep its name.
+# A pushed tag vX.Y.Z publishes that version. workflow_dispatch publishes an
+# existing tag, for a tag pushed before this file existed or a failed run.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to publish, e.g. v2.6.0'
+        required: true
+
+concurrency:
+  group: publish-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write # the OIDC token npm exchanges for a publish credential
+
+jobs:
+  publish:
+    name: Publish shared and bridge
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Resolve the tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          tag="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::not a release tag: $tag"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      # No registry-url: it writes an .npmrc with a token placeholder, which
+      # gets in the way of the OIDC exchange.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+
+      # Trusted publishing needs npm 11.5.1 or later.
+      - name: Update npm
+        run: npm install -g npm@latest && npm --version
+
+      # A mismatch means the tag landed on the wrong commit or the release bump
+      # was skipped.
+      - name: Check the tag against the package versions
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          for f in package.json app/chrome-extension/package.json app/native-server/package.json packages/shared/package.json; do
+            v=$(node -p "require('./$f').version")
+            if [ "$v" != "$VERSION" ]; then
+              echo "::error::$f is $v, tag is v$VERSION"
+              exit 1
+            fi
+          done
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build shared and bridge
+        run: pnpm build:shared && pnpm build:native
+
+      # A version already on the registry is skipped, so a rerun is safe.
+      - name: Publish shared
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          if npm view "@mokuhub/mokutab-shared@$VERSION" version >/dev/null 2>&1; then
+            echo "shared $VERSION is already published"
+          else
+            pnpm --filter @mokuhub/mokutab-shared publish --no-git-checks --access public
+          fi
+
+      # The bridge depends on the exact shared version: install it only once
+      # the registry serves it (npm took a few minutes on 2.5.0).
+      - name: Wait for shared on the registry
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          for i in $(seq 1 30); do
+            if npm view "@mokuhub/mokutab-shared@$VERSION" version --prefer-online >/dev/null 2>&1; then
+              echo "shared $VERSION is live"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::shared $VERSION did not appear on the registry within 5 minutes"
+          exit 1
+
+      - name: Publish bridge
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          if npm view "@mokuhub/mokutab-bridge@$VERSION" version >/dev/null 2>&1; then
+            echo "bridge $VERSION is already published"
+          else
+            pnpm --filter @mokuhub/mokutab-bridge publish --no-git-checks --access public
+          fi
