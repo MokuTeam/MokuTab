@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, jest, test } from '@jest/globals';
+import * as os from 'os';
+import * as path from 'path';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { NativeMessageType } from '@mokuhub/mokutab-shared';
 import {
@@ -8,7 +10,9 @@ import {
   MAX_JS_CODE_BYTES,
   SessionJournal,
   bridgeJournals,
+  isNamedKeyOrChordSequence,
   sanitizeUrl,
+  sanitizeUrlDetailed,
 } from './fn-journal';
 import { createToolRouter } from './register-tools';
 import { profileRegistry } from '../server/profile-registry';
@@ -30,6 +34,11 @@ function errResult(message: string): CallToolResult {
 }
 
 describe('SessionJournal', () => {
+  test('MOKUTAB_FN_STATE_DIR is isolated to a temp directory in jest', () => {
+    const dir = process.env.MOKUTAB_FN_STATE_DIR || '';
+    expect(path.resolve(dir).startsWith(path.resolve(os.tmpdir()))).toBe(true);
+  });
+
   test('records only successful calls for journalable tools', () => {
     const journal = new SessionJournal({ now: () => 1000 });
 
@@ -117,19 +126,109 @@ describe('SessionJournal', () => {
     expect(journal.entries()).toHaveLength(2);
   });
 
-  test('strips routing args and flags snapshot uids', () => {
+  test('enforces per-tool and per-action key allowlists and drops unknown keys', () => {
     const journal = new SessionJournal({ now: () => 2000 });
+
+    const click = journal.record({
+      tool: 'chrome_click_element',
+      args: {
+        selector: '#go',
+        selectorType: 'css',
+        double: true,
+        settle: true,
+        settleTimeoutMs: 3000,
+        tabId: 7,
+        extra_secret: 'SHOULD_BE_DROPPED_1',
+      },
+      result: okResult({ ok: true }),
+      profile: 'work',
+      tabId: 7,
+    });
+    expect(click!.args).toEqual({ selector: '#go', selectorType: 'css', double: true });
+
+    const fill = journal.record({
+      tool: 'chrome_fill_or_select',
+      args: {
+        selector: '#name',
+        selectorType: 'css',
+        value: 'SECRET_FILL_VAL',
+        settle: false,
+        extra_secret: 'SHOULD_BE_DROPPED_2',
+      },
+      result: okResult({ ok: true }),
+      profile: 'work',
+      tabId: 7,
+    });
+    expect(fill!.args).toEqual({ selector: '#name', selectorType: 'css' });
+
+    const compClick = journal.record({
+      tool: 'chrome_computer',
+      args: {
+        action: 'left_click',
+        coordinates: { x: 10, y: 20 },
+        text: 'SHOULD_BE_DROPPED_3',
+        value: 'SHOULD_BE_DROPPED_4',
+      },
+      result: okResult({ ok: true }),
+      profile: 'work',
+      tabId: 7,
+    });
+    expect(compClick!.args).toEqual({ action: 'left_click', coordinates: { x: 10, y: 20 } });
+
+    const find = journal.record({
+      tool: 'chrome_find_elements',
+      args: { selector: 'tr', maxResults: 5, unknownKey: 'SHOULD_BE_DROPPED_5', tabId: 7 },
+      result: okResult({ ok: true }),
+      profile: 'work',
+      tabId: 7,
+    });
+    expect(find!.args).toEqual({ selector: 'tr', maxResults: 5 });
+
+    const search = journal.record({
+      tool: 'chrome_search_page',
+      args: { query: 'Status', caseSensitive: true, unknownKey: 'SHOULD_BE_DROPPED_6' },
+      result: okResult({ ok: true }),
+      profile: 'work',
+      tabId: 7,
+    });
+    expect(search!.args).toEqual({ query: 'Status', caseSensitive: true });
+
+    const wait = journal.record({
+      tool: 'chrome_snapshot_wait_for',
+      args: { role: 'button', text: 'Save', timeoutMs: 5000, extra: 'SHOULD_BE_DROPPED_7' },
+      result: okResult({ ok: true }),
+      profile: 'work',
+      tabId: 7,
+    });
+    expect(wait!.args).toEqual({ role: 'button', text: 'Save', timeoutMs: 5000 });
+
+    const dialog = journal.record({
+      tool: 'chrome_handle_dialog',
+      args: { action: 'accept', promptText: 'SHOULD_BE_DROPPED_8', extra: 'SHOULD_BE_DROPPED_9' },
+      result: okResult({ ok: true }),
+      profile: 'work',
+      tabId: 7,
+    });
+    expect(dialog!.args).toEqual({ action: 'accept' });
+    expect(dialog!.paramSlots).toEqual([{ path: ['promptText'], targetHint: 'dialog prompt' }]);
+
+    const serialized = JSON.stringify(journal.entries());
+    for (let i = 1; i <= 9; i++) {
+      expect(serialized).not.toContain(`SHOULD_BE_DROPPED_${i}`);
+    }
+    expect(serialized).not.toContain('SECRET_FILL_VAL');
+  });
+
+  test('flags snapshot uids on javascript and snapshot tools', () => {
+    const journal = new SessionJournal({ now: () => 2500 });
     const entry = journal.record({
       tool: 'chrome_javascript',
       args: {
         code: 'return elements[0].textContent;',
         uids: [12],
         tabId: 7,
-        windowId: 2,
-        lease: 'L123',
-        profile: 'work',
         out_file: '/tmp/x.json',
-        auto_file: false,
+        rawOutput: true,
       },
       result: okResult({ success: true, result: '"hello"' }),
       profile: 'work',
@@ -149,7 +248,7 @@ describe('SessionJournal', () => {
     expect(snap!.args).toEqual({ uid: 42, double: true });
   });
 
-  test('never stores fill, keyboard, computer, dialog, or snapshot fill values', () => {
+  test('never stores fill, free-text keyboard/computer, dialog, or snapshot fill values', () => {
     const journal = new SessionJournal({ now: () => 3000 });
     const secretLiterals = [
       'LITERAL_FILL_SECRET_01',
@@ -163,6 +262,7 @@ describe('SessionJournal', () => {
       'LITERAL_SNAP_FORM_SECRET_09',
       'LITERAL_ACT_FILL_SECRET_10',
       'LITERAL_ACT_KEY_SECRET_11',
+      'LITERAL_COMP_KEY_TEXT_12',
     ];
 
     journal.record({
@@ -241,45 +341,112 @@ describe('SessionJournal', () => {
       profile: 'work',
       tabId: 5,
     });
+    journal.record({
+      tool: 'chrome_computer',
+      args: { action: 'key', text: secretLiterals[11], tabId: 5 },
+      result: okResult({ ok: true }),
+      profile: 'work',
+      tabId: 5,
+    });
 
     const serialized = JSON.stringify(journal.entries());
     for (const literal of secretLiterals) {
       expect(serialized).not.toContain(literal);
     }
-    expect(journal.entries()).toHaveLength(9);
+    expect(journal.entries()).toHaveLength(10);
   });
 
-  test('drops secret query values from navigate and result URLs while keeping keys', () => {
-    const rawUrl =
-      'https://user:pass99@example.com/cb?id=42&token=v1&apiKey=v2&client_secret=v3&password=v4&passcode=v5&auth=v6&code=v7&sig=v8&session_id=v9&otp=v10&view=summary#state=ok&access_token=v11';
-    const cleaned = sanitizeUrl(rawUrl);
+  test('keeps named keys and chords literal in chrome_keyboard and computer key while parameterizing free text', () => {
+    expect(isNamedKeyOrChordSequence('Enter')).toBe(true);
+    expect(isNamedKeyOrChordSequence('Tab')).toBe(true);
+    expect(isNamedKeyOrChordSequence('Escape')).toBe(true);
+    expect(isNamedKeyOrChordSequence('ArrowDown')).toBe(true);
+    expect(isNamedKeyOrChordSequence('Ctrl+A')).toBe(true);
+    expect(isNamedKeyOrChordSequence('Ctrl+Shift+C')).toBe(true);
+    expect(isNamedKeyOrChordSequence('Backspace Enter')).toBe(true);
+    expect(isNamedKeyOrChordSequence('Shift+A')).toBe(false);
+    expect(isNamedKeyOrChordSequence('Hello World')).toBe(false);
 
-    expect(cleaned).not.toContain('user');
-    expect(cleaned).not.toContain('pass99');
-    for (let i = 1; i <= 11; i++) {
-      expect(cleaned).not.toContain(`v${i}`);
+    const journal = new SessionJournal({ now: () => 3500 });
+    const kbdNamed = journal.record({
+      tool: 'chrome_keyboard',
+      args: { keys: 'Ctrl+A Backspace', selector: '#box', delay: 25 },
+      result: okResult({ ok: true }),
+      profile: 'work',
+      tabId: 5,
+    });
+    expect(kbdNamed!.args).toEqual({ selector: '#box', delay: 25, keys: 'Ctrl+A Backspace' });
+    expect(kbdNamed!.paramSlots).toEqual([]);
+
+    const compNamed = journal.record({
+      tool: 'chrome_computer',
+      args: { action: 'key', text: 'Enter', repeat: 2 },
+      result: okResult({ ok: true }),
+      profile: 'work',
+      tabId: 5,
+    });
+    expect(compNamed!.args).toEqual({ action: 'key', repeat: 2, text: 'Enter' });
+    expect(compNamed!.paramSlots).toEqual([]);
+
+    const kbdFree = journal.record({
+      tool: 'chrome_keyboard',
+      args: { keys: 'Hello Secret', selector: '#box' },
+      result: okResult({ ok: true }),
+      profile: 'work',
+      tabId: 5,
+    });
+    expect(kbdFree!.args).toEqual({ selector: '#box' });
+    expect(kbdFree!.paramSlots).toEqual([{ path: ['keys'], targetHint: '#box' }]);
+    expect(JSON.stringify(kbdFree)).not.toContain('Hello Secret');
+  });
+
+  test('matches URL secret keys on word boundaries, keeps ordinary words, and records redacted_keys', () => {
+    const rawUrl =
+      'https://user:pass99@example.com/cb?id=42&assignee=alice&design=v2&author=bob&postcode=90210&keyword=test' +
+      '&token=secretv1&apiKey=secretv2&client_secret=secretv3&password=secretv4&passcode=secretv5&auth=secretv6&code=secretv7&sig=secretv8&session_id=secretv9&otp=secretv10' +
+      '&pwd=secretv11&credential=secretv12&jwt=secretv13&bearer=secretv14&sid=secretv15&csrf=secretv16&ticket=secretv17#state=ok&access_token=secretv18';
+    const detailed = sanitizeUrlDetailed(rawUrl);
+
+    expect(detailed.url).not.toContain('user');
+    expect(detailed.url).not.toContain('pass99');
+    for (let i = 1; i <= 18; i++) {
+      expect(detailed.url).not.toContain(`secretv${i}`);
     }
-    expect(cleaned).toContain('https://example.com/cb');
-    expect(cleaned).toContain('id=42');
-    expect(cleaned).toContain('view=summary');
-    expect(cleaned).toContain('token=');
-    expect(cleaned).toContain('apiKey=');
-    expect(cleaned).toContain('client_secret=');
-    expect(cleaned).toContain('password=');
-    expect(cleaned).toContain('passcode=');
-    expect(cleaned).toContain('auth=');
-    expect(cleaned).toContain('code=');
-    expect(cleaned).toContain('sig=');
-    expect(cleaned).toContain('session_id=');
-    expect(cleaned).toContain('otp=');
-    expect(cleaned).toContain('access_token=');
-    expect(cleaned).toContain('state=ok');
+    expect(detailed.url).toContain('assignee=alice');
+    expect(detailed.url).toContain('design=v2');
+    expect(detailed.url).toContain('author=bob');
+    expect(detailed.url).toContain('postcode=90210');
+    expect(detailed.url).toContain('keyword=test');
+    expect(detailed.url).toContain('state=ok');
+    expect(detailed.redactedKeys).toEqual([
+      'token',
+      'apiKey',
+      'client_secret',
+      'password',
+      'passcode',
+      'auth',
+      'code',
+      'sig',
+      'session_id',
+      'otp',
+      'pwd',
+      'credential',
+      'jwt',
+      'bearer',
+      'sid',
+      'csrf',
+      'ticket',
+      'access_token',
+    ]);
+    expect(sanitizeUrl('https://example.com/list?assignee=1234567&keyword=invoice')).toBe(
+      'https://example.com/list?assignee=1234567&keyword=invoice',
+    );
 
     const journal = new SessionJournal({ now: () => 4000 });
     const entry = journal.record({
       tool: 'chrome_navigate',
       args: { url: 'https://example.com/login?token=secretval99&acct=1234567' },
-      result: okResult({ url: 'https://example.com/home?session=sessval88&acct=1234567' }),
+      result: okResult({ url: 'https://example.com/home?sid=sessval88&acct=1234567' }),
       profile: 'work',
       tabId: 1,
     });
@@ -287,23 +454,65 @@ describe('SessionJournal', () => {
     expect(text).not.toContain('secretval99');
     expect(text).not.toContain('sessval88');
     expect(entry!.args.url).toBe('https://example.com/login?token=&acct=1234567');
-    expect(entry!.url).toBe('https://example.com/home?session=&acct=1234567');
+    expect(entry!.url).toBe('https://example.com/home?sid=&acct=1234567');
+    expect(entry!.redacted_keys).toEqual(['token', 'sid']);
   });
 
-  test('never records calls carrying vault references', () => {
+  test('marks non-http navigations as nonHttpNavigate and never stores the URL', () => {
+    const journal = new SessionJournal({ now: () => 4500 });
+    for (const url of [
+      'about:blank',
+      'file:///tmp/secret-doc.txt',
+      'data:text/plain,TOP_SECRET_DATA',
+    ]) {
+      const entry = journal.record({
+        tool: 'chrome_navigate',
+        args: { url },
+        result: okResult({ url }),
+        profile: 'work',
+        tabId: 1,
+      });
+      expect(entry!.nonHttpNavigate).toBe(true);
+      expect(entry!.args.url).toBeUndefined();
+      expect(entry!.url).toBeUndefined();
+    }
+    const serialized = JSON.stringify(journal.entries());
+    expect(serialized).not.toContain('secret-doc');
+    expect(serialized).not.toContain('TOP_SECRET_DATA');
+    expect(serialized).not.toContain('about:blank');
+  });
+
+  test('never records calls carrying vault references including nested fill_form elements', () => {
     const journal = new SessionJournal({ now: () => 5000 });
-    const entry = journal.record({
-      tool: 'chrome_fill_or_select',
-      args: { selector: '#pw', value: '{vault.password}', tabId: 3 },
-      result: okResult({ ok: true }),
-      profile: 'work',
-      tabId: 3,
-    });
-    expect(entry).toBeNull();
+    expect(
+      journal.record({
+        tool: 'chrome_fill_or_select',
+        args: { selector: '#pw', value: '{vault.password}', tabId: 3 },
+        result: okResult({ ok: true }),
+        profile: 'work',
+        tabId: 3,
+      }),
+    ).toBeNull();
+    expect(
+      journal.record({
+        tool: 'chrome_computer',
+        args: {
+          action: 'fill_form',
+          elements: [
+            { ref: 'ref_user', value: 'user@example.com' },
+            { ref: 'ref_pw', value: '{vault.password}' },
+          ],
+          tabId: 3,
+        },
+        result: okResult({ ok: true }),
+        profile: 'work',
+        tabId: 3,
+      }),
+    ).toBeNull();
     expect(journal.entries()).toHaveLength(0);
   });
 
-  test('enforces entry count cap, byte cap, 4h age cap, and 64 KB js cap', () => {
+  test('enforces entry count cap, byte cap, 4h age cap (in entries and record), and 64 KB js cap', () => {
     let now = 1_000_000;
     const countJournal = new SessionJournal({ now: () => now });
     for (let i = 0; i < MAX_JOURNAL_ENTRIES + 25; i++) {
@@ -334,16 +543,29 @@ describe('SessionJournal', () => {
     expect(byteJournal.entries().length).toBeGreaterThan(0);
     expect(byteJournal.entries().length).toBeLessThan(20);
 
-    const ageJournal = new SessionJournal({ now: () => now });
-    ageJournal.record({
+    // Age pruning inside record(): stale entry is dropped as soon as a new one arrives.
+    const pruneOnRecord = new SessionJournal({ now: () => now });
+    pruneOnRecord.record({
       tool: 'chrome_click_element',
-      args: { selector: '#old' },
+      args: { selector: '#stale' },
       result: okResult({ ok: true }),
       profile: 'work',
       tabId: 1,
     });
     now += MAX_JOURNAL_AGE_MS + 1;
-    expect(ageJournal.entries()).toEqual([]);
+    pruneOnRecord.record({
+      tool: 'chrome_click_element',
+      args: { selector: '#fresh' },
+      result: okResult({ ok: true }),
+      profile: 'work',
+      tabId: 1,
+    });
+    expect(pruneOnRecord.size).toBe(1);
+    expect(pruneOnRecord.entries()[0].args).toEqual({ selector: '#fresh' });
+
+    // Age pruning inside entries() when idle.
+    now += MAX_JOURNAL_AGE_MS + 1;
+    expect(pruneOnRecord.entries()).toEqual([]);
 
     const jsJournal = new SessionJournal({ now: () => now });
     const huge = 'x'.repeat(MAX_JS_CODE_BYTES + 500);

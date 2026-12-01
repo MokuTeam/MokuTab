@@ -6,10 +6,12 @@
  * memory (never written to disk) and is dropped when the session closes.
  *
  * Secret hygiene:
- * - Fill values, typed text, and dialog promptText are never stored in the
- *   journal; they become param slots replaced with placeholders during drafting.
+ * - Fill values, free-text typed input, and dialog promptText are never stored
+ *   in the journal; they become param slots replaced with placeholders during
+ *   drafting. Named keys and key chords stay literal.
  * - Navigate and result URLs strip basic-auth credentials and drop values of
- *   query/fragment parameters whose key looks secret.
+ *   query/fragment parameters whose key matches a secret word on word
+ *   boundaries, recording only the redacted key names.
  * - Calls carrying {vault.*} references are never journaled.
  */
 
@@ -59,6 +61,8 @@ export interface JournalEntry {
   url?: string;
   args: Record<string, unknown>;
   paramSlots: JournalParamSlot[];
+  redacted_keys?: string[];
+  nonHttpNavigate?: boolean;
   nonReplayable?: boolean;
   truncated?: boolean;
   hadUids?: boolean;
@@ -85,35 +89,114 @@ export interface SessionJournalOptions {
   now?: () => number;
 }
 
-const ROUTING_AND_FILE_ARGS: ReadonlySet<string> = new Set([
-  'tabId',
-  'windowId',
-  'lease',
-  'profile',
-  'out_file',
-  'auto_file',
-  'auto_file_threshold_chars',
-  'no_inline',
-  'rawOutput',
-  'background',
-  'newWindow',
-  'width',
-  'height',
-  'includeSnapshot',
-]);
-
-const SECRET_QUERY_SUBSTRINGS = [
+const SECRET_KEY_WORDS: ReadonlySet<string> = new Set([
   'token',
   'key',
   'secret',
   'password',
+  'passwd',
   'pass',
+  'passcode',
+  'pwd',
   'auth',
   'code',
   'sig',
   'session',
+  'sid',
   'otp',
-] as const;
+  'totp',
+  'credential',
+  'credentials',
+  'jwt',
+  'bearer',
+  'csrf',
+  'ticket',
+]);
+
+const COMPUTER_ACTION_ALLOWLIST: Record<string, readonly string[]> = {
+  left_click: ['action', 'ref', 'coordinates', 'modifiers'],
+  right_click: ['action', 'ref', 'coordinates', 'modifiers'],
+  double_click: ['action', 'ref', 'coordinates', 'modifiers'],
+  triple_click: ['action', 'ref', 'coordinates', 'modifiers'],
+  left_click_drag: ['action', 'startRef', 'startCoordinates', 'ref', 'coordinates'],
+  hover: ['action', 'ref', 'coordinates'],
+  scroll_to: ['action', 'ref', 'coordinates'],
+  scroll: ['action', 'ref', 'coordinates', 'scrollDirection', 'scrollAmount'],
+  type: ['action', 'ref', 'selector', 'coordinates'],
+  key: ['action', 'ref', 'coordinates', 'repeat'],
+  fill: ['action', 'selector', 'ref'],
+  fill_form: ['action'],
+  wait: ['action', 'duration', 'text', 'appear', 'timeout'],
+  resize_page: ['action', 'width', 'height'],
+  zoom: ['action', 'region'],
+  screenshot: ['action'],
+};
+
+const NAMED_KEYS: ReadonlySet<string> = new Set([
+  'enter',
+  'return',
+  'tab',
+  'escape',
+  'esc',
+  'backspace',
+  'delete',
+  'del',
+  'space',
+  'insert',
+  'ins',
+  'home',
+  'end',
+  'pageup',
+  'pagedown',
+  'arrowup',
+  'arrowdown',
+  'arrowleft',
+  'arrowright',
+  'up',
+  'down',
+  'left',
+  'right',
+  'capslock',
+  'numlock',
+  'scrolllock',
+  'pause',
+  'printscreen',
+  'contextmenu',
+  ...Array.from({ length: 24 }, (_, i) => `f${i + 1}`),
+]);
+
+const MODIFIER_KEYS: ReadonlySet<string> = new Set([
+  'ctrl',
+  'control',
+  'alt',
+  'option',
+  'shift',
+  'meta',
+  'cmd',
+  'command',
+  'super',
+  'win',
+]);
+
+const PRINTABLE_CHORD_CHAR = /^[a-zA-Z0-9[\]\\;',./`\-=]$/;
+
+export function isNamedKeyOrChordSequence(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  const tokens = trimmed.split(/\s+/);
+  return tokens.every((token) => {
+    const lower = token.toLowerCase();
+    if (NAMED_KEYS.has(lower)) return true;
+    const parts = token.split('+');
+    if (parts.length < 2 || parts.some((part) => part.length === 0)) return false;
+    const mods = parts.slice(0, -1).map((m) => m.toLowerCase());
+    if (!mods.every((m) => MODIFIER_KEYS.has(m))) return false;
+    const finalPart = parts[parts.length - 1];
+    if (NAMED_KEYS.has(finalPart.toLowerCase())) return true;
+    const hasNonShiftMod = mods.some((m) => m !== 'shift');
+    return hasNonShiftMod && PRINTABLE_CHORD_CHAR.test(finalPart);
+  });
+}
 
 const VAULT_REF_PATTERN = /\{vault\.[a-z_][a-z0-9_]*\}/i;
 
@@ -126,58 +209,90 @@ export function containsVaultRef(value: unknown): boolean {
   return false;
 }
 
-function isSecretKey(rawKey: string): boolean {
-  let decoded: string;
+function decodeKeyName(rawKey: string): string {
   try {
-    decoded = decodeURIComponent(rawKey.replace(/\+/g, ' '));
+    return decodeURIComponent(rawKey.replace(/\+/g, ' '));
   } catch {
-    decoded = rawKey;
+    return rawKey;
   }
-  const lower = decoded.toLowerCase();
-  return SECRET_QUERY_SUBSTRINGS.some((sub) => lower.includes(sub));
 }
 
-function sanitizeQueryString(query: string): { value: string; changed: boolean } {
-  if (!query) return { value: query, changed: false };
+function isSecretKey(rawKey: string): { secret: boolean; keyName: string } {
+  const decoded = decodeKeyName(rawKey);
+  const words = decoded
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  return {
+    secret: words.some((word) => SECRET_KEY_WORDS.has(word)),
+    keyName: decoded,
+  };
+}
+
+function sanitizeQueryString(query: string): {
+  value: string;
+  changed: boolean;
+  redactedKeys: string[];
+} {
+  if (!query) return { value: query, changed: false, redactedKeys: [] };
   let changed = false;
+  const redactedKeys: string[] = [];
   const parts = query.split('&').map((part) => {
     if (!part) return part;
     const eq = part.indexOf('=');
     const key = eq >= 0 ? part.slice(0, eq) : part;
-    if (isSecretKey(key)) {
-      if (eq >= 0 && part.slice(eq + 1) !== '') {
-        changed = true;
-        return `${key}=`;
+    const checked = isSecretKey(key);
+    if (checked.secret && eq >= 0 && part.slice(eq + 1) !== '') {
+      changed = true;
+      if (!redactedKeys.includes(checked.keyName)) {
+        redactedKeys.push(checked.keyName);
       }
+      return `${key}=`;
     }
     return part;
   });
-  return { value: changed ? parts.join('&') : query, changed };
+  return { value: changed ? parts.join('&') : query, changed, redactedKeys };
 }
 
-function sanitizeHash(hash: string): { value: string; changed: boolean } {
-  if (!hash || hash === '#') return { value: hash, changed: false };
+function sanitizeHash(hash: string): { value: string; changed: boolean; redactedKeys: string[] } {
+  if (!hash || hash === '#') return { value: hash, changed: false, redactedKeys: [] };
   const body = hash.startsWith('#') ? hash.slice(1) : hash;
   const qIndex = body.indexOf('?');
   if (qIndex >= 0) {
     const query = body.slice(qIndex + 1);
     const cleaned = sanitizeQueryString(query);
     return cleaned.changed
-      ? { value: `#${body.slice(0, qIndex + 1)}${cleaned.value}`, changed: true }
-      : { value: hash, changed: false };
+      ? {
+          value: `#${body.slice(0, qIndex + 1)}${cleaned.value}`,
+          changed: true,
+          redactedKeys: cleaned.redactedKeys,
+        }
+      : { value: hash, changed: false, redactedKeys: [] };
   }
   const eqIndex = body.indexOf('=');
   const slashIndex = body.indexOf('/');
   if (eqIndex >= 0 && (slashIndex < 0 || eqIndex < slashIndex)) {
     const cleaned = sanitizeQueryString(body);
     return cleaned.changed
-      ? { value: `#${cleaned.value}`, changed: true }
-      : { value: hash, changed: false };
+      ? { value: `#${cleaned.value}`, changed: true, redactedKeys: cleaned.redactedKeys }
+      : { value: hash, changed: false, redactedKeys: [] };
   }
-  return { value: hash, changed: false };
+  return { value: hash, changed: false, redactedKeys: [] };
 }
 
-export function sanitizeUrl(raw: string): string {
+function mergeRedactedKeys(...lists: string[][]): string[] {
+  const out: string[] = [];
+  for (const list of lists) {
+    for (const key of list) {
+      if (key && !out.includes(key)) out.push(key);
+    }
+  }
+  return out;
+}
+
+export function sanitizeUrlDetailed(raw: string): { url: string; redactedKeys: string[] } {
   try {
     const parsed = new URL(raw);
     let changed = false;
@@ -188,37 +303,49 @@ export function sanitizeUrl(raw: string): string {
     }
     const rawSearch = parsed.search.startsWith('?') ? parsed.search.slice(1) : '';
     const cleanedQuery = sanitizeQueryString(rawSearch);
-    if (cleanedQuery.changed) {
-      changed = true;
-    }
+    if (cleanedQuery.changed) changed = true;
+
     const cleanedHash = sanitizeHash(parsed.hash);
-    if (cleanedHash.changed) {
-      changed = true;
-    }
-    if (!changed) return raw;
+    if (cleanedHash.changed) changed = true;
+
+    const redactedKeys = mergeRedactedKeys(cleanedQuery.redactedKeys, cleanedHash.redactedKeys);
+    if (!changed) return { url: raw, redactedKeys: [] };
 
     const originAndPath = `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
     const search = rawSearch ? `?${cleanedQuery.value}` : '';
     const hash = cleanedHash.value;
-    return `${originAndPath}${search}${hash}`;
+    return { url: `${originAndPath}${search}${hash}`, redactedKeys };
   } catch {
     const qIndex = raw.indexOf('?');
-    if (qIndex < 0) return raw;
+    if (qIndex < 0) return { url: raw, redactedKeys: [] };
     const hIndex = raw.indexOf('#', qIndex);
     const query = hIndex >= 0 ? raw.slice(qIndex + 1, hIndex) : raw.slice(qIndex + 1);
     const hash = hIndex >= 0 ? raw.slice(hIndex) : '';
     const cleanedQuery = sanitizeQueryString(query);
     const cleanedHash = sanitizeHash(hash);
-    if (!cleanedQuery.changed && !cleanedHash.changed) return raw;
-    return `${raw.slice(0, qIndex)}?${cleanedQuery.value}${cleanedHash.value}`;
+    if (!cleanedQuery.changed && !cleanedHash.changed) return { url: raw, redactedKeys: [] };
+    return {
+      url: `${raw.slice(0, qIndex)}?${cleanedQuery.value}${cleanedHash.value}`,
+      redactedKeys: mergeRedactedKeys(cleanedQuery.redactedKeys, cleanedHash.redactedKeys),
+    };
   }
 }
 
-export function extractResultUrl(result: CallToolResult | undefined): string | null {
+export function sanitizeUrl(raw: string): string {
+  return sanitizeUrlDetailed(raw).url;
+}
+
+function isHttpUrl(value: unknown): value is string {
+  return typeof value === 'string' && /^https?:\/\//i.test(value);
+}
+
+export function extractResultUrlDetailed(
+  result: CallToolResult | undefined,
+): { url: string; redactedKeys: string[] } | null {
   if (!result) return null;
   const ctx = readContextBlock(result);
-  if (typeof ctx?.url === 'string' && ctx.url.trim()) {
-    return sanitizeUrl(ctx.url.trim());
+  if (typeof ctx?.url === 'string' && isHttpUrl(ctx.url.trim())) {
+    return sanitizeUrlDetailed(ctx.url.trim());
   }
   const text = firstText(result);
   if (!text) return null;
@@ -228,11 +355,15 @@ export function extractResultUrl(result: CallToolResult | undefined): string | n
   const obj = parsed as Record<string, any>;
   const candidates = [obj.url, obj.page?.url, obj.context?.url, obj.tab?.url];
   for (const candidate of candidates) {
-    if (typeof candidate === 'string' && candidate.trim()) {
-      return sanitizeUrl(candidate.trim());
+    if (typeof candidate === 'string' && isHttpUrl(candidate.trim())) {
+      return sanitizeUrlDetailed(candidate.trim());
     }
   }
   return null;
+}
+
+export function extractResultUrl(result: CallToolResult | undefined): string | null {
+  return extractResultUrlDetailed(result)?.url ?? null;
 }
 
 function isSuccessfulResult(
@@ -301,11 +432,14 @@ function clonePlainJson(value: unknown): unknown {
   return undefined;
 }
 
-function stripRoutingArgs(args: Record<string, unknown>): Record<string, unknown> {
+function pickAllowedKeys(
+  args: Record<string, unknown>,
+  allowed: readonly string[],
+): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(args)) {
-    if (ROUTING_AND_FILE_ARGS.has(key) || value === undefined) continue;
-    const cloned = clonePlainJson(value);
+  for (const key of allowed) {
+    if (!Object.prototype.hasOwnProperty.call(args, key) || args[key] === undefined) continue;
+    const cloned = clonePlainJson(args[key]);
     if (cloned !== undefined) out[key] = cloned;
   }
   return out;
@@ -326,6 +460,8 @@ function sanitizeToolArgs(
 ): {
   args: Record<string, unknown>;
   paramSlots: JournalParamSlot[];
+  redactedKeys: string[];
+  nonHttpNavigate?: boolean;
   nonReplayable?: boolean;
   truncated?: boolean;
   hadUids?: boolean;
@@ -339,6 +475,7 @@ function sanitizeToolArgs(
             ...(rawArgs.double === true ? { double: true } : {}),
           },
           paramSlots: [],
+          redactedKeys: [],
           nonReplayable: true,
         };
       case 'chrome_snapshot_fill':
@@ -347,6 +484,7 @@ function sanitizeToolArgs(
             ...(typeof rawArgs.uid === 'number' ? { uid: rawArgs.uid } : {}),
           },
           paramSlots: [],
+          redactedKeys: [],
           nonReplayable: true,
         };
       case 'chrome_snapshot_fill_form':
@@ -357,6 +495,7 @@ function sanitizeToolArgs(
               : [],
           },
           paramSlots: [],
+          redactedKeys: [],
           nonReplayable: true,
         };
       case 'chrome_act':
@@ -370,19 +509,38 @@ function sanitizeToolArgs(
               : [],
           },
           paramSlots: [],
+          redactedKeys: [],
           nonReplayable: true,
         };
       default:
-        return { args: {}, paramSlots: [], nonReplayable: true };
+        return { args: {}, paramSlots: [], redactedKeys: [], nonReplayable: true };
     }
   }
 
   switch (tool) {
     case 'chrome_navigate': {
       const out: Record<string, unknown> = {};
-      if (typeof rawArgs.url === 'string') out.url = sanitizeUrl(rawArgs.url);
+      const redactedKeys: string[] = [];
+      let nonHttpNavigate = false;
+      if (typeof rawArgs.url === 'string') {
+        const trimmed = rawArgs.url.trim();
+        if (isHttpUrl(trimmed)) {
+          const cleaned = sanitizeUrlDetailed(trimmed);
+          out.url = cleaned.url;
+          redactedKeys.push(...cleaned.redactedKeys);
+        } else if (trimmed === 'back' || trimmed === 'forward') {
+          out.url = trimmed;
+        } else {
+          nonHttpNavigate = true;
+        }
+      }
       if (rawArgs.refresh === true) out.refresh = true;
-      return { args: out, paramSlots: [] };
+      return {
+        args: out,
+        paramSlots: [],
+        redactedKeys,
+        ...(nonHttpNavigate ? { nonHttpNavigate: true } : {}),
+      };
     }
     case 'chrome_javascript': {
       const rawCode = typeof rawArgs.code === 'string' ? rawArgs.code : '';
@@ -391,63 +549,117 @@ function sanitizeToolArgs(
       return {
         args: { code },
         paramSlots: [],
+        redactedKeys: [],
         ...(truncated ? { truncated: true } : {}),
         ...(hadUids ? { hadUids: true } : {}),
       };
     }
-    case 'chrome_fill_or_select': {
-      const out = stripRoutingArgs(rawArgs);
-      delete out.value;
+    case 'chrome_click_element':
       return {
-        args: out,
-        paramSlots: [{ path: ['value'], targetHint: stringHint(rawArgs.selector, rawArgs.ref) }],
+        args: pickAllowedKeys(rawArgs, [
+          'selector',
+          'selectorType',
+          'ref',
+          'coordinates',
+          'frameId',
+          'double',
+          'button',
+          'modifiers',
+          'waitForNavigation',
+          'timeout',
+        ]),
+        paramSlots: [],
+        redactedKeys: [],
       };
-    }
+    case 'chrome_fill_or_select':
+      return {
+        args: pickAllowedKeys(rawArgs, ['selector', 'selectorType', 'ref', 'frameId']),
+        paramSlots: [{ path: ['value'], targetHint: stringHint(rawArgs.selector, rawArgs.ref) }],
+        redactedKeys: [],
+      };
     case 'chrome_keyboard': {
-      const out = stripRoutingArgs(rawArgs);
-      delete out.keys;
+      const out = pickAllowedKeys(rawArgs, ['selector', 'selectorType', 'frameId', 'delay']);
+      const keys = rawArgs.keys;
+      if (typeof keys === 'string' && isNamedKeyOrChordSequence(keys)) {
+        out.keys = keys;
+        return { args: out, paramSlots: [], redactedKeys: [] };
+      }
       return {
         args: out,
         paramSlots: [
           { path: ['keys'], targetHint: stringHint(rawArgs.selector) ?? 'keyboard input' },
         ],
+        redactedKeys: [],
       };
     }
     case 'chrome_computer': {
-      const out = stripRoutingArgs(rawArgs);
+      const action = typeof rawArgs.action === 'string' ? rawArgs.action : '';
+      const allowed = COMPUTER_ACTION_ALLOWLIST[action] ?? ['action'];
+      const out = pickAllowedKeys(rawArgs, allowed);
       const paramSlots: JournalParamSlot[] = [];
-      if (rawArgs.action === 'fill') {
-        delete out.value;
+      if (action === 'fill') {
         paramSlots.push({
           path: ['value'],
           targetHint: stringHint(rawArgs.selector, rawArgs.ref),
         });
-      } else if (rawArgs.action === 'type') {
-        delete out.text;
+      } else if (action === 'type') {
         paramSlots.push({
           path: ['text'],
           targetHint: stringHint(rawArgs.ref, rawArgs.selector) ?? 'focused element',
         });
-      } else if (rawArgs.action === 'fill_form' && Array.isArray(rawArgs.elements)) {
+      } else if (action === 'key') {
+        if (typeof rawArgs.text === 'string' && isNamedKeyOrChordSequence(rawArgs.text)) {
+          out.text = rawArgs.text;
+        } else {
+          paramSlots.push({
+            path: ['text'],
+            targetHint: stringHint(rawArgs.ref) ?? 'keyboard input',
+          });
+        }
+      } else if (action === 'fill_form' && Array.isArray(rawArgs.elements)) {
         out.elements = rawArgs.elements.map((el: any, i: number) => {
           const hint = typeof el?.ref === 'string' && el.ref.trim() ? el.ref.trim() : undefined;
           paramSlots.push({ path: ['elements', i, 'value'], targetHint: hint });
           return hint !== undefined ? { ref: hint } : {};
         });
       }
-      return { args: out, paramSlots };
+      return { args: out, paramSlots, redactedKeys: [] };
     }
+    case 'chrome_find_elements':
+      return {
+        args: pickAllowedKeys(rawArgs, ['selector', 'attributes', 'includeText', 'maxResults']),
+        paramSlots: [],
+        redactedKeys: [],
+      };
+    case 'chrome_search_page':
+      return {
+        args: pickAllowedKeys(rawArgs, [
+          'query',
+          'regex',
+          'caseSensitive',
+          'contextChars',
+          'cssScope',
+          'maxResults',
+        ]),
+        paramSlots: [],
+        redactedKeys: [],
+      };
+    case 'chrome_snapshot_wait_for':
+      return {
+        args: pickAllowedKeys(rawArgs, ['text', 'role', 'timeoutMs']),
+        paramSlots: [],
+        redactedKeys: [],
+      };
     case 'chrome_handle_dialog': {
-      const out = stripRoutingArgs(rawArgs);
+      const out = pickAllowedKeys(rawArgs, ['action']);
       const paramSlots: JournalParamSlot[] = [];
       if (rawArgs.promptText !== undefined) {
-        delete out.promptText;
         paramSlots.push({ path: ['promptText'], targetHint: 'dialog prompt' });
       }
-      return { args: out, paramSlots };
+      return { args: out, paramSlots, redactedKeys: [] };
     }
     default:
-      return { args: stripRoutingArgs(rawArgs), paramSlots: [] };
+      return { args: {}, paramSlots: [], redactedKeys: [] };
   }
 }
 
@@ -499,16 +711,20 @@ export class SessionJournal {
     this.prune(currentTime);
 
     const sanitized = sanitizeToolArgs(input.tool, rawArgs);
-    const resultUrl = extractResultUrl(input.result);
+    const resultUrl = extractResultUrlDetailed(input.result);
+    const redactedKeys = mergeRedactedKeys(sanitized.redactedKeys, resultUrl?.redactedKeys ?? []);
+
     const entry: JournalEntry = {
       seq: this.nextSeq++,
       ts: currentTime,
       tool: input.tool,
       profile: input.profile,
       tabId: input.tabId,
-      ...(resultUrl ? { url: resultUrl } : {}),
+      ...(resultUrl ? { url: resultUrl.url } : {}),
       args: sanitized.args,
       paramSlots: sanitized.paramSlots,
+      ...(redactedKeys.length > 0 ? { redacted_keys: redactedKeys } : {}),
+      ...(sanitized.nonHttpNavigate ? { nonHttpNavigate: true } : {}),
       ...(sanitized.nonReplayable ? { nonReplayable: true } : {}),
       ...(sanitized.truncated ? { truncated: true } : {}),
       ...(sanitized.hadUids ? { hadUids: true } : {}),

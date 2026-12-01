@@ -31,6 +31,12 @@ if (!process.env.MOKUTAB_DATA_DIR) {
   process.env.MOKUTAB_DATA_DIR = dir;
 }
 
+if (!process.env.MOKUTAB_FN_STATE_DIR) {
+  process.env.MOKUTAB_FN_STATE_DIR = fs.mkdtempSync(
+    path.join(os.tmpdir(), 'mokutab-jest-fn-state-'),
+  );
+}
+
 // The machine's own vault and profile settings must not reach the tests: a
 // session file or a pinned default set on a dev box or a server changes what
 // the vault and the profile registry do.

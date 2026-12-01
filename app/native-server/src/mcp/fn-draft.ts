@@ -2,10 +2,11 @@
  * Browser functions: turn a session's journaled calls into a YAML draft.
  *
  * The draft translates navigate, javascript, waits and interactions into
- * FnDefinition steps, replaces every fill value / typed text with named
- * params ({fill_1}, ...), marks non-replayable snapshot uid calls with
- * explicit placeholder js steps + warnings, validates with validateDefinition,
- * and serializes YAML in the same shape chrome_fn_get(out_file) writes.
+ * FnDefinition steps, replaces every fill value / free-text typed input with
+ * named params ({fill_1}, ...), marks non-replayable snapshot uid calls and
+ * non-http navigations with explicit placeholder js steps + warnings, validates
+ * with validateDefinition, and serializes YAML in the same shape
+ * chrome_fn_get(out_file) writes.
  */
 
 import * as fs from 'fs';
@@ -28,6 +29,19 @@ export const DEFAULT_DRAFT_DESCRIPTION =
   'Draft generated from session calls (replace with what this function does).';
 export const WRITE_COMMIT_WARNING =
   'mark the step that writes with commit: true and set verify_hint';
+export const LARGE_INLINE_DRAFT_BYTES = 16 * 1024;
+export const MAX_INLINE_DRAFT_YAML_BYTES = 64 * 1024;
+
+const INTERACTIVE_TOOLS: ReadonlySet<string> = new Set([
+  'chrome_click_element',
+  'chrome_fill_or_select',
+  'chrome_keyboard',
+  'chrome_computer',
+  'chrome_snapshot_click',
+  'chrome_snapshot_fill',
+  'chrome_snapshot_fill_form',
+  'chrome_act',
+]);
 
 export interface DraftParamInfo {
   name: string;
@@ -107,14 +121,29 @@ function setAtPath(
   }
 }
 
+const VALUE_LITERAL_PATTERN =
+  /(?:\.(?:value|defaultValue)\s*=\s*|\.setAttribute\s*\(\s*(['"])value\1\s*,\s*|\.execCommand\s*\(\s*(['"])insertText\2\s*,[^,]+,\s*)(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|`([^`$\\]*(?:(?:\\.|$(?!\{))[^`$\\]*)*)`)/g;
+
+export function hasJsLiteralValueAssignment(code: string): boolean {
+  VALUE_LITERAL_PATTERN.lastIndex = 0;
+  for (const match of code.matchAll(VALUE_LITERAL_PATTERN)) {
+    const literal = match[3] ?? match[4] ?? match[5] ?? '';
+    if (literal.length > 0) return true;
+  }
+  return false;
+}
+
 export function summarizeEntry(entry: JournalEntry): DraftSummaryEntry {
-  const url =
-    entry.url ??
-    (entry.tool === 'chrome_navigate' && isHttpUrl(entry.args.url) ? entry.args.url : null);
+  const url = entry.nonHttpNavigate
+    ? null
+    : (entry.url ??
+      (entry.tool === 'chrome_navigate' && isHttpUrl(entry.args.url) ? entry.args.url : null));
 
   let note = '';
   if (entry.nonReplayable) {
     note = 'not replayable (snapshot uid)';
+  } else if (entry.nonHttpNavigate) {
+    note = 'not replayable (non-http navigate)';
   } else if (entry.tool === 'chrome_javascript') {
     const code = typeof entry.args.code === 'string' ? entry.args.code : '';
     if (entry.truncated) note = 'js (truncated >64 KB)';
@@ -122,7 +151,7 @@ export function summarizeEntry(entry: JournalEntry): DraftSummaryEntry {
     else note = `js (${code.length} chars)`;
   } else if (entry.tool === 'chrome_navigate') {
     if (entry.args.refresh) note = 'refresh';
-    else if (typeof entry.args.url === 'string' && !isHttpUrl(entry.args.url)) {
+    else if (entry.args.url === 'back' || entry.args.url === 'forward') {
       note = `history (${entry.args.url})`;
     } else {
       note = 'navigate';
@@ -156,15 +185,44 @@ export function buildFunctionDraft(
   const kind: FnKind = options.kind ?? 'read';
   const warnings: string[] = [];
 
+  const realTabs: number[] = [];
+  let hasNullTab = false;
+  for (const entry of entries) {
+    if (entry.tabId === null) {
+      hasNullTab = true;
+    } else if (!realTabs.includes(entry.tabId)) {
+      realTabs.push(entry.tabId);
+    }
+  }
+  if (realTabs.length > 1 || (realTabs.length >= 1 && hasNullTab)) {
+    const tabLabels = [...realTabs.map(String), ...(hasNullTab ? ['unknown'] : [])];
+    warnings.push(`calls span tabs (${tabLabels.join(', ')}); pass tab_id`);
+  }
+
   const firstNavIndex = entries.findIndex(
     (entry) =>
-      entry.tool === 'chrome_navigate' && (isHttpUrl(entry.args.url) || isHttpUrl(entry.url)),
+      entry.tool === 'chrome_navigate' &&
+      !entry.nonHttpNavigate &&
+      (isHttpUrl(entry.args.url) || isHttpUrl(entry.url)),
   );
 
   let rawTargetUrl = '';
+  let targetHost: string | undefined;
+
   if (firstNavIndex >= 0) {
     const firstNav = entries[firstNavIndex];
-    rawTargetUrl = isHttpUrl(firstNav.args.url) ? firstNav.args.url : (firstNav.url as string);
+    const requestedUrl = isHttpUrl(firstNav.args.url) ? firstNav.args.url : undefined;
+    const landedUrl = isHttpUrl(firstNav.url) ? firstNav.url : undefined;
+    rawTargetUrl = requestedUrl ?? landedUrl ?? '';
+    const requestedHost = requestedUrl ? hostOf(requestedUrl) : undefined;
+    const landedHost = landedUrl ? hostOf(landedUrl) : undefined;
+    targetHost = landedHost ?? requestedHost;
+
+    if (requestedHost && landedHost && requestedHost !== landedHost) {
+      warnings.push(
+        `target.host set to landed host "${landedHost}" (requested "${requestedHost}"); verify redirect before saving`,
+      );
+    }
     if (firstNavIndex > 0) {
       const earlierUrl = entries
         .slice(0, firstNavIndex)
@@ -173,10 +231,17 @@ export function buildFunctionDraft(
         warnings.push('calls before the first navigate ran on a different URL');
       }
     }
+    for (const key of firstNav.redacted_keys ?? []) {
+      warnings.push(`target.url: query value for ${key} removed; make it a param`);
+    }
   } else {
     const firstWithUrl = entries.find((entry) => isHttpUrl(entry.url));
     if (firstWithUrl?.url) {
       rawTargetUrl = firstWithUrl.url;
+      targetHost = hostOf(rawTargetUrl);
+      warnings.push(
+        'no navigate call in this range; target.url is the URL after the first call and may be the wrong start page',
+      );
     } else {
       warnings.push('no http(s) URL was recorded in this range; set target.url and target.host');
     }
@@ -185,8 +250,7 @@ export function buildFunctionDraft(
   const target: FnTarget = {
     url: rawTargetUrl ? escapeTemplate(rawTargetUrl) : '',
   };
-  const host = rawTargetUrl ? hostOf(rawTargetUrl) : undefined;
-  if (host) target.host = host;
+  if (targetHost) target.host = targetHost;
 
   const profiles: string[] = [];
   for (const entry of entries) {
@@ -209,11 +273,20 @@ export function buildFunctionDraft(
   let stepCounter = 0;
   let paramCounter = 0;
   let lastJsStepId: string | null = null;
+  let hasInteractiveStep = false;
 
   for (let i = 0; i < entries.length; i++) {
     if (i === firstNavIndex) continue;
     const entry = entries[i];
     const id = `s${++stepCounter}`;
+
+    if (INTERACTIVE_TOOLS.has(entry.tool)) {
+      hasInteractiveStep = true;
+    }
+
+    for (const key of entry.redacted_keys ?? []) {
+      warnings.push(`step ${id}: query value for ${key} removed; make it a param`);
+    }
 
     if (entry.nonReplayable) {
       steps.push({
@@ -223,6 +296,18 @@ export function buildFunctionDraft(
       });
       warnings.push(
         `step ${id}: ${entry.tool} uses snapshot uids which do not survive a reload; replace the placeholder with a CSS selector step or js`,
+      );
+      continue;
+    }
+
+    if (entry.nonHttpNavigate) {
+      steps.push({
+        id,
+        type: 'js',
+        code: 'throw new Error("TODO: replace non-http navigation (only http(s) URLs are replayable)");',
+      });
+      warnings.push(
+        `step ${id}: non-http navigation is not replayable; replace the placeholder with an http(s) navigate step`,
       );
       continue;
     }
@@ -251,7 +336,8 @@ export function buildFunctionDraft(
     }
 
     if (entry.tool === 'chrome_javascript') {
-      steps.push({ id, type: 'js', code: String(entry.args.code ?? '') });
+      const code = String(entry.args.code ?? '');
+      steps.push({ id, type: 'js', code });
       lastJsStepId = id;
       if (entry.truncated) {
         warnings.push(`step ${id}: javascript code exceeded 64 KB and was truncated`);
@@ -261,10 +347,39 @@ export function buildFunctionDraft(
           `step ${id}: chrome_javascript used snapshot uids (elements); replace with CSS selectors`,
         );
       }
+      if (hasJsLiteralValueAssignment(code)) {
+        warnings.push(
+          `step ${id}: js assigns a string literal to a field value; if it holds typed text, move it to a param`,
+        );
+      }
       continue;
     }
 
     const stepArgs = escapeValueTemplates(entry.args) as Record<string, unknown>;
+    if (typeof stepArgs.ref === 'string') {
+      warnings.push(`step ${id}: ${stepArgs.ref} does not survive a reload; use a CSS selector`);
+    }
+    if (typeof stepArgs.startRef === 'string') {
+      warnings.push(
+        `step ${id}: ${stepArgs.startRef} does not survive a reload; use a CSS selector`,
+      );
+    }
+    if (Array.isArray(stepArgs.elements)) {
+      for (const el of stepArgs.elements) {
+        if (typeof el?.ref === 'string') {
+          warnings.push(`step ${id}: ${el.ref} does not survive a reload; use a CSS selector`);
+        }
+      }
+    }
+    if (typeof stepArgs.frameId === 'number') {
+      warnings.push(
+        `step ${id}: frameId ${stepArgs.frameId} does not survive a reload; use a CSS selector or js in the target frame`,
+      );
+    }
+    if (stepArgs.coordinates !== undefined || stepArgs.startCoordinates !== undefined) {
+      warnings.push(`step ${id}: coordinates do not survive a reload; use a CSS selector`);
+    }
+
     for (const slot of entry.paramSlots) {
       const paramName = `fill_${++paramCounter}`;
       const description = slot.targetHint
@@ -307,12 +422,24 @@ export function buildFunctionDraft(
     steps,
   };
 
-  if (kind === 'write' || kind === 'send') {
+  if (kind === 'read' && hasInteractiveStep) {
+    warnings.push(
+      'this flow clicks or types; if it changes data, use kind write and mark the commit step',
+    );
+  }
+
+  const validationErrors = validateDefinition(definition);
+  const hasCommitError = validationErrors.some((err) => err.includes('commit: true'));
+  if ((kind === 'write' || kind === 'send') && !hasCommitError) {
     warnings.push(WRITE_COMMIT_WARNING);
   }
 
-  for (const err of validateDefinition(definition)) {
-    warnings.push(`validation: ${err}`);
+  for (const err of validationErrors) {
+    warnings.push(
+      err.includes('commit: true')
+        ? `validation: ${err} (and set verify_hint)`
+        : `validation: ${err}`,
+    );
   }
 
   const yaml = toYaml(definition);
@@ -398,16 +525,39 @@ export function handleDraft(
     name: args.name,
     kind: args.kind as FnKind | undefined,
   });
+  const yamlBytes = Buffer.byteLength(draft.yaml, 'utf8');
 
   if (outFile) {
     fs.writeFileSync(outFile, draft.yaml, 'utf8');
     return textResult({
       saved_to: outFile,
-      bytes: Buffer.byteLength(draft.yaml, 'utf8'),
+      bytes: yamlBytes,
       name: draft.definition.name,
       warnings: draft.warnings,
       params: draft.params,
       note: 'Parametrise the YAML, test with chrome_fn_run({definition}), then save with chrome_fn_save({name, source_path, changelog}).',
+    });
+  }
+
+  if (yamlBytes > MAX_INLINE_DRAFT_YAML_BYTES) {
+    return textResult({
+      truncated: true,
+      yaml_bytes: yamlBytes,
+      limit_bytes: MAX_INLINE_DRAFT_YAML_BYTES,
+      name: draft.definition.name,
+      step_count: draft.definition.steps.length,
+      warnings: draft.warnings,
+      params: draft.params,
+      note: 'Draft YAML exceeds the 64 KB inline cap. Pass out_file (an absolute path) to write it to disk, or narrow the range with from_seq/to_seq/tab_id.',
+    });
+  }
+
+  if (yamlBytes > LARGE_INLINE_DRAFT_BYTES) {
+    return textResult({
+      yaml: draft.yaml,
+      warnings: draft.warnings,
+      params: draft.params,
+      note: 'definition omitted because yaml exceeds 16 KB; parse the YAML or pass out_file',
     });
   }
 

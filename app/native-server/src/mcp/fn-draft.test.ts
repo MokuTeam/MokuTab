@@ -3,11 +3,17 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
-import { validateDefinition } from './fn-definition';
+import { renderTemplate, renderValue, validateDefinition } from './fn-definition';
 import { FnRegistry, parseYaml } from './fn-registry';
 import { FnRunsLog } from './fn-runs-log';
 import { FN_DRAFT_TOOL, FN_SAVE_TOOL, handleFnToolCall, type FnDeps } from './browser-functions';
-import { WRITE_COMMIT_WARNING, buildFunctionDraft, handleDraft } from './fn-draft';
+import {
+  LARGE_INLINE_DRAFT_BYTES,
+  MAX_INLINE_DRAFT_YAML_BYTES,
+  buildFunctionDraft,
+  handleDraft,
+  hasJsLiteralValueAssignment,
+} from './fn-draft';
 import { SessionJournal, bridgeJournals } from './fn-journal';
 import { createToolRouter } from './register-tools';
 import { profileRegistry } from '../server/profile-registry';
@@ -45,11 +51,77 @@ describe('buildFunctionDraft & handleDraft', () => {
     }
   });
 
-  test('translates navigate + wait + fill + click + js into a valid definition and YAML', async () => {
+  test('pure read flow produces a valid definition with zero warnings and round-trips through chrome_fn_save', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fn-draft-'));
     dirs.push(tmpDir);
 
     const journal = new SessionJournal({ now: () => 10_000 });
+    journal.record({
+      tool: 'chrome_navigate',
+      args: { url: 'https://example.com/list?acct=1234567&assignee=alice', tabId: 11 },
+      result: okResult({ url: 'https://example.com/list?acct=1234567&assignee=alice' }),
+      profile: 'work',
+      tabId: 11,
+    });
+    journal.record({
+      tool: 'chrome_snapshot_wait_for',
+      args: { role: 'table', text: 'Rows', tabId: 11 },
+      result: okResult({ ok: true }),
+      profile: 'work',
+      tabId: 11,
+    });
+    journal.record({
+      tool: 'chrome_find_elements',
+      args: { selector: 'table tr', maxResults: 20, tabId: 11 },
+      result: okResult({ ok: true }),
+      profile: 'work',
+      tabId: 11,
+    });
+    journal.record({
+      tool: 'chrome_javascript',
+      args: { code: 'return document.querySelectorAll("table tr").length;', tabId: 11 },
+      result: okResult({ success: true, result: '5' }),
+      profile: 'work',
+      tabId: 11,
+    });
+
+    const draft = buildFunctionDraft(journal.entries(), { name: 'example.list.count' });
+    expect(draft.warnings).toEqual([]);
+    expect(validateDefinition(draft.definition)).toEqual([]);
+    expect(draft.definition.target).toEqual({
+      url: 'https://example.com/list?acct=1234567&assignee=alice',
+      host: 'example.com',
+      profile: 'work',
+    });
+
+    const outFile = path.join(tmpDir, 'draft.yaml');
+    const deps = makeDeps(tmpDir);
+    const outRes = await handleFnToolCall(
+      FN_DRAFT_TOOL,
+      { name: 'example.list.count', out_file: outFile },
+      { callProfile: null, sessionProfile: 'work', journal },
+      deps,
+    );
+    expect(outRes.isError).toBeFalsy();
+    const outBody = JSON.parse((outRes.content[0] as any).text);
+    expect(outBody.saved_to).toBe(outFile);
+    expect(outBody.warnings).toEqual([]);
+    expect(parseYaml(fs.readFileSync(outFile, 'utf8'))).toEqual(draft.definition);
+
+    const saveRes = await handleFnToolCall(
+      FN_SAVE_TOOL,
+      { name: 'example.list.count', source_path: outFile, changelog: 'initial draft' },
+      { callProfile: null, sessionProfile: 'work', journal },
+      deps,
+    );
+    expect(saveRes.isError).toBeFalsy();
+    const saveBody = JSON.parse((saveRes.content[0] as any).text);
+    expect(saveBody.saved).toBe('example.list.count');
+    expect(saveBody.version).toBe(1);
+  });
+
+  test('translates navigate + wait + fill + click + js, warns on interactive read and redacted keys', () => {
+    const journal = new SessionJournal({ now: () => 15_000 });
     const secretTyped = 'user@example.com';
 
     journal.record({
@@ -89,16 +161,11 @@ describe('buildFunctionDraft & handleDraft', () => {
     });
 
     const draft = buildFunctionDraft(journal.entries(), { name: 'example.search.run' });
-    expect(draft.warnings).toEqual([]);
     expect(validateDefinition(draft.definition)).toEqual([]);
-
-    expect(draft.definition.name).toBe('example.search.run');
-    expect(draft.definition.kind).toBe('read');
-    expect(draft.definition.target).toEqual({
-      url: 'https://example.com/search?token=&acct=1234567',
-      host: 'example.com',
-      profile: 'work',
-    });
+    expect(draft.warnings).toEqual([
+      'target.url: query value for token removed; make it a param',
+      'this flow clicks or types; if it changes data, use kind write and mark the commit step',
+    ]);
 
     expect(draft.definition.steps).toEqual([
       {
@@ -127,13 +194,6 @@ describe('buildFunctionDraft & handleDraft', () => {
       { id: 's5', type: 'finish', value: '{prev.s4}' },
     ]);
 
-    expect(draft.definition.params).toEqual({
-      type: 'object',
-      properties: {
-        fill_1: { type: 'string', description: 'Value for chrome_fill_or_select (#email)' },
-      },
-      required: ['fill_1'],
-    });
     expect(draft.params).toEqual([
       {
         name: 'fill_1',
@@ -146,32 +206,32 @@ describe('buildFunctionDraft & handleDraft', () => {
     const combinedText = JSON.stringify(draft) + draft.yaml;
     expect(combinedText).not.toContain(secretTyped);
     expect(combinedText).not.toContain('secret123');
+  });
 
-    // YAML round-trips into chrome_fn_save(source_path) cleanly.
-    const outFile = path.join(tmpDir, 'draft.yaml');
-    const deps = makeDeps(tmpDir);
-    const outRes = await handleFnToolCall(
-      FN_DRAFT_TOOL,
-      { name: 'example.search.run', out_file: outFile },
-      { callProfile: null, sessionProfile: 'work', journal },
-      deps,
-    );
-    expect(outRes.isError).toBeFalsy();
-    const outBody = JSON.parse((outRes.content[0] as any).text);
-    expect(outBody.saved_to).toBe(outFile);
-    expect(outBody.warnings).toEqual([]);
-    expect(parseYaml(fs.readFileSync(outFile, 'utf8'))).toEqual(draft.definition);
+  test('warns on redacted query keys in subsequent navigate steps', () => {
+    const journal = new SessionJournal({ now: () => 18_000 });
+    journal.record({
+      tool: 'chrome_navigate',
+      args: { url: 'https://example.com/start' },
+      result: okResult({ url: 'https://example.com/start' }),
+      profile: 'work',
+      tabId: 2,
+    });
+    journal.record({
+      tool: 'chrome_navigate',
+      args: { url: 'https://example.com/next?ticket=t999&csrf=c888' },
+      result: okResult({ url: 'https://example.com/next?ticket=t999&csrf=c888' }),
+      profile: 'work',
+      tabId: 2,
+    });
 
-    const saveRes = await handleFnToolCall(
-      FN_SAVE_TOOL,
-      { name: 'example.search.run', source_path: outFile, changelog: 'initial draft' },
-      { callProfile: null, sessionProfile: 'work', journal },
-      deps,
-    );
-    expect(saveRes.isError).toBeFalsy();
-    const saveBody = JSON.parse((saveRes.content[0] as any).text);
-    expect(saveBody.saved).toBe('example.search.run');
-    expect(saveBody.version).toBe(1);
+    const draft = buildFunctionDraft(journal.entries());
+    expect(draft.warnings).toEqual([
+      'step s1: query value for ticket removed; make it a param',
+      'step s1: query value for csrf removed; make it a param',
+    ]);
+    expect(JSON.stringify(draft)).not.toContain('t999');
+    expect(JSON.stringify(draft)).not.toContain('c888');
   });
 
   test('supports from_seq, to_seq, tab_id filters and list mode', () => {
@@ -227,6 +287,190 @@ describe('buildFunctionDraft & handleDraft', () => {
     expect(JSON.stringify(rangedBody)).not.toContain('HIDDEN_KBD_VAL');
   });
 
+  test('warns when calls span multiple tabs or include unknown tabId next to real ones', () => {
+    const journal = new SessionJournal({ now: () => 22_000 });
+    journal.record({
+      tool: 'chrome_navigate',
+      args: { url: 'https://example.com/a' },
+      result: okResult({ url: 'https://example.com/a' }),
+      profile: 'work',
+      tabId: 7,
+    });
+    journal.record({
+      tool: 'chrome_javascript',
+      args: { code: 'return 1;' },
+      result: okResult({ success: true, result: '1' }),
+      profile: 'work',
+      tabId: 9,
+    });
+
+    const multi = buildFunctionDraft(journal.entries());
+    expect(multi.warnings).toContain('calls span tabs (7, 9); pass tab_id');
+
+    const journalWithNull = new SessionJournal({ now: () => 23_000 });
+    journalWithNull.record({
+      tool: 'chrome_navigate',
+      args: { url: 'https://example.com/a' },
+      result: okResult({ url: 'https://example.com/a' }),
+      profile: 'work',
+      tabId: 7,
+    });
+    journalWithNull.record({
+      tool: 'chrome_javascript',
+      args: { code: 'return 1;' },
+      result: okResult({ success: true, result: '1' }),
+      profile: 'work',
+      tabId: null,
+    });
+
+    const withNull = buildFunctionDraft(journalWithNull.entries());
+    expect(withNull.warnings).toContain('calls span tabs (7, unknown); pass tab_id');
+  });
+
+  test('uses landed URL host for target.host, warns on redirect, and warns when range has no navigate', () => {
+    const redirected = new SessionJournal({ now: () => 25_000 });
+    redirected.record({
+      tool: 'chrome_navigate',
+      args: { url: 'https://requested.example.com/start' },
+      result: okResult({ url: 'https://landed.example.com/login' }),
+      profile: 'work',
+      tabId: 1,
+    });
+    redirected.record({
+      tool: 'chrome_javascript',
+      args: { code: 'return 1;' },
+      result: okResult({ success: true, result: '1' }),
+      profile: 'work',
+      tabId: 1,
+    });
+
+    const redirectDraft = buildFunctionDraft(redirected.entries());
+    expect(redirectDraft.definition.target.host).toBe('landed.example.com');
+    expect(redirectDraft.warnings).toContain(
+      'target.host set to landed host "landed.example.com" (requested "requested.example.com"); verify redirect before saving',
+    );
+
+    const noNav = new SessionJournal({ now: () => 26_000 });
+    noNav.record({
+      tool: 'chrome_javascript',
+      args: { code: 'return document.title;' },
+      result: okResult({ success: true, result: '"Home"', url: 'https://example.com/home' }),
+      profile: 'work',
+      tabId: 1,
+    });
+    const noNavDraft = buildFunctionDraft(noNav.entries());
+    expect(noNavDraft.definition.target.url).toBe('https://example.com/home');
+    expect(noNavDraft.definition.target.host).toBe('example.com');
+    expect(noNavDraft.warnings).toContain(
+      'no navigate call in this range; target.url is the URL after the first call and may be the wrong start page',
+    );
+  });
+
+  test('warns on ref, startRef, frameId, and coordinates, and keeps named keyboard keys literal', () => {
+    const journal = new SessionJournal({ now: () => 28_000 });
+    journal.record({
+      tool: 'chrome_navigate',
+      args: { url: 'https://example.com/form' },
+      result: okResult({ url: 'https://example.com/form' }),
+      profile: 'work',
+      tabId: 3,
+    });
+    journal.record({
+      tool: 'chrome_click_element',
+      args: { ref: 'ref_9', frameId: 4, coordinates: { x: 10, y: 20 } },
+      result: okResult({ ok: true }),
+      profile: 'work',
+      tabId: 3,
+    });
+    journal.record({
+      tool: 'chrome_computer',
+      args: {
+        action: 'left_click_drag',
+        startRef: 'ref_a',
+        startCoordinates: { x: 1, y: 2 },
+        ref: 'ref_b',
+        coordinates: { x: 3, y: 4 },
+      },
+      result: okResult({ ok: true }),
+      profile: 'work',
+      tabId: 3,
+    });
+    journal.record({
+      tool: 'chrome_keyboard',
+      args: { keys: 'Ctrl+A Enter', selector: '#box' },
+      result: okResult({ ok: true }),
+      profile: 'work',
+      tabId: 3,
+    });
+
+    const draft = buildFunctionDraft(journal.entries());
+    expect(validateDefinition(draft.definition)).toEqual([]);
+    expect(draft.params).toEqual([]);
+    expect(draft.definition.steps[2]).toEqual({
+      id: 's3',
+      type: 'tool',
+      tool: 'chrome_keyboard',
+      args: { selector: '#box', keys: 'Ctrl+A Enter' },
+    });
+    expect(draft.warnings).toContain(
+      'step s1: ref_9 does not survive a reload; use a CSS selector',
+    );
+    expect(draft.warnings).toContain(
+      'step s1: frameId 4 does not survive a reload; use a CSS selector or js in the target frame',
+    );
+    expect(draft.warnings).toContain(
+      'step s1: coordinates do not survive a reload; use a CSS selector',
+    );
+    expect(draft.warnings).toContain(
+      'step s2: ref_b does not survive a reload; use a CSS selector',
+    );
+    expect(draft.warnings).toContain(
+      'step s2: ref_a does not survive a reload; use a CSS selector',
+    );
+    expect(draft.warnings).toContain(
+      'step s2: coordinates do not survive a reload; use a CSS selector',
+    );
+  });
+
+  test('warns when js step assigns string literal to .value or setAttribute("value", ...)', () => {
+    expect(hasJsLiteralValueAssignment('document.querySelector("#a").value = "abc";')).toBe(true);
+    expect(hasJsLiteralValueAssignment("el.defaultValue = 'xyz';")).toBe(true);
+    expect(hasJsLiteralValueAssignment('el.setAttribute("value", "abc");')).toBe(true);
+    expect(hasJsLiteralValueAssignment('document.execCommand("insertText", false, "abc");')).toBe(
+      true,
+    );
+    expect(hasJsLiteralValueAssignment('document.querySelector("#a").value = "";')).toBe(false);
+    expect(hasJsLiteralValueAssignment('el.value = `${args.x}`;')).toBe(false);
+
+    const journal = new SessionJournal({ now: () => 29_000 });
+    journal.record({
+      tool: 'chrome_navigate',
+      args: { url: 'https://example.com/' },
+      result: okResult({ url: 'https://example.com/' }),
+      profile: 'work',
+      tabId: 1,
+    });
+    journal.record({
+      tool: 'chrome_javascript',
+      args: { code: 'document.querySelector("#pw").value = "literal-text"; return true;' },
+      result: okResult({ success: true, result: 'true' }),
+      profile: 'work',
+      tabId: 1,
+    });
+    journal.record({
+      tool: 'chrome_javascript',
+      args: { code: 'document.querySelector("#clear").value = ""; return true;' },
+      result: okResult({ success: true, result: 'true' }),
+      profile: 'work',
+      tabId: 1,
+    });
+
+    const draft = buildFunctionDraft(journal.entries());
+    expect(draft.warnings).toEqual([
+      'step s1: js assigns a string literal to a field value; if it holds typed text, move it to a param',
+    ]);
+  });
+
   test('handles snapshot uid tools with placeholder js step and warning while passing validation', () => {
     const journal = new SessionJournal({ now: () => 30_000 });
     journal.record({
@@ -253,16 +497,101 @@ describe('buildFunctionDraft & handleDraft', () => {
 
     const draft = buildFunctionDraft(journal.entries());
     expect(validateDefinition(draft.definition)).toEqual([]);
-    expect(draft.warnings).toHaveLength(2);
-    expect(draft.warnings[0]).toMatch(/chrome_snapshot_click.*reload/);
-    expect(draft.warnings[1]).toMatch(/chrome_snapshot_fill.*reload/);
+    expect(draft.warnings).toContain(
+      'step s1: chrome_snapshot_click uses snapshot uids which do not survive a reload; replace the placeholder with a CSS selector step or js',
+    );
+    expect(draft.warnings).toContain(
+      'step s2: chrome_snapshot_fill uses snapshot uids which do not survive a reload; replace the placeholder with a CSS selector step or js',
+    );
     expect(draft.definition.steps[0].type).toBe('js');
     expect(draft.definition.steps[0].code).toMatch(/throw new Error/);
     expect(draft.definition.steps[2]).toEqual({ id: 's3', type: 'finish' });
     expect(JSON.stringify(draft)).not.toContain('HIDDEN_SNAP_VAL');
   });
 
-  test('for write and send adds commit warning and validation errors without throwing', () => {
+  test('handles non-http navigate without echoing URL and emits back/forward js steps', () => {
+    const journal = new SessionJournal({ now: () => 35_000 });
+    journal.record({
+      tool: 'chrome_navigate',
+      args: { url: 'https://example.com/start' },
+      result: okResult({ url: 'https://example.com/start' }),
+      profile: 'work',
+      tabId: 4,
+    });
+    journal.record({
+      tool: 'chrome_navigate',
+      args: { url: 'data:text/plain,TOP_SECRET_DATA' },
+      result: okResult({ url: 'data:text/plain,TOP_SECRET_DATA' }),
+      profile: 'work',
+      tabId: 4,
+    });
+    journal.record({
+      tool: 'chrome_navigate',
+      args: { url: 'back' },
+      result: okResult({ url: 'https://example.com/start' }),
+      profile: 'work',
+      tabId: 4,
+    });
+    journal.record({
+      tool: 'chrome_navigate',
+      args: { url: 'forward' },
+      result: okResult({ url: 'https://example.com/next' }),
+      profile: 'work',
+      tabId: 4,
+    });
+
+    const listRes = handleDraft({ list: true }, { journal });
+    const listBody = JSON.parse((listRes.content[0] as any).text);
+    expect(listBody.entries[1].url).toBeNull();
+    expect(listBody.entries[1].note).toBe('not replayable (non-http navigate)');
+    expect(JSON.stringify(listBody)).not.toContain('TOP_SECRET_DATA');
+
+    const draft = buildFunctionDraft(journal.entries());
+    expect(validateDefinition(draft.definition)).toEqual([]);
+    expect(draft.definition.steps[0]).toEqual({
+      id: 's1',
+      type: 'js',
+      code: 'throw new Error("TODO: replace non-http navigation (only http(s) URLs are replayable)");',
+    });
+    expect(draft.definition.steps[1]).toEqual({ id: 's2', type: 'js', code: 'history.back();' });
+    expect(draft.definition.steps[2]).toEqual({ id: 's3', type: 'js', code: 'history.forward();' });
+    expect(draft.warnings).toContain(
+      'step s1: non-http navigation is not replayable; replace the placeholder with an http(s) navigate step',
+    );
+    expect(draft.warnings.some((w) => w.includes('non-URL navigation (back)'))).toBe(true);
+    expect(draft.warnings.some((w) => w.includes('non-URL navigation (forward)'))).toBe(true);
+    expect(JSON.stringify(draft)).not.toContain('TOP_SECRET_DATA');
+  });
+
+  test('warns on mixed profiles, truncated js, and hadUids', () => {
+    const journal = new SessionJournal({ now: () => 38_000 });
+    journal.record({
+      tool: 'chrome_navigate',
+      args: { url: 'https://example.com/a' },
+      result: okResult({ url: 'https://example.com/a' }),
+      profile: 'work',
+      tabId: 1,
+    });
+    journal.record({
+      tool: 'chrome_javascript',
+      args: { code: `return ${JSON.stringify('a'.repeat(70 * 1024))};`, uids: [5] },
+      result: okResult({ success: true, result: '1' }),
+      profile: 'personal',
+      tabId: 1,
+    });
+
+    const draft = buildFunctionDraft(journal.entries());
+    expect(draft.definition.target.profile).toBe('work');
+    expect(draft.warnings).toContain(
+      'calls span multiple profiles (work, personal); target.profile set to "work"',
+    );
+    expect(draft.warnings).toContain('step s1: javascript code exceeded 64 KB and was truncated');
+    expect(draft.warnings).toContain(
+      'step s1: chrome_javascript used snapshot uids (elements); replace with CSS selectors',
+    );
+  });
+
+  test('for write and send emits deduplicated commit warning plus validation errors without throwing', () => {
     const journal = new SessionJournal({ now: () => 40_000 });
     journal.record({
       tool: 'chrome_navigate',
@@ -285,15 +614,14 @@ describe('buildFunctionDraft & handleDraft', () => {
       const body = JSON.parse((res.content[0] as any).text);
       expect(body.definition.kind).toBe(kind);
       expect(body.definition.steps.some((s: any) => s.commit === true)).toBe(false);
-      expect(body.warnings).toContain(WRITE_COMMIT_WARNING);
-      expect(body.warnings.some((w: string) => w.includes('mark the step that changes data'))).toBe(
-        true,
-      );
+      const commitWarnings = body.warnings.filter((w: string) => w.includes('commit'));
+      expect(commitWarnings).toHaveLength(1);
+      expect(commitWarnings[0]).toMatch(/mark the step that changes data.*set verify_hint/);
       expect(body.warnings.some((w: string) => w.startsWith('validation: name:'))).toBe(true);
     }
   });
 
-  test('escapes literal braces in URLs and selectors and translates computer fill_form + second navigate', () => {
+  test('escapes literal braces so renderTemplate and renderValue recover original strings', () => {
     const journal = new SessionJournal({ now: () => 50_000 });
     journal.record({
       tool: 'chrome_navigate',
@@ -304,8 +632,8 @@ describe('buildFunctionDraft & handleDraft', () => {
     });
     journal.record({
       tool: 'chrome_navigate',
-      args: { url: 'https://example.com/b' },
-      result: okResult({ url: 'https://example.com/b' }),
+      args: { url: 'https://example.com/b?q={y}' },
+      result: okResult({ url: 'https://example.com/b?q={y}' }),
       profile: 'work',
       tabId: 2,
     });
@@ -329,37 +657,30 @@ describe('buildFunctionDraft & handleDraft', () => {
 
     const draft = buildFunctionDraft(journal.entries());
     expect(validateDefinition(draft.definition)).toEqual([]);
-    expect(draft.warnings).toEqual([]);
     expect(draft.definition.target.url).toBe('https://example.com/a?filter={{x}}');
-    expect(draft.definition.steps[0]).toEqual({
-      id: 's1',
-      type: 'navigate',
-      url: 'https://example.com/b',
+
+    const scope = { args: { fill_1: 'VAL_1', fill_2: 'VAL_2' }, prev: {} };
+    expect(renderTemplate(draft.definition.target.url, scope, true)).toBe(
+      'https://example.com/a?filter={x}',
+    );
+    expect(renderTemplate(draft.definition.steps[0].url as string, scope, true)).toBe(
+      'https://example.com/b?q={y}',
+    );
+    expect(renderValue(draft.definition.steps[1].args, scope)).toEqual({
+      action: 'fill_form',
+      elements: [{ ref: 'ref_{1}', value: 'VAL_1' }],
     });
-    expect(draft.definition.steps[1]).toEqual({
-      id: 's2',
-      type: 'tool',
-      tool: 'chrome_computer',
-      args: {
-        action: 'fill_form',
-        elements: [{ ref: 'ref_{{1}}', value: '{fill_1}' }],
-      },
+    expect(renderValue(draft.definition.steps[2].args, scope)).toEqual({
+      action: 'type',
+      ref: 'ref_2',
+      text: 'VAL_2',
     });
-    expect(draft.definition.steps[2]).toEqual({
-      id: 's3',
-      type: 'tool',
-      tool: 'chrome_computer',
-      args: {
-        action: 'type',
-        ref: 'ref_2',
-        text: '{fill_2}',
-      },
-    });
+
     expect(JSON.stringify(draft)).not.toContain('SECRET_ELEM_1');
     expect(JSON.stringify(draft)).not.toContain('SECRET_TYPE_2');
   });
 
-  test('validates out_file errors and empty journal errors', () => {
+  test('validates handleDraft arg errors, out_file errors, and empty journal errors', () => {
     const journal = new SessionJournal({ now: () => 60_000 });
     expect(handleDraft({}, { journal }).isError).toBe(true);
 
@@ -371,6 +692,18 @@ describe('buildFunctionDraft & handleDraft', () => {
       tabId: 1,
     });
 
+    for (const badArgs of [
+      { kind: 'delete' },
+      { tab_id: -1 },
+      { tab_id: '1' },
+      { list: 'yes' },
+      { from_seq: 0 },
+      { to_seq: 1.5 },
+      { name: 123 },
+    ]) {
+      expect(handleDraft(badArgs as any, { journal }).isError).toBe(true);
+    }
+
     const rel = handleDraft({ out_file: 'relative.yaml' }, { journal });
     expect(rel.isError).toBe(true);
     expect((rel.content[0] as any).text).toMatch(/absolute path/);
@@ -381,6 +714,63 @@ describe('buildFunctionDraft & handleDraft', () => {
     );
     expect(missingDir.isError).toBe(true);
     expect((missingDir.content[0] as any).text).toMatch(/does not exist/);
+  });
+
+  test('caps inline reply at 16 KB (omits definition) and 64 KB (guidance to out_file)', () => {
+    const mediumJournal = new SessionJournal({ now: () => 70_000 });
+    mediumJournal.record({
+      tool: 'chrome_navigate',
+      args: { url: 'https://example.com/' },
+      result: okResult({ url: 'https://example.com/' }),
+      profile: 'work',
+      tabId: 1,
+    });
+    mediumJournal.record({
+      tool: 'chrome_javascript',
+      args: { code: `return ${JSON.stringify('m'.repeat(LARGE_INLINE_DRAFT_BYTES + 2000))};` },
+      result: okResult({ success: true, result: '1' }),
+      profile: 'work',
+      tabId: 1,
+    });
+
+    const mediumRes = handleDraft({}, { journal: mediumJournal });
+    expect(mediumRes.isError).toBeFalsy();
+    const mediumBody = JSON.parse((mediumRes.content[0] as any).text);
+    expect(typeof mediumBody.yaml).toBe('string');
+    expect(mediumBody.definition).toBeUndefined();
+    expect(mediumBody.note).toMatch(/out_file/);
+
+    const hugeJournal = new SessionJournal({ now: () => 71_000 });
+    hugeJournal.record({
+      tool: 'chrome_navigate',
+      args: { url: 'https://example.com/' },
+      result: okResult({ url: 'https://example.com/' }),
+      profile: 'work',
+      tabId: 1,
+    });
+    hugeJournal.record({
+      tool: 'chrome_javascript',
+      args: { code: `return ${JSON.stringify('a'.repeat(40 * 1024))};` },
+      result: okResult({ success: true, result: '1' }),
+      profile: 'work',
+      tabId: 1,
+    });
+    hugeJournal.record({
+      tool: 'chrome_javascript',
+      args: { code: `return ${JSON.stringify('b'.repeat(40 * 1024))};` },
+      result: okResult({ success: true, result: '1' }),
+      profile: 'work',
+      tabId: 1,
+    });
+
+    const hugeRes = handleDraft({}, { journal: hugeJournal });
+    expect(hugeRes.isError).toBeFalsy();
+    const hugeBody = JSON.parse((hugeRes.content[0] as any).text);
+    expect(hugeBody.truncated).toBe(true);
+    expect(hugeBody.yaml_bytes).toBeGreaterThan(MAX_INLINE_DRAFT_YAML_BYTES);
+    expect(hugeBody.yaml).toBeUndefined();
+    expect(hugeBody.definition).toBeUndefined();
+    expect(hugeBody.note).toMatch(/out_file/);
   });
 
   test('works end-to-end through createToolRouter', async () => {
