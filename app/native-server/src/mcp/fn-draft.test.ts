@@ -430,11 +430,37 @@ describe('buildFunctionDraft & handleDraft', () => {
     expect(draft.warnings).toContain(
       'step s2: coordinates do not survive a reload; use a CSS selector',
     );
+
+    // Minor: ref warning omitted when selector is also present; redacted_keys ignored on non-navigate steps.
+    const minorJournal = new SessionJournal({ now: () => 28_500 });
+    minorJournal.record({
+      tool: 'chrome_navigate',
+      args: { url: 'https://example.com/start' },
+      result: okResult({ url: 'https://example.com/start' }),
+      profile: 'work',
+      tabId: 3,
+    });
+    minorJournal.record({
+      tool: 'chrome_click_element',
+      args: { selector: '#go', ref: 'ref_1' },
+      result: okResult({ ok: true, url: 'https://example.com/after?token=clicktok99' }),
+      profile: 'work',
+      tabId: 3,
+    });
+    const minorDraft = buildFunctionDraft(minorJournal.entries());
+    expect(minorDraft.warnings).toEqual([
+      'this flow clicks or types; if it changes data, use kind write and mark the commit step',
+    ]);
   });
 
   test('warns when js step assigns string literal to .value or setAttribute("value", ...)', () => {
     expect(hasJsLiteralValueAssignment('document.querySelector("#a").value = "abc";')).toBe(true);
     expect(hasJsLiteralValueAssignment("el.defaultValue = 'xyz';")).toBe(true);
+    expect(hasJsLiteralValueAssignment("el['value'] = 'abc';")).toBe(true);
+    expect(hasJsLiteralValueAssignment("el.textContent = 'abc';")).toBe(true);
+    expect(hasJsLiteralValueAssignment("el.innerText = 'abc';")).toBe(true);
+    expect(hasJsLiteralValueAssignment("setter.call(el, 'abc');")).toBe(true);
+    expect(hasJsLiteralValueAssignment('el.value = `$100`;')).toBe(true);
     expect(hasJsLiteralValueAssignment('el.setAttribute("value", "abc");')).toBe(true);
     expect(hasJsLiteralValueAssignment('document.execCommand("insertText", false, "abc");')).toBe(
       true,

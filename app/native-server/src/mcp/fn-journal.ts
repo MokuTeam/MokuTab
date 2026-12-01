@@ -89,28 +89,35 @@ export interface SessionJournalOptions {
   now?: () => number;
 }
 
-const SECRET_KEY_WORDS: ReadonlySet<string> = new Set([
+const STRONG_SECRET_WORDS: readonly string[] = [
   'token',
-  'key',
   'secret',
   'password',
   'passwd',
-  'pass',
   'passcode',
-  'pwd',
-  'auth',
-  'code',
-  'sig',
-  'session',
-  'sid',
-  'otp',
-  'totp',
   'credential',
-  'credentials',
+  'apikey',
   'jwt',
   'bearer',
   'csrf',
+  'xsrf',
+  'session',
+  'sessid',
+  'signature',
+  'authorization',
+];
+
+const WEAK_SECRET_WORDS: ReadonlySet<string> = new Set([
+  'key',
+  'code',
+  'sig',
+  'auth',
+  'pass',
+  'sid',
+  'otp',
+  'totp',
   'ticket',
+  'pwd',
 ]);
 
 const COMPUTER_ACTION_ALLOWLIST: Record<string, readonly string[]> = {
@@ -183,7 +190,7 @@ const PRINTABLE_CHORD_CHAR = /^[a-zA-Z0-9[\]\\;',./`\-=]$/;
 export function isNamedKeyOrChordSequence(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return false;
-  const tokens = trimmed.split(/\s+/);
+  const tokens = trimmed.split(/\s*,\s*|\s+/);
   return tokens.every((token) => {
     const lower = token.toLowerCase();
     if (NAMED_KEYS.has(lower)) return true;
@@ -219,14 +226,19 @@ function decodeKeyName(rawKey: string): string {
 
 function isSecretKey(rawKey: string): { secret: boolean; keyName: string } {
   const decoded = decodeKeyName(rawKey);
+  const compact = decoded.toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (STRONG_SECRET_WORDS.some((word) => compact.includes(word))) {
+    return { secret: true, keyName: decoded };
+  }
   const words = decoded
     .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
     .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
     .toLowerCase()
     .split(/[^a-z0-9]+/)
+    .map((part) => part.replace(/\d+$/, ''))
     .filter(Boolean);
   return {
-    secret: words.some((word) => SECRET_KEY_WORDS.has(word)),
+    secret: words.some((word) => WEAK_SECRET_WORDS.has(word)),
     keyName: decoded,
   };
 }
@@ -594,7 +606,9 @@ function sanitizeToolArgs(
     }
     case 'chrome_computer': {
       const action = typeof rawArgs.action === 'string' ? rawArgs.action : '';
-      const allowed = COMPUTER_ACTION_ALLOWLIST[action] ?? ['action'];
+      const allowed = Object.prototype.hasOwnProperty.call(COMPUTER_ACTION_ALLOWLIST, action)
+        ? COMPUTER_ACTION_ALLOWLIST[action]
+        : ['action'];
       const out = pickAllowedKeys(rawArgs, allowed);
       const paramSlots: JournalParamSlot[] = [];
       if (action === 'fill') {

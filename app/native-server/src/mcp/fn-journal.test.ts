@@ -364,18 +364,23 @@ describe('SessionJournal', () => {
     expect(isNamedKeyOrChordSequence('Ctrl+A')).toBe(true);
     expect(isNamedKeyOrChordSequence('Ctrl+Shift+C')).toBe(true);
     expect(isNamedKeyOrChordSequence('Backspace Enter')).toBe(true);
+    expect(isNamedKeyOrChordSequence('Ctrl+A,Backspace')).toBe(true);
+    expect(isNamedKeyOrChordSequence('Ctrl+A, Backspace')).toBe(true);
+    expect(isNamedKeyOrChordSequence('Enter,Tab')).toBe(true);
+    expect(isNamedKeyOrChordSequence(',')).toBe(false);
+    expect(isNamedKeyOrChordSequence('Ctrl+A,secret')).toBe(false);
     expect(isNamedKeyOrChordSequence('Shift+A')).toBe(false);
     expect(isNamedKeyOrChordSequence('Hello World')).toBe(false);
 
     const journal = new SessionJournal({ now: () => 3500 });
     const kbdNamed = journal.record({
       tool: 'chrome_keyboard',
-      args: { keys: 'Ctrl+A Backspace', selector: '#box', delay: 25 },
+      args: { keys: 'Ctrl+A,Backspace', selector: '#box', delay: 25 },
       result: okResult({ ok: true }),
       profile: 'work',
       tabId: 5,
     });
-    expect(kbdNamed!.args).toEqual({ selector: '#box', delay: 25, keys: 'Ctrl+A Backspace' });
+    expect(kbdNamed!.args).toEqual({ selector: '#box', delay: 25, keys: 'Ctrl+A,Backspace' });
     expect(kbdNamed!.paramSlots).toEqual([]);
 
     const compNamed = journal.record({
@@ -441,6 +446,48 @@ describe('SessionJournal', () => {
     expect(sanitizeUrl('https://example.com/list?assignee=1234567&keyword=invoice')).toBe(
       'https://example.com/list?assignee=1234567&keyword=invoice',
     );
+
+    const secretProbes = [
+      'apikey',
+      'APIKEY',
+      'accesstoken',
+      'authtoken',
+      'secretkey',
+      'clientsecret',
+      'Authorization',
+      'X-Amz-Signature',
+      'X-Goog-Signature',
+      'signature',
+      'sessionid',
+      'jsessionid',
+      'PHPSESSID',
+      'sessid',
+      'newpassword',
+      'token2',
+      'key1',
+      'tokens',
+      'xsrf',
+    ];
+    for (const key of secretProbes) {
+      const res = sanitizeUrlDetailed(`https://example.com/cb?${key}=PROBE_SECRET_VAL`);
+      expect(res.url).toBe(`https://example.com/cb?${key}=`);
+      expect(res.redactedKeys).toEqual([key]);
+    }
+
+    const safeProbes = [
+      'assignee',
+      'design',
+      'author',
+      'postcode',
+      'keyword',
+      'monkey',
+      'passenger',
+    ];
+    for (const key of safeProbes) {
+      const res = sanitizeUrlDetailed(`https://example.com/cb?${key}=safe_val`);
+      expect(res.url).toBe(`https://example.com/cb?${key}=safe_val`);
+      expect(res.redactedKeys).toEqual([]);
+    }
 
     const journal = new SessionJournal({ now: () => 4000 });
     const entry = journal.record({
@@ -697,5 +744,36 @@ describe('router journal integration', () => {
     );
     expect(stillB.count).toBe(1);
     routerB.close();
+  });
+
+  test('ignores prototype keys on computer action and swallows journal errors in router', async () => {
+    const journal = new SessionJournal({ now: () => 6000 });
+    for (const badAction of ['constructor', '__proto__', 'toString']) {
+      const entry = journal.record({
+        tool: 'chrome_computer',
+        args: { action: badAction, extra: 'SHOULD_DROP' },
+        result: okResult({ ok: true }),
+        profile: 'work',
+        tabId: 2,
+      });
+      expect(entry!.args).toEqual({ action: badAction });
+      expect(JSON.stringify(entry)).not.toContain('SHOULD_DROP');
+    }
+
+    jest.spyOn(profileRegistry, 'getConnectedProfiles').mockReturnValue(['work']);
+    jest.spyOn(profileRegistry, 'getActiveProfile').mockReturnValue('work');
+    jest.spyOn(profileRegistry, 'sendRequest').mockResolvedValue({
+      status: 'success',
+      data: okResult({ ok: true, tabId: 3 }),
+    });
+    jest.spyOn(SessionJournal.prototype, 'record').mockImplementation(() => {
+      throw new Error('journal boom');
+    });
+
+    const router = createToolRouter();
+    const res = await router.handleToolCall('chrome_click_element', { selector: '#ok', tabId: 3 });
+    expect(res.isError).toBeFalsy();
+    expect(JSON.parse((res.content[0] as any).text)).toEqual({ ok: true, tabId: 3 });
+    router.close();
   });
 });

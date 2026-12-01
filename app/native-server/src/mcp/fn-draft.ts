@@ -122,12 +122,12 @@ function setAtPath(
 }
 
 const VALUE_LITERAL_PATTERN =
-  /(?:\.(?:value|defaultValue)\s*=\s*|\.setAttribute\s*\(\s*(['"])value\1\s*,\s*|\.execCommand\s*\(\s*(['"])insertText\2\s*,[^,]+,\s*)(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|`([^`$\\]*(?:(?:\\.|$(?!\{))[^`$\\]*)*)`)/g;
+  /(?:\.(?:value|defaultValue|textContent|innerText)\s*=\s*|\[\s*(['"])value\1\s*\]\s*=\s*|\.setAttribute\s*\(\s*(['"])value\2\s*,\s*|\.execCommand\s*\(\s*(['"])insertText\3\s*,[^,]+,\s*|\.call\s*\([^,)]+,\s*)(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|`([^`$\\]*(?:(?:\\.|\$(?!\{))[^`$\\]*)*)`)/g;
 
 export function hasJsLiteralValueAssignment(code: string): boolean {
   VALUE_LITERAL_PATTERN.lastIndex = 0;
   for (const match of code.matchAll(VALUE_LITERAL_PATTERN)) {
-    const literal = match[3] ?? match[4] ?? match[5] ?? '';
+    const literal = match[4] ?? match[5] ?? match[6] ?? '';
     if (literal.length > 0) return true;
   }
   return false;
@@ -284,8 +284,10 @@ export function buildFunctionDraft(
       hasInteractiveStep = true;
     }
 
-    for (const key of entry.redacted_keys ?? []) {
-      warnings.push(`step ${id}: query value for ${key} removed; make it a param`);
+    if (entry.tool === 'chrome_navigate') {
+      for (const key of entry.redacted_keys ?? []) {
+        warnings.push(`step ${id}: query value for ${key} removed; make it a param`);
+      }
     }
 
     if (entry.nonReplayable) {
@@ -356,7 +358,8 @@ export function buildFunctionDraft(
     }
 
     const stepArgs = escapeValueTemplates(entry.args) as Record<string, unknown>;
-    if (typeof stepArgs.ref === 'string') {
+    const hasSelector = typeof stepArgs.selector === 'string' && stepArgs.selector.trim() !== '';
+    if (typeof stepArgs.ref === 'string' && !hasSelector) {
       warnings.push(`step ${id}: ${stepArgs.ref} does not survive a reload; use a CSS selector`);
     }
     if (typeof stepArgs.startRef === 'string') {

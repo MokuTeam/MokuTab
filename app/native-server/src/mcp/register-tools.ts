@@ -1180,16 +1180,20 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       if (response.status === 'success') {
         const toolResult = recordTabHygieneAfterCall(response.data);
         if (!closed && !toolResult?.isError && isJournalableTool(name)) {
-          bridgeJournals.forSession(sessionKey).record({
-            tool: name,
-            args: effectiveArgs || {},
-            result: toolResult,
-            profile: effectiveProfile,
-            tabId:
-              typeof effectiveArgs?.tabId === 'number'
-                ? effectiveArgs.tabId
-                : extractResultTabId(toolResult),
-          });
+          try {
+            bridgeJournals.forSession(sessionKey).record({
+              tool: name,
+              args: effectiveArgs || {},
+              result: toolResult,
+              profile: effectiveProfile,
+              tabId:
+                typeof effectiveArgs?.tabId === 'number'
+                  ? effectiveArgs.tabId
+                  : extractResultTabId(toolResult),
+            });
+          } catch {
+            // A journal failure must never turn a succeeded call into an error.
+          }
         }
         if (prepared?.finish) {
           return await prepared.finish(toolResult, {
