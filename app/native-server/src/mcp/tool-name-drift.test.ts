@@ -25,6 +25,7 @@ import { BRIDGE_INFO_TOOL } from './bridge-info';
 import { RELOAD_EXTENSION_TOOL } from './reload-extension';
 import { LEASE_TAB_TOOL, RELEASE_TAB_TOOL } from './tab-leases';
 import {
+  FN_DRAFT_TOOL,
   FN_GET_TOOL,
   FN_LIST_TOOL,
   FN_RUN_TOOL,
@@ -45,7 +46,14 @@ const NAME_SETS: Record<string, string[]> = {
   'CORE_AUTO_FILE_RULES.advertised': [...(CORE_AUTO_FILE_RULES.advertised ?? [])],
   singletons: [BRIDGE_INFO_TOOL, RELOAD_EXTENSION_TOOL, LEASE_TAB_TOOL, RELEASE_TAB_TOOL],
   screenshot: [SCREENSHOT_TOOL],
-  'browser-functions': [FN_LIST_TOOL, FN_GET_TOOL, FN_RUN_TOOL, FN_SAVE_TOOL, FN_RUNS_TOOL],
+  'browser-functions': [
+    FN_LIST_TOOL,
+    FN_GET_TOOL,
+    FN_RUN_TOOL,
+    FN_SAVE_TOOL,
+    FN_RUNS_TOOL,
+    FN_DRAFT_TOOL,
+  ],
 };
 
 describe('core bridge-side tool name sets match CORE_TOOL_NAMES', () => {

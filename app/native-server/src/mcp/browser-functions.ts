@@ -44,18 +44,22 @@ import {
   type RunState,
   type StepsOutcome,
 } from './fn-runner';
+import { handleDraft } from './fn-draft';
+import type { SessionJournal } from './fn-journal';
 
 export const FN_LIST_TOOL = CORE_TOOL_NAMES.BROWSER.FN_LIST;
 export const FN_GET_TOOL = CORE_TOOL_NAMES.BROWSER.FN_GET;
 export const FN_RUN_TOOL = CORE_TOOL_NAMES.BROWSER.FN_RUN;
 export const FN_SAVE_TOOL = CORE_TOOL_NAMES.BROWSER.FN_SAVE;
 export const FN_RUNS_TOOL = CORE_TOOL_NAMES.BROWSER.FN_RUNS;
+export const FN_DRAFT_TOOL = CORE_TOOL_NAMES.BROWSER.FN_DRAFT;
 const FN_TOOLS = new Set<string>([
   FN_LIST_TOOL,
   FN_GET_TOOL,
   FN_RUN_TOOL,
   FN_SAVE_TOOL,
   FN_RUNS_TOOL,
+  FN_DRAFT_TOOL,
 ]);
 
 export function isFnTool(name: string): boolean {
@@ -176,6 +180,7 @@ export interface FnCallContext {
   callProfile: string | null;
   /** Profile this MCP session is pinned to, if any. */
   sessionProfile: string | null;
+  journal?: SessionJournal;
   signal?: AbortSignal;
 }
 
@@ -195,6 +200,8 @@ export async function handleFnToolCall(
         return await handleSave(args, deps);
       case FN_RUNS_TOOL:
         return handleRuns(args, deps);
+      case FN_DRAFT_TOOL:
+        return handleDraft(args, ctx);
       case FN_RUN_TOOL:
         return await handleRun(args, ctx, deps);
       default:

@@ -60,6 +60,7 @@ export const CORE_TOOL_NAMES = {
     FN_RUN: 'chrome_fn_run',
     FN_SAVE: 'chrome_fn_save',
     FN_RUNS: 'chrome_fn_runs',
+    FN_DRAFT: 'chrome_fn_draft',
     SNAPSHOT_CLICK: 'chrome_snapshot_click',
     SNAPSHOT_FILL: 'chrome_snapshot_fill',
     SNAPSHOT_HOVER: 'chrome_snapshot_hover',
@@ -100,6 +101,7 @@ export const CORE_READ_ONLY_TOOL_NAMES: readonly string[] = [
   'chrome_fn_list',
   'chrome_fn_get',
   'chrome_fn_runs',
+  'chrome_fn_draft',
   'performance_analyze_insight',
 ];
 
@@ -786,7 +788,7 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
   {
     name: CORE_TOOL_NAMES.BROWSER.FN_RUN,
     description:
-      'Run a saved browser function in a background window of its own (it never touches other tabs; the window closes when the run ends). Pass definition instead of name to run an unsaved inline flow with the same validation and write gate. Returns {status, result | preview | needs | error, trace}. status: ok; preview (write/send without confirm: stopped before its first commit step, nothing changed, window kept 10 min: show the preview to your user, then call again with run_id and confirm:true to commit exactly that); paused (pass the named params with run_id); failed (nothing committed); unknown (a commit step failed or timed out: it MAY have landed; check with verify_hint before anything else, never just rerun). A write may also run in one call with confirm:true; a send always needs the preview first. A failure names the step: fix the definition with chrome_fn_save.',
+      "Run a saved browser function in a background window of its own (it never touches other tabs; the window closes when the run ends). Pass definition instead of name to run an unsaved inline flow with the same validation and write gate. Returns {status, result | preview | needs | error, trace}. status: ok; preview (write/send without confirm: stopped before its first commit step, nothing changed, window kept 10 min: show the preview to your user, then call again with run_id and confirm:true to commit exactly that); paused (pass the named params with run_id); failed (nothing committed); unknown (a commit step failed or timed out: it MAY have landed; check with verify_hint before anything else, never just rerun). A write may also run in one call with confirm:true; a send always needs the preview first. A failure names the step: fix the definition with chrome_fn_save. After a flow works by hand, chrome_fn_draft turns this session's calls into a definition to parametrise, test inline here, and save.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -837,7 +839,7 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
   {
     name: CORE_TOOL_NAMES.BROWSER.FN_SAVE,
     description:
-      'Create a browser function, save a new version, or roll back (from_version: N saves version N again as the newest). Pass base_version = the version you read (omit for a new name); a save on top of a newer version is refused. Each save is a git commit in the private registry with changelog as its message. The definition is validated first (step ids, templates, JS syntax, no embedded credentials); all problems come back at once. Save a fix after a real failure with a changelog that says what broke. Helpers ("_helpers.<word>", {name, description, code}) are saved the same way.',
+      'Create a browser function, save a new version, or roll back (from_version: N saves version N again as the newest). Pass base_version = the version you read (omit for a new name); a save on top of a newer version is refused. Each save is a git commit in the private registry with changelog as its message. The definition is validated first (step ids, templates, JS syntax, no embedded credentials); all problems come back at once. Save a fix after a real failure with a changelog that says what broke. Helpers ("_helpers.<word>", {name, description, code}) are saved the same way. After a flow works by hand, chrome_fn_draft turns this session\'s calls into a draft you can parametrise, test with chrome_fn_run(definition), and save here.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -870,6 +872,38 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
       properties: {
         name: { type: 'string', description: 'Only runs of this function.' },
         limit: { type: 'number', description: 'Default 20, max 200.' },
+      },
+      required: [],
+    },
+  },
+  {
+    name: CORE_TOOL_NAMES.BROWSER.FN_DRAFT,
+    description:
+      "Turn this session's successful browser calls into a browser function YAML draft (in-memory journal, fill values replaced with params). After a flow works by hand, draft it here, parametrise, test with chrome_fn_run(definition), and save with chrome_fn_save. Use list:true first to inspect recorded calls and pick a from_seq/to_seq range or tab_id.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        from_seq: { type: 'number', description: 'First journal seq to include (inclusive).' },
+        to_seq: { type: 'number', description: 'Last journal seq to include (inclusive).' },
+        tab_id: { type: 'number', description: 'Only include calls on this tab id.' },
+        name: {
+          type: 'string',
+          description: 'Function name (dotted lower-case, default "draft.function").',
+        },
+        kind: {
+          type: 'string',
+          enum: ['read', 'write', 'send'],
+          description: 'Function kind (default "read").',
+        },
+        list: {
+          type: 'boolean',
+          description:
+            'Return only the journal summary [{seq, ts, tool, tab_id, url, note}] to pick a range.',
+        },
+        out_file: {
+          type: 'string',
+          description: 'Absolute path: write the YAML draft there instead of returning it inline.',
+        },
       },
       required: [],
     },

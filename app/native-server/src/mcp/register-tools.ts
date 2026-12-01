@@ -86,6 +86,7 @@ import { FnRegistry } from './fn-registry';
 import { FnRunsLog } from './fn-runs-log';
 import { bitwardenVault } from './fn-vault';
 import { FN_BRIDGE_TOOL_ALLOWLIST } from './fn-definition';
+import { bridgeJournals, isJournalableTool } from './fn-journal';
 
 // One registry and run log per bridge process, shared by every MCP session.
 let fnDepsInstance: FnDeps | null = null;
@@ -999,7 +1000,12 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
         return await handleFnToolCall(
           name,
           routed.args,
-          { callProfile: routed.profile, sessionProfile: session?.profile ?? null, signal },
+          {
+            callProfile: routed.profile,
+            sessionProfile: session?.profile ?? null,
+            journal: bridgeJournals.get(sessionKey),
+            signal,
+          },
           fnDeps(),
         );
       }
@@ -1173,6 +1179,18 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       );
       if (response.status === 'success') {
         const toolResult = recordTabHygieneAfterCall(response.data);
+        if (!closed && !toolResult?.isError && isJournalableTool(name)) {
+          bridgeJournals.forSession(sessionKey).record({
+            tool: name,
+            args: effectiveArgs || {},
+            result: toolResult,
+            profile: effectiveProfile,
+            tabId:
+              typeof effectiveArgs?.tabId === 'number'
+                ? effectiveArgs.tabId
+                : extractResultTabId(toolResult),
+          });
+        }
         if (prepared?.finish) {
           return await prepared.finish(toolResult, {
             profile: routingProfile,
@@ -1231,6 +1249,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
     if (closed) return;
     closed = true;
     markSessionClosed(sessionKey);
+    bridgeJournals.deleteSession(sessionKey);
   };
 
   return { listTools, handleToolCall: handleToolCallWithCancel, close };

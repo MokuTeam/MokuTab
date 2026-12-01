@@ -4,6 +4,12 @@ All notable changes to MokuTab, called WorkatoMCP before 2.0. Versions refer to 
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions. Dates are the commit dates of the corresponding release.
 
+## Unreleased
+
+### Added
+
+- **Draft browser functions from session calls (`chrome_fn_draft`).** An in-memory per-session journal (dropped on session close; capped at 300 entries, 2 MB, 4 hours, and 64 KB per script) records successful browser calls while stripping fill/typed values, secret URL query values, `{vault.*}` calls, and `chrome_fn_run` calls. `chrome_fn_draft` lists recorded calls (`list: true`) or emits a validated YAML function draft (`yaml`, `definition`, `warnings`, `params`, or `saved_to` with `out_file`) ready to parametrise, test inline with `chrome_fn_run(definition)`, and save with `chrome_fn_save`.
+
 ## bridge 2.5.0 · shared 2.5.0 (2026-11-30)
 
 ### Added
