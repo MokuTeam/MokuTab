@@ -8,7 +8,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) co
 
 ### Added
 
-- **Draft browser functions from session calls (`chrome_fn_draft`).** An in-memory per-session journal (dropped on session close; capped at 300 entries, 2 MB, 4 hours, and 64 KB per script) records successful browser calls while stripping fill/typed values, secret URL query values, `{vault.*}` calls, and `chrome_fn_run` calls. `chrome_fn_draft` lists recorded calls (`list: true`) or emits a validated YAML function draft (`yaml`, `definition`, `warnings`, `params`, or `saved_to` with `out_file`) ready to parametrise, test inline with `chrome_fn_run(definition)`, and save with `chrome_fn_save`.
+- **Draft browser functions from session calls (`chrome_fn_draft`).** An in-memory per-session journal (dropped on session close; capped at 300 entries, 2 MB, 4 hours, and 64 KB per script) records successful browser calls with per-tool key allowlists: fill and typed values of the fill and type tools are never stored (named keys and chords stay literal), secret URL query values are dropped on word boundaries, `{vault.*}` calls and `chrome_fn_run` calls are skipped, and `chrome_javascript` code and `chrome_search_page` queries are stored as sent. `chrome_fn_draft` lists recorded calls (`list: true`) or emits a validated YAML function draft (`yaml`, `definition`, `warnings`, `params`, or `saved_to` with `out_file`; inline replies cap at 64 KB) ready to parametrise, test inline with `chrome_fn_run(definition)`, and save with `chrome_fn_save`.
 
 ## bridge 2.5.0 · shared 2.5.0 (2026-11-30)
 
