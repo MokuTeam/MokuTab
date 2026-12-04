@@ -1,0 +1,84 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+/**
+ * A tab on another extension's page (a password manager prompt, say) gets a
+ * named error, not the cdp_error Chrome's attach would end in.
+ */
+const cdp = vi.hoisted(() => ({ calls: [] as string[], failWith: '' }));
+
+vi.mock('@/utils/cdp-session-manager', () => ({
+  cdpSessionManager: {
+    withSession: (_tabId: number, _owner: string, fn: () => Promise<unknown>) => fn(),
+    sendCommand: async (_tabId: number, method: string) => {
+      cdp.calls.push(method);
+      if (cdp.failWith) throw new Error(cdp.failWith);
+      return { result: { type: 'number', value: 1 } };
+    },
+  },
+}));
+
+import {
+  isForeignExtensionUrl,
+  javascriptTool,
+} from '@/entrypoints/background/tools/browser/javascript';
+
+const chromeAny = globalThis.chrome as any;
+const payloadOf = (result: any) => JSON.parse(result.content[0].text);
+
+beforeEach(() => {
+  cdp.calls = [];
+  cdp.failWith = '';
+  chromeAny.runtime = { ...chromeAny.runtime, id: 'ownextensionid' };
+});
+
+describe('chrome_javascript on another extension page', () => {
+  it('names the state and attaches nothing when the tab is on a foreign extension URL', async () => {
+    chromeAny.tabs.get.mockImplementation(async (id: number) => ({
+      id,
+      url: 'chrome-extension://otherextensionid/prompt.html?token=abc',
+    }));
+    const result = await javascriptTool.execute({ code: 'return 1', tabId: 7 });
+    const payload = payloadOf(result);
+    expect(result.isError).toBe(true);
+    expect(payload.success).toBe(false);
+    expect(payload.error.kind).toBe('foreign_extension_page');
+    expect(payload.error.details.url).toBe('chrome-extension://otherextensionid/prompt.html');
+    expect(cdp.calls).toEqual([]);
+  });
+
+  it('maps the CDP error when the tab moved after the URL check', async () => {
+    chromeAny.tabs.get.mockImplementation(async (id: number) => ({
+      id,
+      url: 'https://example.com/',
+    }));
+    cdp.failWith = 'Cannot access a chrome-extension:// URL of different extension';
+    const payload = payloadOf(await javascriptTool.execute({ code: 'return 1', tabId: 7 }));
+    expect(payload.error.kind).toBe('foreign_extension_page');
+  });
+
+  it('keeps cdp_error for any other CDP failure', async () => {
+    chromeAny.tabs.get.mockImplementation(async (id: number) => ({
+      id,
+      url: 'https://example.com/',
+    }));
+    cdp.failWith = 'Target closed';
+    const payload = payloadOf(await javascriptTool.execute({ code: 'return 1', tabId: 7 }));
+    expect(payload.error.kind).toBe('cdp_error');
+  });
+
+  it('runs normally on a regular page', async () => {
+    chromeAny.tabs.get.mockImplementation(async (id: number) => ({
+      id,
+      url: 'https://example.com/',
+    }));
+    const payload = payloadOf(await javascriptTool.execute({ code: 'return 1', tabId: 7 }));
+    expect(payload.success).toBe(true);
+  });
+
+  it('tells own and foreign extension URLs apart', () => {
+    expect(isForeignExtensionUrl('chrome-extension://ownextensionid/popup.html')).toBe(false);
+    expect(isForeignExtensionUrl('chrome-extension://otherextensionid/x.html')).toBe(true);
+    expect(isForeignExtensionUrl('https://example.com/')).toBe(false);
+    expect(isForeignExtensionUrl(undefined)).toBe(false);
+  });
+});

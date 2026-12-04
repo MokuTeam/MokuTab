@@ -4,6 +4,12 @@ All notable changes to MokuTab, called WorkatoMCP before 2.0. Versions refer to 
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions. Dates are the commit dates of the corresponding release.
 
+## Unreleased
+
+### Fixed
+
+- **`chrome_javascript` on another extension's page** ([#21](https://github.com/MokuTeam/MokuTab/issues/21)). A tab on a `chrome-extension://` page of another extension (a password manager prompt after a login step, say) ended in `cdp_error: Cannot access a chrome-extension:// URL of different extension`. The tool now runs nothing there and returns the error kind `foreign_extension_page`, so a function or an agent can tell that a person has to finish the prompt. The `netsuite.login` function itself lives in the user's function registry, not in this repository: it can branch on the new kind.
+
 ## bridge 2.6.1 · shared 2.6.1 (2026-12-04)
 
 ### Added

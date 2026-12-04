@@ -55,6 +55,7 @@ type ExecutionEngine = 'cdp' | 'scripting';
 
 type ErrorKind =
   | 'debugger_conflict'
+  | 'foreign_extension_page'
   | 'timeout'
   | 'syntax_error'
   | 'runtime_error'
@@ -188,6 +189,40 @@ function isDebuggerConflictError(error: unknown): boolean {
   );
 }
 
+const FOREIGN_EXTENSION_HINT =
+  'The tab is on a page of another browser extension (for example a password manager prompt), ' +
+  'and Chrome does not let this extension run code there. Nothing was run. A person has to ' +
+  'finish that prompt; poll the tab URL and retry once it is back on the site.';
+
+/** True for a chrome-extension:// URL that is not this extension's own. */
+export function isForeignExtensionUrl(url: string | undefined): boolean {
+  if (typeof url !== 'string' || !url.startsWith('chrome-extension://')) return false;
+  let ownId: string | undefined;
+  try {
+    ownId = chrome.runtime?.id;
+  } catch {
+    ownId = undefined;
+  }
+  return !ownId || !url.startsWith(`chrome-extension://${ownId}/`);
+}
+
+function isForeignExtensionError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /Cannot access a chrome-extension:\/\/ URL of different extension/i.test(message);
+}
+
+function foreignExtensionFailure(url?: string): ExecutionFailure {
+  return {
+    ok: false,
+    engine: 'cdp',
+    error: {
+      kind: 'foreign_extension_page',
+      message: FOREIGN_EXTENSION_HINT,
+      details: url ? { url: url.split(/[?#]/)[0] } : undefined,
+    },
+  };
+}
+
 /**
  * Wrap user code in an async IIFE to support top-level await and return statements.
  */
@@ -312,6 +347,8 @@ async function executeViaCdp(
       };
     }
 
+    if (isForeignExtensionError(error)) return foreignExtensionFailure();
+
     if (isDebuggerConflictError(error)) {
       const message = sanitizeText(error instanceof Error ? error.message : String(error)).text;
       return {
@@ -378,6 +415,7 @@ ${code}
     if (isTimeoutError(error)) {
       return { ok: false, engine: 'cdp', error: { kind: 'timeout', message: error.message } };
     }
+    if (isForeignExtensionError(error)) return foreignExtensionFailure();
     const message = sanitizeText(error instanceof Error ? error.message : String(error)).text;
     return { ok: false, engine: 'cdp', error: { kind: 'cdp_error', message } };
   }
@@ -687,6 +725,7 @@ function evaluateForJob(tabId: number, expression: string): Promise<CDPEvaluateR
 }
 
 function jobCdpError(error: unknown): ExecutionError {
+  if (isForeignExtensionError(error)) return foreignExtensionFailure().error;
   const message = sanitizeText(error instanceof Error ? error.message : String(error)).text;
   if (isDebuggerConflictError(error)) {
     return {
@@ -974,6 +1013,16 @@ class JavaScriptTool extends BaseBrowserToolExecutor {
         return createErrorResponse('Tab has no ID');
       }
       const tabId = tab.id;
+
+      // Another extension's page cannot be debugged from here: answer with a
+      // named state instead of the CDP error the attach would end in.
+      if (isForeignExtensionUrl(tab.url || tab.pendingUrl)) {
+        return this.buildErrorResponse(
+          tabId,
+          foreignExtensionFailure(tab.url || tab.pendingUrl),
+          startTime,
+        );
+      }
 
       // Normalize options
       const options: ExecutionOptions = {
