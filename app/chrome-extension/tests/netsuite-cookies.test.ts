@@ -6,7 +6,10 @@
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import {
   extractProbeIdentity,
+  forgetOwnCookieActivity,
   nsTabIdentity,
+  ownWriteRecent,
+  PROBE_QUIET_AFTER_MS,
   probeNsSession,
   readNsCookies,
   writeNsCookies,
@@ -24,6 +27,7 @@ let jar: any[];
 let setCalls: any[];
 
 beforeEach(() => {
+  forgetOwnCookieActivity();
   jar = [
     { ...base, name: 'JSESSIONID', value: 'v1', domain: HOST, hostOnly: true },
     { ...base, name: 'NS_ROUTING', value: 'v2', domain: `.${HOST}`, hostOnly: false },
@@ -305,7 +309,7 @@ describe('probeNsSession', () => {
     }
   });
 
-  test('notice on card.nl confirmed on live userprefs.nl picks userprefs identity, falls back to card identity, or returns chooserole without identity', async () => {
+  test('notice on card.nl confirmed on userprefs.nl: takes prefs identity, overrides card identity, falls back to card identity, or returns chooserole without identity', async () => {
     (globalThis as any).fetch = twoStepFetch(
       () => ({
         ok: true,
@@ -412,7 +416,7 @@ describe('probeNsSession', () => {
     expect(await probeNsSession({ host: HOST })).toEqual({ state: 'unknown' });
   });
 
-  test('card.nl without identity confirms on userprefs.nl for dead or alive without identity', async () => {
+  test('card.nl without identity confirms on userprefs.nl for dead, alive without identity, or chooserole without identity', async () => {
     (globalThis as any).fetch = twoStepFetch(
       () => ({
         ok: true,
@@ -447,55 +451,126 @@ describe('probeNsSession', () => {
       }),
     );
     expect(await probeNsSession({ host: HOST })).toEqual({ state: 'alive' });
+
+    (globalThis as any).fetch = twoStepFetch(
+      () => ({
+        ok: true,
+        status: 200,
+        url: `https://${HOST}/app/center/card.nl`,
+        text: async () => '<html><body>Dashboard</body></html>',
+        body: { cancel },
+      }),
+      () => ({
+        ok: true,
+        status: 200,
+        url: `https://${HOST}/app/login/secure/chooserole.nl`,
+        text: async () => '<!-- EMAIL [ user@example.com ] -->',
+        body: { cancel },
+      }),
+    );
+    expect(await probeNsSession({ host: HOST })).toEqual({ state: 'alive' });
   });
 
   test('second fetch network error, 500, another host, unparsable URL or text() throw returns unknown', async () => {
-    const cardOkNoIdentity = () => ({
-      ok: true,
-      status: 200,
-      url: `https://${HOST}/app/center/card.nl`,
-      text: async () => NOTICE_HTML,
-      body: { cancel },
-    });
+    for (const cardHtml of [NOTICE_HTML, '<html><body>Dashboard</body></html>']) {
+      const cardOk = () => ({
+        ok: true,
+        status: 200,
+        url: `https://${HOST}/app/center/card.nl`,
+        text: async () => cardHtml,
+        body: { cancel },
+      });
 
-    for (const prefs of [
-      () => {
-        throw new Error('offline');
-      },
-      () => ({
-        ok: false,
-        status: 500,
-        url: `https://${HOST}/app/center/userprefs.nl`,
-        body: { cancel },
-      }),
-      () => ({
-        ok: true,
-        status: 200,
-        url: 'https://system.netsuite.com/pages/customerlogin.jsp',
-        body: { cancel },
-      }),
-      () => ({
-        ok: true,
-        status: 200,
-        url: 'not a url',
-        body: { cancel },
-      }),
-      () => ({
-        ok: true,
-        status: 200,
-        url: `https://${HOST}/app/center/userprefs.nl`,
-        text: async () => {
-          throw new Error('stream aborted');
+      for (const prefs of [
+        () => {
+          throw new Error('offline');
         },
-        body: { cancel },
-      }),
-    ]) {
-      (globalThis as any).fetch = twoStepFetch(cardOkNoIdentity, prefs);
-      expect(await probeNsSession({ host: HOST })).toEqual({ state: 'unknown' });
+        () => ({
+          ok: false,
+          status: 500,
+          url: `https://${HOST}/app/center/userprefs.nl`,
+          body: { cancel },
+        }),
+        () => ({
+          ok: true,
+          status: 200,
+          url: 'https://system.netsuite.com/pages/customerlogin.jsp',
+          body: { cancel },
+        }),
+        () => ({
+          ok: true,
+          status: 200,
+          url: 'not a url',
+          body: { cancel },
+        }),
+        () => ({
+          ok: true,
+          status: 200,
+          url: `https://${HOST}/app/center/userprefs.nl`,
+          text: async () => {
+            throw new Error('stream aborted');
+          },
+          body: { cancel },
+        }),
+      ]) {
+        (globalThis as any).fetch = twoStepFetch(cardOk, prefs);
+        expect(await probeNsSession({ host: HOST })).toEqual({ state: 'unknown' });
+      }
     }
   });
 
-  test('card.nl with identity and no notice calls fetch once; chooser on card.nl calls fetch once', async () => {
+  test('card.nl text() throws, then userprefs.nl decides dead or alive', async () => {
+    const throwingCard = () => ({
+      ok: true,
+      status: 200,
+      url: `https://${HOST}/app/center/card.nl`,
+      text: async () => {
+        throw new Error('card body aborted');
+      },
+      body: { cancel },
+    });
+
+    (globalThis as any).fetch = twoStepFetch(throwingCard, () => ({
+      ok: true,
+      status: 200,
+      url: `https://${HOST}/app/login/secure/enterpriselogin.nl?c=1234567_SB2`,
+      body: { cancel },
+    }));
+    expect(await probeNsSession({ host: HOST })).toEqual({ state: 'dead' });
+
+    (globalThis as any).fetch = twoStepFetch(throwingCard, () => ({
+      ok: true,
+      status: 200,
+      url: `https://${HOST}/app/center/userprefs.nl`,
+      text: async () => '<!-- EMAIL [ user@example.com ] --><html>prefs</html>',
+      body: { cancel },
+    }));
+    expect(await probeNsSession({ host: HOST })).toEqual({
+      state: 'alive',
+      identity: { user: 'user@example.com', role_id: null },
+    });
+  });
+
+  test('quiet window closes after unknown from a userprefs.nl network error', async () => {
+    forgetOwnCookieActivity();
+    (globalThis as any).fetch = twoStepFetch(
+      () => ({
+        ok: true,
+        status: 200,
+        url: `https://${HOST}/app/center/card.nl`,
+        text: async () => NOTICE_HTML,
+        body: { cancel },
+      }),
+      () => {
+        throw new Error('offline');
+      },
+    );
+    expect(await probeNsSession({ host: HOST })).toEqual({ state: 'unknown' });
+    expect(ownWriteRecent(HOST, Date.now())).toBe(true);
+    expect(ownWriteRecent(HOST, Date.now() + PROBE_QUIET_AFTER_MS + 1)).toBe(false);
+  });
+
+  test('card.nl with identity and no notice calls fetch once; chooser on card.nl reads text and calls fetch once', async () => {
     const withIdentity = vi.fn(async () => ({
       ok: true,
       status: 200,
@@ -510,7 +585,9 @@ describe('probeNsSession', () => {
     });
     expect(withIdentity).toHaveBeenCalledTimes(1);
 
-    const chooserText = vi.fn(async () => '<html>chooser</html>');
+    const chooserText = vi.fn(
+      async () => '<!-- EMAIL [ user@example.com ] --><html>chooser</html>',
+    );
     const chooserCancel = vi.fn(async () => {});
     const withChooser = vi.fn(async () => ({
       ok: true,
@@ -520,10 +597,12 @@ describe('probeNsSession', () => {
       body: { cancel: chooserCancel },
     }));
     (globalThis as any).fetch = withChooser;
-    expect(await probeNsSession({ host: HOST })).toEqual({ state: 'alive' });
+    expect(await probeNsSession({ host: HOST })).toEqual({
+      state: 'alive',
+      identity: { user: 'user@example.com', role_id: null },
+    });
     expect(withChooser).toHaveBeenCalledTimes(1);
-    expect(chooserText).not.toHaveBeenCalled();
-    expect(chooserCancel).toHaveBeenCalledTimes(1);
+    expect(chooserText).toHaveBeenCalledTimes(1);
   });
 
   test('result never contains page text from either card.nl or userprefs.nl', async () => {

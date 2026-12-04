@@ -280,7 +280,8 @@ function cancelBody(response: Response): void {
  * First fetches card.nl with the profile's cookies (redirects followed: a
  * role's home page may be another page, mainsetup.nl). Dead only on a login
  * page of the account host; the role chooser (chooserole.nl) is a live
- * session waiting for a pick (no identity, single fetch). A network error,
+ * session waiting for a pick: reads its text to extract { user, role_id }
+ * in a single fetch with no notice check or confirmation. A network error,
  * 429, 5xx, unparsable URL or another host is unknown: never taken for dead.
  * Reads the response HTML solely to check for the dashboard-publish notice
  * marker and extract { user, role_id }, dropping the HTML immediately.
@@ -303,6 +304,7 @@ export async function probeNsSession(payload: any): Promise<NsProbeResult> {
   // The probe's own request may make NetSuite set a cookie (a login page
   // issues a fresh JSESSIONID): that is not a new session to publish. Quiet
   // only while it runs (across both fetches) and briefly after the last one.
+  // Also spans the body reads, so a stalled body keeps the host quiet (same as a stalled fetch).
   probing.set(host, (probing.get(host) ?? 0) + 1);
   try {
     let response: Response;
@@ -324,6 +326,17 @@ export async function probeNsSession(payload: any): Promise<NsProbeResult> {
     }
     const isChooser = CHOOSER_PATH.test(final.pathname);
     if (isChooser) {
+      if (typeof response.text === 'function') {
+        let html: string | null = null;
+        try {
+          html = await response.text();
+        } catch {
+          return { state: 'alive' };
+        }
+        const identity = html ? extractProbeIdentity(html) : null;
+        html = null;
+        return identity ? { state: 'alive', identity } : { state: 'alive' };
+      }
       cancelBody(response);
       return { state: 'alive' };
     }

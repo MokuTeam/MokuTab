@@ -344,6 +344,7 @@ describe('publish loop guards', () => {
     expect(h.sent).toEqual([]);
 
     // Settle fetch 2; quiet window runs for PROBE_QUIET_AFTER_MS after it settles.
+    const before = Date.now();
     releasePrefs({
       url: `https://${HOST}/app/center/userprefs.nl`,
       ok: true,
@@ -355,11 +356,12 @@ describe('publish loop guards', () => {
       state: 'alive',
       identity: { user: 'user@example.com', role_id: null },
     });
-    expect(ownWriteRecent(HOST, Date.now() + PROBE_QUIET_AFTER_MS - 100)).toBe(true);
-    expect(ownWriteRecent(HOST, Date.now() + PROBE_QUIET_AFTER_MS + 100)).toBe(false);
+    const after = Date.now();
+    expect(ownWriteRecent(HOST, before + PROBE_QUIET_AFTER_MS - 1)).toBe(true);
+    expect(ownWriteRecent(HOST, after + PROBE_QUIET_AFTER_MS)).toBe(false);
 
-    // After the real quiet window passes, a hand login is published.
-    await new Promise((r) => setTimeout(r, PROBE_QUIET_AFTER_MS + 50));
+    // After the quiet window passes, a hand login is published.
+    await h.advance(PROBE_QUIET_AFTER_MS + 500);
     h.watcher.onCookieChanged(changed());
     await h.advance(CHANGE_DEBOUNCE_MS);
     expect(h.sent.map((s) => s.type)).toEqual([NativeMessageType.NS_SESSION_CHANGED]);
