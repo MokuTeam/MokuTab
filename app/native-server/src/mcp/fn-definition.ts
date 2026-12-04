@@ -144,6 +144,13 @@ export interface FnTarget {
   host?: string;
 }
 
+export interface VaultEntry {
+  item: string;
+  field: string;
+  /** Template string for the custom field name (required when field is 'custom', refused otherwise). */
+  name?: string;
+}
+
 export interface FnDefinition {
   name: string;
   description: string;
@@ -166,11 +173,12 @@ export interface FnDefinition {
   verify_hint?: string;
   notes?: string;
   /**
-   * Bitwarden values the function types (fn-vault.ts): name -> {item, field}.
+   * Bitwarden values the function types (fn-vault.ts): name -> {item, field}
+   * or {item, field: 'custom', name}.
    * Usable only as the whole `value` of a fill tool step: `"{vault.password}"`.
    * chrome_fn_save never saves a definition with this; a person commits it.
    */
-  vault?: Record<string, { item: string; field: string }>;
+  vault?: Record<string, VaultEntry>;
 }
 
 /** Tool steps whose `value` argument may be a vault value. */
@@ -713,6 +721,32 @@ function checkRefs(
   }
 }
 
+/** Custom field names accept only {prev.<step>} references or literal text, never params. */
+function checkCustomNameRefs(
+  template: string,
+  at: string,
+  stepIds: ReadonlySet<string>,
+  errors: string[],
+): void {
+  for (const ref of templateRefs(template)) {
+    if (ref.filter && !FILTERS.has(ref.filter)) {
+      errors.push(`${at}: unknown filter |${ref.filter}`);
+    }
+    const head = ref.path.split('.');
+    if (head[0] === 'vault') {
+      errors.push(`${at}: {${ref.path}} can only be the whole value of a fill tool step`);
+    } else if (head[0] === 'prev') {
+      if (!head[1] || !stepIds.has(head[1])) {
+        errors.push(`${at}: {${ref.path}} does not name a step of this function`);
+      }
+    } else {
+      errors.push(
+        `${at}: {${ref.path}} is not allowed; custom field names may only use {prev.<step>} references or literal text`,
+      );
+    }
+  }
+}
+
 /**
  * Validate a definition before it is saved. Returns the problems found, each
  * naming the field, so an agent can fix them all in one pass.
@@ -975,17 +1009,27 @@ export function validateDefinition(def: unknown): string[] {
     } else {
       for (const [key, entry] of Object.entries(d.vault)) {
         if (!IDENT.test(key)) errors.push(`vault.${key}: use lower_snake_case`);
-        if (entry && typeof entry === 'object')
-          unknownKeys(entry, ['item', 'field'], `vault.${key}`, errors);
-        if (!entry || typeof entry.item !== 'string' || !entry.item) {
+        const isObj = !!entry && typeof entry === 'object' && !Array.isArray(entry);
+        if (isObj) unknownKeys(entry, ['item', 'field', 'name'], `vault.${key}`, errors);
+        if (!isObj || typeof entry.item !== 'string' || !entry.item) {
           errors.push(
             `vault.${key}.item: the vault item id, usually a param template like "{bw_item}"`,
           );
         } else {
           checkRefs(entry.item, `vault.${key}.item`, params, none, errors);
         }
-        if (!['username', 'password', 'totp'].includes(entry?.field)) {
-          errors.push(`vault.${key}.field: username, password or totp`);
+        if (!isObj || !['username', 'password', 'totp', 'custom'].includes(entry.field)) {
+          errors.push(`vault.${key}.field: username, password, totp or custom`);
+        } else if (entry.field === 'custom') {
+          if (typeof entry.name !== 'string' || !entry.name.trim()) {
+            errors.push(
+              `vault.${key}.name: required when field is custom (a template string, e.g. "{prev.question}")`,
+            );
+          } else {
+            checkCustomNameRefs(entry.name, `vault.${key}.name`, earlier, errors);
+          }
+        } else if (entry.name !== undefined) {
+          errors.push(`vault.${key}.name: only allowed when field is custom`);
         }
       }
     }

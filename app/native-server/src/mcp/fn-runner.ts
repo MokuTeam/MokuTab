@@ -191,6 +191,31 @@ function parseMaybeJson(text: string): unknown {
   }
 }
 
+/**
+ * Redact a fill step's result or error message when it typed a vault value:
+ * replace the typed value case-insensitively at any length (including short
+ * answers under 4 chars) and replace every double-quoted segment, since fill
+ * tools echo the value inside quotes.
+ */
+function redactVaultStepValue<T>(value: T, secret: string): T {
+  const re = secret ? new RegExp(secret.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi') : null;
+  const redact = (text: string): string => {
+    const step1 = re ? text.replace(re, '<vault value>') : text;
+    return step1.replace(/"[^"]*"/g, '"<vault value>"');
+  };
+  const walk = (v: unknown): unknown => {
+    if (typeof v === 'string') return redact(v);
+    if (Array.isArray(v)) return v.map(walk);
+    if (v && typeof v === 'object') {
+      const out: Record<string, unknown> = {};
+      for (const [key, item] of Object.entries(v)) out[redact(key)] = walk(item);
+      return out;
+    }
+    return v;
+  };
+  return walk(value) as T;
+}
+
 function hostOf(url: string | undefined): string {
   try {
     return new URL(url || '').host.toLowerCase();
@@ -266,6 +291,7 @@ export class FnRunner {
   ): StepsOutcome {
     // A tool error can echo its arguments: never let a vault value out.
     const message = scrubSecrets(rawMessage, state.secrets);
+    const url = state.url ? scrubSecrets(state.url, state.secrets) : undefined;
     state.trace.push({
       step: stepId,
       type,
@@ -277,7 +303,7 @@ export class FnRunner {
       status: state.committed ? 'unknown' : 'failed',
       step: stepId,
       message,
-      ...(state.url ? { url: state.url } : {}),
+      ...(url ? { url } : {}),
       ...(refused && !state.committed ? { refused: true } : {}),
     };
   }
@@ -363,7 +389,10 @@ export class FnRunner {
       }
     }
     const resultStep = state.def.result ?? state.last_value_step;
-    return { status: 'done', value: resultStep ? (state.prev[resultStep] ?? null) : null };
+    return {
+      status: 'done',
+      value: scrubSecrets(resultStep ? (state.prev[resultStep] ?? null) : null, state.secrets),
+    };
   }
 
   private previewValue(state: RunState): unknown {
@@ -381,7 +410,7 @@ export class FnRunner {
       return await run();
     } catch (err: any) {
       if (!(err instanceof StepError)) throw err;
-      state.prev[step.id] = { state: 'error', error: err.message };
+      state.prev[step.id] = scrubSecrets({ state: 'error', error: err.message }, state.secrets);
       return null;
     }
   }
@@ -406,7 +435,7 @@ export class FnRunner {
         if (!info.exists) throw new StepError('the function window was closed');
         state.url = info.url;
         if (info.timed_out) throw new StepError(`the page did not finish loading: ${info.url}`);
-        state.prev[step.id] = { url: info.url, title: info.title };
+        state.prev[step.id] = scrubSecrets({ url: info.url, title: info.title }, state.secrets);
         return null;
       }
       case 'wait_for': {
@@ -415,14 +444,16 @@ export class FnRunner {
             this.execute(state, { ...step, optional: false }),
           );
         }
-        state.prev[step.id] = await this.waitFor(state, step, timeout || DEFAULT_WAIT_MS);
+        state.prev[step.id] = scrubSecrets(
+          await this.waitFor(state, step, timeout || DEFAULT_WAIT_MS),
+          state.secrets,
+        );
         return null;
       }
       case 'js': {
-        state.prev[step.id] = await this.runJs(
-          state,
-          step.code as string,
-          timeout || DEFAULT_JS_MS,
+        state.prev[step.id] = scrubSecrets(
+          await this.runJs(state, step.code as string, timeout || DEFAULT_JS_MS),
+          state.secrets,
         );
         state.last_value_step = step.id;
         return null;
@@ -441,10 +472,12 @@ export class FnRunner {
       case 'tool': {
         const fromVault = vaultRef(step.args?.value);
         let args: Record<string, unknown>;
+        let vaultTyped: string | undefined;
         if (fromVault !== null) {
           const { value: _ref, ...rest } = step.args ?? {};
           args = renderValue(rest, this.scope(state)) as Record<string, unknown>;
-          args.value = await this.vaultValue(state, fromVault);
+          vaultTyped = await this.vaultValue(state, fromVault);
+          args.value = vaultTyped;
         } else {
           args = (renderValue(step.args ?? {}, this.scope(state)) as Record<string, unknown>) ?? {};
         }
@@ -454,9 +487,20 @@ export class FnRunner {
             ? await this.callBridgeTool(step.tool as string, args, timeout || DEFAULT_TOOL_MS)
             : await this.callTool(state, step.tool as string, args, timeout || DEFAULT_TOOL_MS);
         } catch (err: any) {
-          if (!step.optional || !(err instanceof StepError)) throw err;
-          // An optional step that failed: its value says so and the run goes on.
-          result = { state: 'error', error: err.message };
+          if (vaultTyped !== undefined) {
+            const redactedMsg = redactVaultStepValue(err?.message || String(err), vaultTyped);
+            if (!step.optional || !(err instanceof StepError)) {
+              throw err instanceof StepError ? new StepError(redactedMsg) : new Error(redactedMsg);
+            }
+            result = { state: 'error', error: redactedMsg };
+          } else {
+            if (!step.optional || !(err instanceof StepError)) throw err;
+            // An optional step that failed: its value says so and the run goes on.
+            result = { state: 'error', error: err.message };
+          }
+        }
+        if (vaultTyped !== undefined) {
+          result = redactVaultStepValue(result, vaultTyped);
         }
         state.prev[step.id] = scrubSecrets(result, state.secrets);
         state.last_value_step = step.id;
@@ -471,7 +515,10 @@ export class FnRunner {
         return { status: 'paused', needs, step: step.id, ...(message ? { message } : {}) };
       }
       case 'finish': {
-        const value = renderValue(step.value ?? null, this.scope(state));
+        const value = scrubSecrets(
+          renderValue(step.value ?? null, this.scope(state)),
+          state.secrets,
+        );
         state.prev[step.id] = value;
         state.last_value_step = step.id;
         return { status: 'done', value };
@@ -491,7 +538,23 @@ export class FnRunner {
     const entry = state.def.vault?.[name];
     if (!entry) throw new StepError(`{vault.${name}} is not declared under vault`);
     if (!this.vault) throw new StepError('this bridge has no vault reader');
-    const item = renderTemplate(entry.item, this.scope(state), false);
+    let item: string;
+    let customName: string | undefined;
+    try {
+      item = renderTemplate(entry.item, this.scope(state), false);
+      if (entry.field === 'custom') {
+        if (typeof entry.name !== 'string' || !entry.name.trim()) {
+          throw new StepError(`vault.${name}.name is missing. Nothing was typed.`);
+        }
+        customName = renderTemplate(entry.name, { args: {}, prev: state.prev }, false);
+        if (!customName.trim()) {
+          throw new StepError(`vault.${name}.name has no value for this run. Nothing was typed.`);
+        }
+      }
+    } catch (err: any) {
+      if (err instanceof StepError) throw err;
+      throw new StepError(`${err?.message || String(err)}. Nothing was typed.`);
+    }
     const info = await this.driver.tabInfo(this.tab(state));
     if (!info.exists) throw new StepError('the function window was closed');
     state.url = info.url;
@@ -509,7 +572,10 @@ export class FnRunner {
             'Nothing was typed.',
         );
       }
-      const value = await this.vault.get(item, entry.field as VaultField);
+      const value =
+        entry.field === 'custom'
+          ? await this.vault.getCustom(item, customName as string)
+          : await this.vault.get(item, entry.field as VaultField);
       state.secrets.push(value);
       // Reading took seconds (bw); the page may have moved meanwhile.
       const now = await this.driver.tabInfo(this.tab(state));

@@ -37,9 +37,65 @@ export interface VaultUri {
 
 export interface FnVault {
   get(item: string, field: VaultField): Promise<string>;
+  getCustom(item: string, name: string): Promise<string>;
   uris(item: string): Promise<VaultUri[]>;
   /** Whether the item has a TOTP secret; the secret itself is never returned or kept. */
   hasTotp(item: string): Promise<boolean>;
+}
+
+/**
+ * Normalize a custom field name or page question for matching: Unicode NFKC,
+ * curly quotes and apostrophes to straight ASCII, lower case, collapsed and
+ * trimmed whitespace, trailing "?", ":" and "." dropped.
+ */
+export function normalizeCustomFieldName(name: string): string {
+  return name
+    .normalize('NFKC')
+    .replace(/[\u2018\u2019\u201A\u201B\u02BC\u2032]/g, "'")
+    .replace(/[\u201C\u201D\u201E\u201F\u2033]/g, '"')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[\s?:.]+$/, '');
+}
+
+const CUSTOM_FIELD_STOP_WORDS = new Set([
+  'a',
+  'an',
+  'the',
+  'what',
+  'which',
+  'who',
+  'was',
+  'is',
+  'were',
+  'your',
+  'you',
+  'did',
+  'do',
+  'in',
+  'of',
+  'to',
+  'at',
+  'for',
+  'or',
+  'and',
+  'name',
+  'my',
+]);
+
+/** Extract normalized non-stop words for paraphrase matching on custom fields. */
+export function customFieldWords(text: string): Set<string> {
+  const cleaned = text
+    .normalize('NFKC')
+    .replace(/[\u2018\u2019\u201A\u201B\u02BC\u2032]/g, "'")
+    .toLowerCase()
+    .replace(/n't\b/g, ' not');
+  const words = new Set<string>();
+  for (const token of cleaned.split(/[^\p{L}\p{M}\p{N}]+/u)) {
+    if (token.length >= 2 && !CUSTOM_FIELD_STOP_WORDS.has(token)) words.add(token);
+  }
+  return words;
 }
 
 /** A vault problem the caller can act on (locked, missing item); never carries a secret. */
@@ -261,6 +317,65 @@ export function bitwardenVault(exec: Exec = execBw, hostOverride?: Partial<Vault
       if (!value) throw new VaultError(`the vault item has no ${field}`);
       return value;
     },
+    async getCustom(item, name) {
+      assertItemId(item);
+      const target = normalizeCustomFieldName(name);
+      if (!target) throw new VaultError('the vault item has no custom field for this question');
+      const parsed = await getItem(item);
+      const fields = Array.isArray(parsed?.fields) ? parsed.fields : [];
+      // Look only at text (0) and hidden (1) fields; drop the rest of the item here.
+      const candidates: Array<{ name: string; value: string }> = [];
+      for (const field of fields) {
+        if (!field || (field.type !== 0 && field.type !== 1) || typeof field.name !== 'string') {
+          continue;
+        }
+        candidates.push({
+          name: field.name,
+          value: typeof field.value === 'string' ? field.value : '',
+        });
+      }
+      if (candidates.length === 0) {
+        throw new VaultError(
+          'the vault item has no custom field for this question (0 text/hidden fields)',
+        );
+      }
+      const exact = candidates.filter((c) => normalizeCustomFieldName(c.name) === target);
+      if (exact.length > 1) {
+        throw new VaultError(
+          `several custom fields of the vault item match this question (${exact.length} of ${candidates.length} text/hidden fields matched)`,
+        );
+      }
+      let winner: { name: string; value: string } | undefined = exact[0];
+      if (!winner) {
+        const queryWords = customFieldWords(name);
+        const scored = candidates
+          .map((candidate) => {
+            const fieldWords = customFieldWords(candidate.name);
+            const denom = Math.max(fieldWords.size, queryWords.size);
+            if (denom === 0 || fieldWords.size === 0 || queryWords.size === 0) {
+              return { candidate, score: 0 };
+            }
+            let shared = 0;
+            for (const w of fieldWords) if (queryWords.has(w)) shared += 1;
+            return { candidate, score: shared / denom };
+          })
+          .sort((a, b) => b.score - a.score);
+        const best = scored[0];
+        const second = scored[1]?.score ?? 0;
+        if (best && best.score >= 0.6 && second < best.score / 2) {
+          winner = best.candidate;
+        }
+      }
+      if (!winner) {
+        throw new VaultError(
+          `no custom field clearly matches this question (${candidates.length} text/hidden ${candidates.length === 1 ? 'field' : 'fields'})`,
+        );
+      }
+      if (!winner.value || winner.value.trim() === '') {
+        throw new VaultError('the matching custom field of the vault item has no value');
+      }
+      return winner.value;
+    },
     async uris(item) {
       const parsed = await getItem(item);
       const uris = Array.isArray(parsed?.login?.uris) ? parsed.login.uris : [];
@@ -341,16 +456,23 @@ export function pageMatchesVaultUris(pageUrl: string, uris: VaultUri[]): boolean
   });
 }
 
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 /**
  * Replace every occurrence of the given secrets inside the strings (values and
- * keys) of a JSON-able value. Numbers are left alone: replacing in the JSON
- * text broke it when a secret was all digits ("ms":1234).
+ * keys) of a JSON-able value, case-insensitively. Numbers are left alone:
+ * replacing in the JSON text broke it when a secret was all digits ("ms":1234).
  */
 export function scrubSecrets<T>(value: T, secrets: Iterable<string>): T {
-  const list = [...secrets].filter((s) => s.length >= 4);
+  const list = [...new Set(Array.from(secrets, (s) => s).filter((s) => s.length >= 4))].sort(
+    (a, b) => b.length - a.length,
+  );
   if (!list.length) return value;
+  const patterns = list.map((s) => new RegExp(escapeRegExp(s), 'gi'));
   const scrub = (text: string) =>
-    list.reduce((out, secret) => out.split(secret).join('<vault value>'), text);
+    patterns.reduce((out, re) => out.replace(re, '<vault value>'), text);
   const walk = (v: unknown): unknown => {
     if (typeof v === 'string') return scrub(v);
     if (Array.isArray(v)) return v.map(walk);

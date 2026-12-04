@@ -76,12 +76,18 @@ describe('scrubSecrets', () => {
     });
   });
 
-  test('replaces every occurrence, also JSON-escaped ones', () => {
-    const value = { a: 'pass "q1w2e3"', b: ['pass "q1w2e3" again'], c: 1 };
-    expect(scrubSecrets(value, ['pass "q1w2e3"'])).toEqual({
+  test('replaces every occurrence case-insensitively, escapes regex chars, and keeps 4-char minimum', () => {
+    const value = {
+      a: 'pass "q1w2e3"',
+      b: ['PASS "Q1W2E3" again'],
+      c: 'p$ss[1].* typed and Rex left',
+      d: 1,
+    };
+    expect(scrubSecrets(value, ['pass "q1w2e3"', 'P$SS[1].*', 'Rex'])).toEqual({
       a: '<vault value>',
       b: ['<vault value> again'],
-      c: 1,
+      c: '<vault value> typed and Rex left',
+      d: 1,
     });
     expect(scrubSecrets('x', [])).toBe('x');
   });
@@ -384,5 +390,236 @@ describe('hasTotp', () => {
       expect(has).toBe(expected);
       expect(JSON.stringify(has)).not.toContain(SEED);
     }
+  });
+});
+
+describe('getCustom', () => {
+  const SECRET_ANSWER = 'rex-placeholder';
+  const OTHER_SECRET = 'other-answer-placeholder';
+  const LOGIN_PASSWORD = 'login-pw-placeholder';
+
+  function makeVault(fields: unknown[]) {
+    return bitwardenVault(
+      async () => ({
+        stdout: JSON.stringify({
+          login: { username: 'user@example.com', password: LOGIN_PASSWORD },
+          fields,
+        }),
+        stderr: '',
+      }),
+      { platform: 'linux', env: { BW_SESSION: 'k' }, exists: () => false },
+    );
+  }
+
+  test('matches exact text (type 0) and hidden (type 1) custom fields', async () => {
+    const textVault = makeVault([
+      { name: "What was your first pet's name?", value: SECRET_ANSWER, type: 0 },
+      { name: 'Another question?', value: OTHER_SECRET, type: 1 },
+    ]);
+    expect(await textVault.getCustom(ITEM, "What was your first pet's name?")).toBe(SECRET_ANSWER);
+    expect(await textVault.getCustom(ITEM, 'Another question?')).toBe(OTHER_SECRET);
+  });
+
+  test('normalizes case, whitespace, curly quotes/apostrophes, NFKC, and trailing punctuation', async () => {
+    const vault = makeVault([
+      {
+        name: '  What\u00A0was\u2003your  \u201Cfirst\u201D  pet\u2019s  name \uFF1F  ',
+        value: SECRET_ANSWER,
+        type: 1,
+      },
+    ]);
+    expect(await vault.getCustom(ITEM, 'what was your "first" pet\'s name?')).toBe(SECRET_ANSWER);
+    expect(await vault.getCustom(ITEM, 'WHAT WAS YOUR "FIRST" PET\'S NAME.:')).toBe(SECRET_ANSWER);
+    expect(await vault.getCustom(ITEM, 'What was your "first" pet\'s name')).toBe(SECRET_ANSWER);
+  });
+
+  test('ignores boolean (type 2) and linked (type 3) fields', async () => {
+    const onlyNonText = makeVault([
+      { name: "What was your first pet's name?", value: 'true', type: 2 },
+      { name: "What was your first pet's name?", value: 'username', type: 3 },
+    ]);
+    const err = await onlyNonText
+      .getCustom(ITEM, "What was your first pet's name?")
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(VaultError);
+    expect(err.message).toMatch(/no custom field for this question/);
+    expect(err.message).not.toContain('true');
+    expect(err.message).not.toContain('username');
+
+    const withOneText = makeVault([
+      { name: "What was your first pet's name?", value: 'true', type: 2 },
+      { name: "What was your first pet's name?", value: 'username', type: 3 },
+      { name: "What was your first pet's name?", value: SECRET_ANSWER, type: 0 },
+    ]);
+    expect(await withOneText.getCustom(ITEM, "What was your first pet's name?")).toBe(
+      SECRET_ANSWER,
+    );
+  });
+
+  test('throws VaultError with no field values on no match, multiple matches, or empty value', async () => {
+    const noMatch = makeVault([{ name: 'Unrelated question?', value: OTHER_SECRET, type: 0 }]);
+    const errNone = await noMatch
+      .getCustom(ITEM, "What was your first pet's name?")
+      .catch((e) => e);
+    expect(errNone).toBeInstanceOf(VaultError);
+    expect(errNone.message).toMatch(/no custom field clearly matches this question/);
+    expect(errNone.message).not.toContain('Unrelated question?');
+    expect(errNone.message).not.toContain(OTHER_SECRET);
+    expect(errNone.message).not.toContain(LOGIN_PASSWORD);
+
+    const twoMatches = makeVault([
+      { name: "What was your first pet's name?", value: SECRET_ANSWER, type: 0 },
+      { name: 'what was your first pet\u2019s name', value: OTHER_SECRET, type: 1 },
+    ]);
+    const errTwo = await twoMatches
+      .getCustom(ITEM, "What was your first pet's name?")
+      .catch((e) => e);
+    expect(errTwo).toBeInstanceOf(VaultError);
+    expect(errTwo.message).toMatch(/several custom fields of the vault item match this question/);
+    expect(errTwo.message).not.toContain(SECRET_ANSWER);
+    expect(errTwo.message).not.toContain(OTHER_SECRET);
+    expect(errTwo.message).not.toContain(LOGIN_PASSWORD);
+
+    for (const emptyVal of ['', '   ', null]) {
+      const emptyVault = makeVault([
+        { name: "What was your first pet's name?", value: emptyVal, type: 0 },
+      ]);
+      const errEmpty = await emptyVault
+        .getCustom(ITEM, "What was your first pet's name?")
+        .catch((e) => e);
+      expect(errEmpty).toBeInstanceOf(VaultError);
+      expect(errEmpty.message).toMatch(/no value/);
+      expect(errEmpty.message).not.toContain(LOGIN_PASSWORD);
+    }
+  });
+
+  test('requires a UUID item id', async () => {
+    const vault = makeVault([]);
+    await expect(vault.getCustom('not-a-uuid', 'Question?')).rejects.toThrow(/by its id/);
+  });
+
+  test('handles missing or null fields on an item cleanly', async () => {
+    for (const item of [
+      { login: { username: 'user@example.com', password: LOGIN_PASSWORD } },
+      { login: { username: 'user@example.com', password: LOGIN_PASSWORD }, fields: null },
+    ]) {
+      const vault = bitwardenVault(async () => ({ stdout: JSON.stringify(item), stderr: '' }), {
+        platform: 'linux',
+        env: { BW_SESSION: 'k' },
+        exists: () => false,
+      });
+      const err = await vault.getCustom(ITEM, "What was your first pet's name?").catch((e) => e);
+      expect(err).toBeInstanceOf(VaultError);
+      expect(err.message).toMatch(/no custom field for this question/);
+      expect(err.message).not.toContain(LOGIN_PASSWORD);
+    }
+  });
+
+  test('word-overlap tier matches paraphrased fields and rejects ambiguous or weak matches', async () => {
+    const paraphrased = makeVault([
+      { name: 'City you met spouse or significant other', value: 'met-city-placeholder', type: 0 },
+      { name: 'Childhood best friend', value: 'friend-placeholder', type: 1 },
+      { name: 'First car make and model', value: 'car-placeholder', type: 0 },
+      {
+        name: 'College you applied to but did not attend',
+        value: 'college-placeholder',
+        type: 1,
+      },
+    ]);
+
+    expect(
+      await paraphrased.getCustom(ITEM, 'In what city did you meet your spouse/significant other?'),
+    ).toBe('met-city-placeholder');
+    expect(await paraphrased.getCustom(ITEM, "Who was your childhood best friend's name?")).toBe(
+      'friend-placeholder',
+    );
+    expect(
+      await paraphrased.getCustom(ITEM, 'What was the make and model of your first car?'),
+    ).toBe('car-placeholder');
+    expect(
+      await paraphrased.getCustom(ITEM, "What college did you apply to but didn't attend?"),
+    ).toBe('college-placeholder');
+
+    // A single shared word across a multi-word field fails (score 1/5 = 0.2 < 0.6).
+    const weakErr = await paraphrased
+      .getCustom(ITEM, 'What city has the biggest park?')
+      .catch((e) => e);
+    expect(weakErr).toBeInstanceOf(VaultError);
+    expect(weakErr.message).toMatch(/no custom field clearly matches this question/);
+    expect(weakErr.message).not.toContain('City');
+    expect(weakErr.message).not.toContain('met-city-placeholder');
+    expect(weakErr.message).not.toContain(LOGIN_PASSWORD);
+
+    // Symmetric denominator rejects overly short fields and close runners-up (including second === best / 2).
+    const shortFields = makeVault([
+      { name: 'City', value: 'city-short-placeholder', type: 0 },
+      { name: 'Your city of birth', value: 'birth-city-placeholder', type: 1 },
+      { name: 'Pet', value: 'pet-short-placeholder', type: 0 },
+      { name: 'First car', value: 'car-short-placeholder', type: 1 },
+    ]);
+    for (const q of [
+      'In what city were you born?',
+      'In which city of birth did you live?',
+      "What was your first pet's name?",
+      'What was the make and model of your first car?',
+    ]) {
+      const err = await shortFields.getCustom(ITEM, q).catch((e) => e);
+      expect(err).toBeInstanceOf(VaultError);
+      expect(err.message).toMatch(/no custom field clearly matches this question/);
+      expect(err.message).not.toContain('placeholder');
+      expect(err.message).not.toContain(LOGIN_PASSWORD);
+    }
+
+    // Mother / Mother's birthplace fail "What is your mother's maiden name?".
+    const motherFields = makeVault([
+      { name: 'Mother', value: 'mother-placeholder', type: 0 },
+      { name: "Mother's birthplace", value: 'birthplace-placeholder', type: 1 },
+      { name: 'Favorite sport', value: 'sport-placeholder', type: 0 },
+      { name: 'Elementary school', value: 'school-placeholder', type: 1 },
+    ]);
+    const motherErr = await motherFields
+      .getCustom(ITEM, "What is your mother's maiden name?")
+      .catch((e) => e);
+    expect(motherErr).toBeInstanceOf(VaultError);
+    expect(motherErr.message).toMatch(/no custom field clearly matches this question/);
+    expect(motherErr.message).not.toContain('Mother');
+    expect(motherErr.message).not.toContain('mother-placeholder');
+    expect(motherErr.message).not.toContain('birthplace-placeholder');
+
+    // Two fields matching equally fail, exposing neither field names nor values.
+    const tied = makeVault([
+      { name: 'Childhood nickname', value: 'nick-placeholder', type: 0 },
+      { name: 'Childhood friend', value: 'pal-placeholder', type: 1 },
+      { name: 'First school attended', value: 'school-placeholder', type: 0 },
+      { name: 'Birth hospital city', value: 'hospital-placeholder', type: 1 },
+    ]);
+    const tiedErr = await tied
+      .getCustom(ITEM, 'What was your childhood nickname or friend?')
+      .catch((e) => e);
+    expect(tiedErr).toBeInstanceOf(VaultError);
+    expect(tiedErr.message).toMatch(/no custom field clearly matches this question/);
+    expect(tiedErr.message).not.toContain('Childhood');
+    expect(tiedErr.message).not.toContain('nick-placeholder');
+    expect(tiedErr.message).not.toContain('pal-placeholder');
+    expect(tiedErr.message).not.toContain(LOGIN_PASSWORD);
+  });
+
+  test('word-overlap tier expands n\u2019t, keeps combining marks, prefers exact Tier 1 match, and ignores boolean/linked fields', async () => {
+    const vault = makeVault([
+      { name: 'Place you would not visit again', value: 'place-placeholder', type: 0 },
+      { name: 'Cafe\u0301 you visited first', value: 'cafe-placeholder', type: 1 },
+      { name: 'City you grew up in', value: 'city-placeholder', type: 1 },
+      { name: 'City you grew up in', value: 'bool-ignored', type: 2 },
+      { name: 'City you grew up in', value: 'linked-ignored', type: 3 },
+      { name: 'City you grew up in extra', value: 'extra-placeholder', type: 0 },
+    ]);
+    expect(await vault.getCustom(ITEM, 'What place wouldn\u2019t you visit again?')).toBe(
+      'place-placeholder',
+    );
+    expect(await vault.getCustom(ITEM, 'Which cafe\u0301 did you visit first?')).toBe(
+      'cafe-placeholder',
+    );
+    // Exact Tier 1 match wins even though another field shares all its words.
+    expect(await vault.getCustom(ITEM, 'City you grew up in?')).toBe('city-placeholder');
   });
 });

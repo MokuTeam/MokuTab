@@ -316,3 +316,197 @@ describe('bridge tool steps', () => {
     }
   });
 });
+
+describe('vault custom fields', () => {
+  const vaultFn = (overrides: Partial<FnDefinition> = {}): FnDefinition => ({
+    name: 'acme.login.questions',
+    description: 'Log in with security questions',
+    kind: 'read',
+    params: {
+      type: 'object',
+      properties: { bw_item: { type: 'string' }, q: { type: 'string' } },
+      required: ['bw_item'],
+    },
+    target: { url: 'https://acme.example.com/login' },
+    vault: {
+      answer: { item: '{bw_item}', field: 'custom', name: '{prev.question}' },
+    },
+    steps: [
+      { id: 'question', type: 'js', code: 'return "What was your first pet\'s name?";' },
+      {
+        id: 'fill_answer',
+        type: 'tool',
+        tool: 'chrome_fill_or_select',
+        args: { selector: '#answer', value: '{vault.answer}' },
+      },
+    ],
+    ...overrides,
+  });
+
+  test('accepts custom entries referencing any step id, nested paths, and literals, and refuses params', () => {
+    expect(validateDefinition(vaultFn())).toEqual([]);
+    expect(
+      validateDefinition(
+        vaultFn({
+          vault: { answer: { item: '{bw_item}', field: 'custom', name: '{prev.question.text}' } },
+        }),
+      ),
+    ).toEqual([]);
+    const paramInName = validateDefinition(
+      vaultFn({
+        vault: { answer: { item: '{bw_item}', field: 'custom', name: '{q}' } },
+      }),
+    );
+    expect(paramInName.join('\n')).toMatch(/vault\.answer\.name: \{q\} is not allowed/);
+    expect(
+      validateDefinition(
+        vaultFn({
+          vault: {
+            answer: { item: '{bw_item}', field: 'custom', name: "What was your first pet's name?" },
+          },
+        }),
+      ),
+    ).toEqual([]);
+    expect(
+      validateDefinition(
+        vaultFn({
+          vault: { answer: { item: '{bw_item}', field: 'custom', name: '{prev.later_step}' } },
+          steps: [
+            {
+              id: 'fill_answer',
+              type: 'tool',
+              tool: 'chrome_fill_or_select',
+              args: { selector: '#answer', value: '{vault.answer}' },
+            },
+            { id: 'later_step', type: 'js', code: 'return "q";' },
+          ],
+        }),
+      ),
+    ).toEqual([]);
+  });
+
+  test('rejects custom without name and name on non-custom fields', () => {
+    const missingName = validateDefinition(
+      vaultFn({ vault: { answer: { item: '{bw_item}', field: 'custom' } } }),
+    );
+    expect(missingName.join('\n')).toMatch(/vault\.answer\.name: required when field is custom/);
+
+    const blankName = validateDefinition(
+      vaultFn({ vault: { answer: { item: '{bw_item}', field: 'custom', name: '   ' } } }),
+    );
+    expect(blankName.join('\n')).toMatch(/vault\.answer\.name: required when field is custom/);
+
+    for (const field of ['username', 'password', 'totp']) {
+      const extraName = validateDefinition(
+        vaultFn({ vault: { answer: { item: '{bw_item}', field, name: '{prev.question}' } } }),
+      );
+      expect(extraName.join('\n')).toMatch(
+        /vault\.answer\.name: only allowed when field is custom/,
+      );
+    }
+  });
+
+  test('rejects param, unknown step id, and vault refs inside name', () => {
+    const errors = validateDefinition(
+      vaultFn({
+        vault: {
+          a: { item: '{bw_item}', field: 'custom', name: '{nope}' },
+          b: { item: '{bw_item}', field: 'custom', name: '{prev.missing}' },
+          c: { item: '{bw_item}', field: 'custom', name: '{prev.missing.text}' },
+          d: { item: '{bw_item}', field: 'custom', name: '{vault.a}' },
+        },
+        steps: [
+          { id: 'question', type: 'js', code: 'return "q";' },
+          {
+            id: 'f1',
+            type: 'tool',
+            tool: 'chrome_fill_or_select',
+            args: { selector: '#a', value: '{vault.a}' },
+          },
+          {
+            id: 'f2',
+            type: 'tool',
+            tool: 'chrome_fill_or_select',
+            args: { selector: '#b', value: '{vault.b}' },
+          },
+          {
+            id: 'f3',
+            type: 'tool',
+            tool: 'chrome_fill_or_select',
+            args: { selector: '#c', value: '{vault.c}' },
+          },
+          {
+            id: 'f4',
+            type: 'tool',
+            tool: 'chrome_fill_or_select',
+            args: { selector: '#d', value: '{vault.d}' },
+          },
+        ],
+      }),
+    ).join('\n');
+    expect(errors).toMatch(/vault\.a\.name: \{nope\} is not allowed/);
+    expect(errors).toMatch(
+      /vault\.b\.name: \{prev\.missing\} does not name a step of this function/,
+    );
+    expect(errors).toMatch(
+      /vault\.c\.name: \{prev\.missing\.text\} does not name a step of this function/,
+    );
+    expect(errors).toMatch(
+      /vault\.d\.name: \{vault\.a\} can only be the whole value of a fill tool step/,
+    );
+  });
+
+  test('rejects non-string name and array vault entries cleanly', () => {
+    for (const badName of [123, null, ['{prev.question}']] as unknown[]) {
+      const customErrs = validateDefinition(
+        vaultFn({
+          vault: { answer: { item: '{bw_item}', field: 'custom', name: badName as any } },
+        }),
+      );
+      expect(customErrs.join('\n')).toMatch(/vault\.answer\.name: required when field is custom/);
+
+      const pwErrs = validateDefinition(
+        vaultFn({
+          vault: { answer: { item: '{bw_item}', field: 'password', name: badName as any } },
+        }),
+      );
+      expect(pwErrs.join('\n')).toMatch(/vault\.answer\.name: only allowed when field is custom/);
+    }
+
+    const arrayEntryErrs = validateDefinition(
+      vaultFn({ vault: { answer: ['{bw_item}', 'custom'] as any } }),
+    );
+    expect(arrayEntryErrs.join('\n')).toMatch(/vault\.answer\.item:/);
+    expect(arrayEntryErrs.join('\n')).toMatch(/vault\.answer\.field:/);
+  });
+
+  test('keeps existing vault rules for custom entries', () => {
+    const errors = validateDefinition(
+      vaultFn({
+        kind: 'write',
+        helpers: ['netsuite'],
+        target: {
+          url: 'https://acme.example.com/login',
+          host: 'acme.example.com',
+          own_window: false,
+        },
+        steps: [
+          { id: 'question', type: 'js', code: 'return "q";' },
+          { id: 'wait', type: 'pause', needs: ['q'] },
+          {
+            id: 'fill_answer',
+            type: 'tool',
+            commit: true,
+            tool: 'chrome_find_elements',
+            args: { selector: '#answer', value: '{vault.answer}' },
+          },
+        ],
+      }),
+    ).join('\n');
+    expect(errors).toMatch(/vault: a function that types vault values is kind read/);
+    expect(errors).toMatch(/vault: a function that types vault values loads no helpers/);
+    expect(errors).toMatch(/vault: a function that types vault values has no pause step/);
+    expect(errors).toMatch(/vault: runs in a window of its own/);
+    expect(errors).toMatch(/a vault value only goes into a fill/);
+  });
+});
