@@ -118,7 +118,18 @@ describe('probeNsSession', () => {
       '/app/setup/mainsetup.nl',
       '/app/login/secure/chooserole.nl',
     ]) {
-      (globalThis as any).fetch = answer(`https://${HOST}${path}`);
+      (globalThis as any).fetch = vi.fn(async (url: string) => {
+        if (url.endsWith('/app/center/userprefs.nl')) {
+          return {
+            ok: true,
+            status: 200,
+            url: `https://${HOST}/app/center/userprefs.nl`,
+            text: async () => '<html><body>User Preferences</body></html>',
+            body: { cancel },
+          } as any;
+        }
+        return { ok: true, status: 200, url: `https://${HOST}${path}`, body: { cancel } } as any;
+      });
       expect(await probeNsSession({ host: HOST })).toEqual({ state: 'alive' });
     }
     expect(cancel).toHaveBeenCalled();
@@ -197,7 +208,15 @@ describe('probeNsSession', () => {
   });
 
   test('returns no identity when neither form is present or email is malformed', async () => {
-    (globalThis as any).fetch = htmlAnswer('<html><body><div>Logged in</div></body></html>');
+    (globalThis as any).fetch = vi.fn(async (url: string) => ({
+      ok: true,
+      status: 200,
+      url: url.endsWith('/app/center/userprefs.nl')
+        ? `https://${HOST}/app/center/userprefs.nl`
+        : `https://${HOST}/app/center/card.nl`,
+      text: async () => '<html><body><div>Logged in</div></body></html>',
+      body: { cancel },
+    }));
     expect(await probeNsSession({ host: HOST })).toEqual({ state: 'alive' });
 
     for (const bad of ['not-an-email', 'user@localhost', 'a b@example.com', '.a@example.com']) {
@@ -245,6 +264,293 @@ describe('probeNsSession', () => {
     }));
     expect(await probeNsSession({ host: HOST })).toEqual({ state: 'unknown' });
     expect(text).not.toHaveBeenCalled();
+  });
+
+  const twoStepFetch = (cardRes: () => Promise<any> | any, prefsRes: () => Promise<any> | any) =>
+    vi.fn(async (url: string) => {
+      if (url.endsWith('/app/center/card.nl')) return await cardRes();
+      if (url.endsWith('/app/center/userprefs.nl')) return await prefsRes();
+      throw new Error(`unexpected probe url: ${url}`);
+    });
+
+  const NOTICE_HTML =
+    '<html><body><div class="uir-alert-box">Notice: Your administrator is currently publishing a dashboard to you. Please log out and log back in.</div><button>Log In Again</button></body></html>';
+
+  test('notice on card.nl confirmed on userprefs.nl login page is dead', async () => {
+    for (const cardHtml of [NOTICE_HTML, `<!-- EMAIL [ user@example.com ] -->${NOTICE_HTML}`]) {
+      const fetchMock = twoStepFetch(
+        () => ({
+          ok: true,
+          status: 200,
+          url: `https://${HOST}/app/center/card.nl`,
+          text: async () => cardHtml,
+          body: { cancel },
+        }),
+        () => ({
+          ok: true,
+          status: 200,
+          url: `https://${HOST}/app/login/secure/enterpriselogin.nl?c=1234567_SB2`,
+          text: async () => '<html>login</html>',
+          body: { cancel },
+        }),
+      );
+      (globalThis as any).fetch = fetchMock;
+      expect(await probeNsSession({ host: HOST })).toEqual({ state: 'dead' });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock).toHaveBeenNthCalledWith(2, `https://${HOST}/app/center/userprefs.nl`, {
+        credentials: 'include',
+        redirect: 'follow',
+        cache: 'no-store',
+      });
+    }
+  });
+
+  test('notice on card.nl confirmed on live userprefs.nl picks userprefs identity, falls back to card identity, or returns chooserole without identity', async () => {
+    (globalThis as any).fetch = twoStepFetch(
+      () => ({
+        ok: true,
+        status: 200,
+        url: `https://${HOST}/app/center/card.nl`,
+        text: async () => NOTICE_HTML,
+        body: { cancel },
+      }),
+      () => ({
+        ok: true,
+        status: 200,
+        url: `https://${HOST}/app/center/userprefs.nl`,
+        text: async () =>
+          '<!-- EMAIL [ User@Example.com ] --><script>NL.call("api.fields.set", {"user_role":1009});</script>',
+        body: { cancel },
+      }),
+    );
+    expect(await probeNsSession({ host: HOST })).toEqual({
+      state: 'alive',
+      identity: { user: 'user@example.com', role_id: '1009' },
+    });
+
+    // card.nl had identity A + notice; userprefs.nl is live with identity B -> B wins.
+    (globalThis as any).fetch = twoStepFetch(
+      () => ({
+        ok: true,
+        status: 200,
+        url: `https://${HOST}/app/center/card.nl`,
+        text: async () => `<!-- EMAIL [ first@example.com ] -->${NOTICE_HTML}`,
+        body: { cancel },
+      }),
+      () => ({
+        ok: true,
+        status: 200,
+        url: `https://${HOST}/app/center/userprefs.nl`,
+        text: async () => '<!-- EMAIL [ second@example.com ] --><html>prefs</html>',
+        body: { cancel },
+      }),
+    );
+    expect(await probeNsSession({ host: HOST })).toEqual({
+      state: 'alive',
+      identity: { user: 'second@example.com', role_id: null },
+    });
+
+    // card.nl had identity A + notice; userprefs.nl is live without identity -> falls back to A.
+    (globalThis as any).fetch = twoStepFetch(
+      () => ({
+        ok: true,
+        status: 200,
+        url: `https://${HOST}/app/center/card.nl`,
+        text: async () => `<!-- EMAIL [ first@example.com ] -->${NOTICE_HTML}`,
+        body: { cancel },
+      }),
+      () => ({
+        ok: true,
+        status: 200,
+        url: `https://${HOST}/app/center/userprefs.nl`,
+        text: async () => '<html><body>User Preferences</body></html>',
+        body: { cancel },
+      }),
+    );
+    expect(await probeNsSession({ host: HOST })).toEqual({
+      state: 'alive',
+      identity: { user: 'first@example.com', role_id: null },
+    });
+
+    // card.nl had identity A + notice; userprefs.nl ends on chooserole.nl -> alive, no identity.
+    (globalThis as any).fetch = twoStepFetch(
+      () => ({
+        ok: true,
+        status: 200,
+        url: `https://${HOST}/app/center/card.nl`,
+        text: async () => `<!-- EMAIL [ first@example.com ] -->${NOTICE_HTML}`,
+        body: { cancel },
+      }),
+      () => ({
+        ok: true,
+        status: 200,
+        url: `https://${HOST}/app/login/secure/chooserole.nl`,
+        text: async () => '<!-- EMAIL [ first@example.com ] -->',
+        body: { cancel },
+      }),
+    );
+    expect(await probeNsSession({ host: HOST })).toEqual({ state: 'alive' });
+  });
+
+  test('notice on both card.nl and userprefs.nl returns unknown', async () => {
+    (globalThis as any).fetch = twoStepFetch(
+      () => ({
+        ok: true,
+        status: 200,
+        url: `https://${HOST}/app/center/card.nl`,
+        text: async () => NOTICE_HTML,
+        body: { cancel },
+      }),
+      () => ({
+        ok: true,
+        status: 200,
+        url: `https://${HOST}/app/center/userprefs.nl`,
+        text: async () => `<!-- EMAIL [ user@example.com ] -->${NOTICE_HTML}`,
+        body: { cancel },
+      }),
+    );
+    expect(await probeNsSession({ host: HOST })).toEqual({ state: 'unknown' });
+  });
+
+  test('card.nl without identity confirms on userprefs.nl for dead or alive without identity', async () => {
+    (globalThis as any).fetch = twoStepFetch(
+      () => ({
+        ok: true,
+        status: 200,
+        url: `https://${HOST}/app/center/card.nl`,
+        text: async () => '<html><body>Dashboard</body></html>',
+        body: { cancel },
+      }),
+      () => ({
+        ok: true,
+        status: 200,
+        url: `https://${HOST}/app/login/secure/enterpriselogin.nl?c=1234567_SB2`,
+        body: { cancel },
+      }),
+    );
+    expect(await probeNsSession({ host: HOST })).toEqual({ state: 'dead' });
+
+    (globalThis as any).fetch = twoStepFetch(
+      () => ({
+        ok: true,
+        status: 200,
+        url: `https://${HOST}/app/center/card.nl`,
+        text: async () => '<html><body>Dashboard</body></html>',
+        body: { cancel },
+      }),
+      () => ({
+        ok: true,
+        status: 200,
+        url: `https://${HOST}/app/center/userprefs.nl`,
+        text: async () => '<html><body>User Preferences</body></html>',
+        body: { cancel },
+      }),
+    );
+    expect(await probeNsSession({ host: HOST })).toEqual({ state: 'alive' });
+  });
+
+  test('second fetch network error, 500, another host, unparsable URL or text() throw returns unknown', async () => {
+    const cardOkNoIdentity = () => ({
+      ok: true,
+      status: 200,
+      url: `https://${HOST}/app/center/card.nl`,
+      text: async () => NOTICE_HTML,
+      body: { cancel },
+    });
+
+    for (const prefs of [
+      () => {
+        throw new Error('offline');
+      },
+      () => ({
+        ok: false,
+        status: 500,
+        url: `https://${HOST}/app/center/userprefs.nl`,
+        body: { cancel },
+      }),
+      () => ({
+        ok: true,
+        status: 200,
+        url: 'https://system.netsuite.com/pages/customerlogin.jsp',
+        body: { cancel },
+      }),
+      () => ({
+        ok: true,
+        status: 200,
+        url: 'not a url',
+        body: { cancel },
+      }),
+      () => ({
+        ok: true,
+        status: 200,
+        url: `https://${HOST}/app/center/userprefs.nl`,
+        text: async () => {
+          throw new Error('stream aborted');
+        },
+        body: { cancel },
+      }),
+    ]) {
+      (globalThis as any).fetch = twoStepFetch(cardOkNoIdentity, prefs);
+      expect(await probeNsSession({ host: HOST })).toEqual({ state: 'unknown' });
+    }
+  });
+
+  test('card.nl with identity and no notice calls fetch once; chooser on card.nl calls fetch once', async () => {
+    const withIdentity = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      url: `https://${HOST}/app/center/card.nl`,
+      text: async () => '<!-- EMAIL [ user@example.com ] --><html><body>Home</body></html>',
+      body: { cancel },
+    }));
+    (globalThis as any).fetch = withIdentity;
+    expect(await probeNsSession({ host: HOST })).toEqual({
+      state: 'alive',
+      identity: { user: 'user@example.com', role_id: null },
+    });
+    expect(withIdentity).toHaveBeenCalledTimes(1);
+
+    const chooserText = vi.fn(async () => '<html>chooser</html>');
+    const chooserCancel = vi.fn(async () => {});
+    const withChooser = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      url: `https://${HOST}/app/login/secure/chooserole.nl`,
+      text: chooserText,
+      body: { cancel: chooserCancel },
+    }));
+    (globalThis as any).fetch = withChooser;
+    expect(await probeNsSession({ host: HOST })).toEqual({ state: 'alive' });
+    expect(withChooser).toHaveBeenCalledTimes(1);
+    expect(chooserText).not.toHaveBeenCalled();
+    expect(chooserCancel).toHaveBeenCalledTimes(1);
+  });
+
+  test('result never contains page text from either card.nl or userprefs.nl', async () => {
+    (globalThis as any).fetch = twoStepFetch(
+      () => ({
+        ok: true,
+        status: 200,
+        url: `https://${HOST}/app/center/card.nl`,
+        text: async () => `CARD-NOTICE-SECRET-MARKER ${NOTICE_HTML}`,
+        body: { cancel },
+      }),
+      () => ({
+        ok: true,
+        status: 200,
+        url: `https://${HOST}/app/center/userprefs.nl`,
+        text: async () => '<!-- EMAIL [ user@example.com ] --><div>PREFS-BODY-SECRET-MARKER</div>',
+        body: { cancel },
+      }),
+    );
+    const res = await probeNsSession({ host: HOST });
+    expect(res).toEqual({
+      state: 'alive',
+      identity: { user: 'user@example.com', role_id: null },
+    });
+    const serialized = JSON.stringify(res);
+    expect(serialized).not.toContain('CARD-NOTICE-SECRET-MARKER');
+    expect(serialized).not.toContain('PREFS-BODY-SECRET-MARKER');
   });
 });
 
