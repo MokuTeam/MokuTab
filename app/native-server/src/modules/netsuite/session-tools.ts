@@ -94,10 +94,12 @@ export interface NsDeps {
   writeCookies(profile: string, host: string, cookies: NsCookie[]): Promise<number>;
   tabIdentity(profile: string, host: string): Promise<TabIdentity | null>;
   /**
-   * Whether the profile's session for the host is logged in: dead only when
-   * card.nl lands on a login page of the host; unknown when that could not be
-   * told (network, 429, 5xx, an older extension). When alive, may carry the
-   * user email and role_id extracted from the probe response.
+   * Whether the profile's session for the host is logged in: dead when card.nl
+   * lands on a login page of the host, or when userprefs.nl confirmation lands
+   * on one after card.nl has no identity or shows the dashboard-publish notice;
+   * unknown when that could not be told (network, 429, 5xx, a notice or
+   * unreadable body on userprefs.nl, an older extension). When alive, may
+   * carry the user email and role_id extracted from the probe response.
    */
   sessionState(profile: string, host: string): Promise<SessionStateAnswer>;
   vaultUris(item: string): Promise<VaultUri[]>;

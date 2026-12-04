@@ -8,6 +8,8 @@ import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { NativeMessageType } from '@mokuhub/mokutab-shared';
 import {
   forgetOwnCookieActivity,
+  ownWriteRecent,
+  PROBE_QUIET_AFTER_MS,
   probeNsSession,
   writeNsCookies,
 } from '@/entrypoints/background/modules/netsuite/cookies';
@@ -268,12 +270,19 @@ describe('publish loop guards', () => {
 
   test('the probe is quiet only while it runs and 1 s after: a hand login right after is published', async () => {
     let release: (v: any) => void = () => undefined;
-    (globalThis as any).fetch = vi.fn(
-      () =>
-        new Promise((resolve) => {
-          release = resolve;
-        }),
-    );
+    (globalThis as any).fetch = vi.fn((url: string) => {
+      if (url.endsWith('/app/center/userprefs.nl')) {
+        return Promise.resolve({
+          url: `https://${HOST}/app/center/userprefs.nl`,
+          ok: true,
+          text: async () => '<html>prefs</html>',
+          body: { cancel: async () => undefined },
+        });
+      }
+      return new Promise((resolve) => {
+        release = resolve;
+      });
+    });
     const h = harness();
     const probe = probeNsSession({ host: HOST });
     // While the probe runs: quiet.
@@ -288,6 +297,71 @@ describe('publish loop guards', () => {
     await probe;
     // 1.5 s later the user logs in by hand: that is a new session.
     await h.advance(1_500);
+    h.watcher.onCookieChanged(changed());
+    await h.advance(CHANGE_DEBOUNCE_MS);
+    expect(h.sent.map((s) => s.type)).toEqual([NativeMessageType.NS_SESSION_CHANGED]);
+  });
+
+  test('the quiet window stays active across the second fetch and runs after it settles', async () => {
+    let releaseCard: (v: any) => void = () => undefined;
+    let releasePrefs: (v: any) => void = () => undefined;
+    (globalThis as any).fetch = vi.fn((url: string) => {
+      if (url.endsWith('/app/center/card.nl')) {
+        return new Promise((resolve) => {
+          releaseCard = resolve;
+        });
+      }
+      if (url.endsWith('/app/center/userprefs.nl')) {
+        return new Promise((resolve) => {
+          releasePrefs = resolve;
+        });
+      }
+      throw new Error(`unexpected probe url: ${url}`);
+    });
+    const h = harness();
+    const probe = probeNsSession({ host: HOST });
+
+    // While first fetch is pending: quiet.
+    h.watcher.onCookieChanged(changed());
+    await h.advance(CHANGE_DEBOUNCE_MS);
+    expect(h.sent).toEqual([]);
+
+    // Resolve card.nl with a dashboard notice so userprefs.nl begins.
+    releaseCard({
+      url: `https://${HOST}/app/center/card.nl`,
+      ok: true,
+      status: 200,
+      text: async () => '<div>Your administrator is currently publishing a dashboard to you.</div>',
+      body: { cancel: async () => undefined },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+
+    // Even after PROBE_QUIET_AFTER_MS + 1 s, probing is still raised while fetch 2 is pending.
+    await h.advance(PROBE_QUIET_AFTER_MS + 1_000);
+    expect(ownWriteRecent(HOST, Date.now())).toBe(true);
+    h.watcher.onCookieChanged(changed());
+    await h.advance(CHANGE_DEBOUNCE_MS);
+    expect(h.sent).toEqual([]);
+
+    // Settle fetch 2; quiet window runs for PROBE_QUIET_AFTER_MS after it settles.
+    const before = Date.now();
+    releasePrefs({
+      url: `https://${HOST}/app/center/userprefs.nl`,
+      ok: true,
+      status: 200,
+      text: async () => '<!-- EMAIL [ user@example.com ] --><html>prefs</html>',
+      body: { cancel: async () => undefined },
+    });
+    expect(await probe).toEqual({
+      state: 'alive',
+      identity: { user: 'user@example.com', role_id: null },
+    });
+    const after = Date.now();
+    expect(ownWriteRecent(HOST, before + PROBE_QUIET_AFTER_MS - 1)).toBe(true);
+    expect(ownWriteRecent(HOST, after + PROBE_QUIET_AFTER_MS)).toBe(false);
+
+    // After the quiet window passes, a hand login is published.
+    await h.advance(PROBE_QUIET_AFTER_MS + 500);
     h.watcher.onCookieChanged(changed());
     await h.advance(CHANGE_DEBOUNCE_MS);
     expect(h.sent.map((s) => s.type)).toEqual([NativeMessageType.NS_SESSION_CHANGED]);

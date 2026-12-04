@@ -129,6 +129,13 @@ export async function writeNsCookies(payload: any): Promise<{ written: number }>
 }
 
 const LOGIN_PATH = /\/app\/login\/|\/pages\/customerlogin|loginchallenge|\/next\/app\/login\//i;
+const CHOOSER_PATH = /chooserole\.nl$/i;
+const DASHBOARD_NOTICE_RE = /publishing a dashboard/i;
+const PROBE_FETCH_OPTS: RequestInit = {
+  credentials: 'include',
+  redirect: 'follow',
+  cache: 'no-store',
+};
 
 export type NsSessionState = 'alive' | 'dead' | 'unknown';
 
@@ -268,66 +275,158 @@ function cancelBody(response: Response): void {
 }
 
 /**
- * Whether this profile's session for the host is logged in, by where card.nl
- * ends with the profile's cookies (redirects followed: a role's home page may
- * be another page, mainsetup.nl). Dead only on a login page of the account
- * host; the role chooser (chooserole.nl) is a live session waiting for a pick.
- * A network error, 429, 5xx, any other error status or another host is
- * unknown: never taken for dead. When alive, reads the response text solely
- * to extract { user, role_id } and discards the page HTML immediately.
+ * Whether this profile's session for the host is logged in.
+ *
+ * First fetches card.nl with the profile's cookies (redirects followed: a
+ * role's home page may be another page, mainsetup.nl). Dead only on a login
+ * page of the account host; the role chooser (chooserole.nl) is a live
+ * session waiting for a pick: reads its text to extract { user, role_id }
+ * in a single fetch with no notice check or confirmation. A network error,
+ * 429, 5xx, unparsable URL or another host is unknown: never taken for dead.
+ * Reads the response HTML solely to check for the dashboard-publish notice
+ * marker and extract { user, role_id }, dropping the HTML immediately.
+ *
+ * When card.nl returns an identity and no notice marker, returns alive in one
+ * fetch. Otherwise (no identity, notice marker present, or text() failed),
+ * confirms on https://{host}/app/center/userprefs.nl with the same fetch
+ * options while keeping the probe quiet counter raised: a login page is
+ * dead; chooserole.nl is alive with no identity; a network error, another
+ * host, unparsable URL, non-ok status, text() throwing or the notice marker
+ * on userprefs.nl is unknown; otherwise alive with the identity from
+ * userprefs.nl, else from card.nl if there was one, else no identity.
+ *
+ * Privacy: nothing from either page leaves this function except
+ * { user, role_id }; each HTML string is dropped right after use and never
+ * logged.
  */
 export async function probeNsSession(payload: any): Promise<NsProbeResult> {
   const host = accountHost(payload);
-  let response: Response;
   // The probe's own request may make NetSuite set a cookie (a login page
   // issues a fresh JSESSIONID): that is not a new session to publish. Quiet
-  // only while it runs and briefly after.
+  // only while it runs (across both fetches) and briefly after the last one.
+  // Also spans the body reads, so a stalled body keeps the host quiet (same as a stalled fetch).
   probing.set(host, (probing.get(host) ?? 0) + 1);
   try {
-    response = await fetch(`https://${host}/app/center/card.nl`, {
-      credentials: 'include',
-      redirect: 'follow',
-      cache: 'no-store',
-    });
-  } catch {
-    return { state: 'unknown' };
+    let response: Response;
+    try {
+      response = await fetch(`https://${host}/app/center/card.nl`, PROBE_FETCH_OPTS);
+    } catch {
+      return { state: 'unknown' };
+    }
+    let final: URL;
+    try {
+      final = new URL(response.url);
+    } catch {
+      cancelBody(response);
+      return { state: 'unknown' };
+    }
+    if (final.hostname !== host) {
+      cancelBody(response);
+      return { state: 'unknown' };
+    }
+    const isChooser = CHOOSER_PATH.test(final.pathname);
+    if (isChooser) {
+      if (typeof response.text === 'function') {
+        let html: string | null = null;
+        try {
+          html = await response.text();
+        } catch {
+          return { state: 'alive' };
+        }
+        const identity = html ? extractProbeIdentity(html) : null;
+        html = null;
+        return identity ? { state: 'alive', identity } : { state: 'alive' };
+      }
+      cancelBody(response);
+      return { state: 'alive' };
+    }
+    if (LOGIN_PATH.test(final.pathname)) {
+      cancelBody(response);
+      return { state: 'dead' };
+    }
+    if (!response.ok) {
+      cancelBody(response);
+      return { state: 'unknown' };
+    }
+
+    let cardIdentity: NsProbeIdentity | null = null;
+    let cardNotice = false;
+    if (typeof response.text === 'function') {
+      let html: string | null = null;
+      try {
+        html = await response.text();
+      } catch {
+        html = null;
+      }
+      if (html) {
+        cardNotice = DASHBOARD_NOTICE_RE.test(html);
+        cardIdentity = extractProbeIdentity(html);
+        html = null;
+      }
+    } else {
+      cancelBody(response);
+    }
+
+    if (cardIdentity && !cardNotice) {
+      return { state: 'alive', identity: cardIdentity };
+    }
+
+    let confirm: Response;
+    try {
+      confirm = await fetch(`https://${host}/app/center/userprefs.nl`, PROBE_FETCH_OPTS);
+    } catch {
+      return { state: 'unknown' };
+    }
+    let confirmFinal: URL;
+    try {
+      confirmFinal = new URL(confirm.url);
+    } catch {
+      cancelBody(confirm);
+      return { state: 'unknown' };
+    }
+    if (confirmFinal.hostname !== host) {
+      cancelBody(confirm);
+      return { state: 'unknown' };
+    }
+    const confirmChooser = CHOOSER_PATH.test(confirmFinal.pathname);
+    if (confirmChooser) {
+      cancelBody(confirm);
+      return { state: 'alive' };
+    }
+    if (LOGIN_PATH.test(confirmFinal.pathname)) {
+      cancelBody(confirm);
+      return { state: 'dead' };
+    }
+    if (!confirm.ok) {
+      cancelBody(confirm);
+      return { state: 'unknown' };
+    }
+
+    let confirmIdentity: NsProbeIdentity | null = null;
+    if (typeof confirm.text === 'function') {
+      let html: string | null = null;
+      try {
+        html = await confirm.text();
+      } catch {
+        return { state: 'unknown' };
+      }
+      const confirmNotice = html ? DASHBOARD_NOTICE_RE.test(html) : false;
+      if (confirmNotice) {
+        html = null;
+        return { state: 'unknown' };
+      }
+      confirmIdentity = html ? extractProbeIdentity(html) : null;
+      html = null;
+    } else {
+      cancelBody(confirm);
+    }
+
+    const identity = confirmIdentity ?? cardIdentity;
+    return identity ? { state: 'alive', identity } : { state: 'alive' };
   } finally {
     probing.set(host, Math.max(0, (probing.get(host) ?? 1) - 1));
     quietFor(host, PROBE_QUIET_AFTER_MS);
   }
-  let final: URL;
-  try {
-    final = new URL(response.url);
-  } catch {
-    cancelBody(response);
-    return { state: 'unknown' };
-  }
-  if (final.hostname !== host) {
-    cancelBody(response);
-    return { state: 'unknown' };
-  }
-  const isChooser = /chooserole\.nl$/i.test(final.pathname);
-  if (!isChooser && LOGIN_PATH.test(final.pathname)) {
-    cancelBody(response);
-    return { state: 'dead' };
-  }
-  if (!isChooser && !response.ok) {
-    cancelBody(response);
-    return { state: 'unknown' };
-  }
-  if (typeof response.text === 'function') {
-    let html: string | null = null;
-    try {
-      html = await response.text();
-    } catch {
-      return { state: 'alive' };
-    }
-    const identity = html ? extractProbeIdentity(html) : null;
-    html = null;
-    return identity ? { state: 'alive', identity } : { state: 'alive' };
-  }
-  cancelBody(response);
-  return { state: 'alive' };
 }
 
 /** The user and role of an open, logged-in tab of the account (MAIN world nlapiGetContext). */
