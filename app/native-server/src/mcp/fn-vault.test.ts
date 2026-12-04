@@ -386,3 +386,108 @@ describe('hasTotp', () => {
     }
   });
 });
+
+describe('getCustom', () => {
+  const SECRET_ANSWER = 'rex-placeholder';
+  const OTHER_SECRET = 'other-answer-placeholder';
+  const LOGIN_PASSWORD = 'login-pw-placeholder';
+
+  function makeVault(fields: unknown[]) {
+    return bitwardenVault(
+      async () => ({
+        stdout: JSON.stringify({
+          login: { username: 'user@example.com', password: LOGIN_PASSWORD },
+          fields,
+        }),
+        stderr: '',
+      }),
+      { platform: 'linux', env: { BW_SESSION: 'k' }, exists: () => false },
+    );
+  }
+
+  test('matches exact text (type 0) and hidden (type 1) custom fields', async () => {
+    const textVault = makeVault([
+      { name: "What was your first pet's name?", value: SECRET_ANSWER, type: 0 },
+      { name: 'Another question?', value: OTHER_SECRET, type: 1 },
+    ]);
+    expect(await textVault.getCustom(ITEM, "What was your first pet's name?")).toBe(SECRET_ANSWER);
+    expect(await textVault.getCustom(ITEM, 'Another question?')).toBe(OTHER_SECRET);
+  });
+
+  test('normalizes case, whitespace, curly quotes/apostrophes, NFKC, and trailing punctuation', async () => {
+    const vault = makeVault([
+      {
+        name: '  What\u00A0was\u2003your  \u201Cfirst\u201D  pet\u2019s  name \uFF1F  ',
+        value: SECRET_ANSWER,
+        type: 1,
+      },
+    ]);
+    expect(await vault.getCustom(ITEM, 'what was your "first" pet\'s name?')).toBe(SECRET_ANSWER);
+    expect(await vault.getCustom(ITEM, 'WHAT WAS YOUR "FIRST" PET\'S NAME.:')).toBe(SECRET_ANSWER);
+    expect(await vault.getCustom(ITEM, 'What was your "first" pet\'s name')).toBe(SECRET_ANSWER);
+  });
+
+  test('ignores boolean (type 2) and linked (type 3) fields', async () => {
+    const onlyNonText = makeVault([
+      { name: "What was your first pet's name?", value: 'true', type: 2 },
+      { name: "What was your first pet's name?", value: 'username', type: 3 },
+    ]);
+    const err = await onlyNonText
+      .getCustom(ITEM, "What was your first pet's name?")
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(VaultError);
+    expect(err.message).toMatch(/no custom field for this question/);
+    expect(err.message).not.toContain('true');
+    expect(err.message).not.toContain('username');
+
+    const withOneText = makeVault([
+      { name: "What was your first pet's name?", value: 'true', type: 2 },
+      { name: "What was your first pet's name?", value: 'username', type: 3 },
+      { name: "What was your first pet's name?", value: SECRET_ANSWER, type: 0 },
+    ]);
+    expect(await withOneText.getCustom(ITEM, "What was your first pet's name?")).toBe(
+      SECRET_ANSWER,
+    );
+  });
+
+  test('throws VaultError with no field values on no match, multiple matches, or empty value', async () => {
+    const noMatch = makeVault([{ name: 'Unrelated question?', value: OTHER_SECRET, type: 0 }]);
+    const errNone = await noMatch
+      .getCustom(ITEM, "What was your first pet's name?")
+      .catch((e) => e);
+    expect(errNone).toBeInstanceOf(VaultError);
+    expect(errNone.message).toMatch(/the vault item has no custom field for this question/);
+    expect(errNone.message).not.toContain(OTHER_SECRET);
+    expect(errNone.message).not.toContain(LOGIN_PASSWORD);
+
+    const twoMatches = makeVault([
+      { name: "What was your first pet's name?", value: SECRET_ANSWER, type: 0 },
+      { name: 'what was your first pet\u2019s name', value: OTHER_SECRET, type: 1 },
+    ]);
+    const errTwo = await twoMatches
+      .getCustom(ITEM, "What was your first pet's name?")
+      .catch((e) => e);
+    expect(errTwo).toBeInstanceOf(VaultError);
+    expect(errTwo.message).toMatch(/several custom fields of the vault item match this question/);
+    expect(errTwo.message).not.toContain(SECRET_ANSWER);
+    expect(errTwo.message).not.toContain(OTHER_SECRET);
+    expect(errTwo.message).not.toContain(LOGIN_PASSWORD);
+
+    for (const emptyVal of ['', '   ', null]) {
+      const emptyVault = makeVault([
+        { name: "What was your first pet's name?", value: emptyVal, type: 0 },
+      ]);
+      const errEmpty = await emptyVault
+        .getCustom(ITEM, "What was your first pet's name?")
+        .catch((e) => e);
+      expect(errEmpty).toBeInstanceOf(VaultError);
+      expect(errEmpty.message).toMatch(/no value/);
+      expect(errEmpty.message).not.toContain(LOGIN_PASSWORD);
+    }
+  });
+
+  test('requires a UUID item id', async () => {
+    const vault = makeVault([]);
+    await expect(vault.getCustom('not-a-uuid', 'Question?')).rejects.toThrow(/by its id/);
+  });
+});

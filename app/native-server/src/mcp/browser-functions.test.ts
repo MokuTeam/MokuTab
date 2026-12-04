@@ -17,7 +17,7 @@ import { FnRegistry, execGit, toYaml } from './fn-registry';
 import { FnRunsLog } from './fn-runs-log';
 import type { FnVault } from './fn-vault';
 import type { FnDefinition } from './fn-definition';
-import type { FnDriver, TabInfo } from './fn-runner';
+import { FnRunner, newRunState, type FnDriver, type TabInfo } from './fn-runner';
 
 // Every save here commits to a real git registry. Each git call spawns a
 // process, and under the parallel suite on a busy machine a test can take
@@ -476,6 +476,10 @@ describe('vault values', () => {
         reads.push(`${item}:${field}`);
         return 's3cr3t-pass';
       },
+      async getCustom(item, name) {
+        reads.push(`${item}:custom:${name}`);
+        return 'rex-placeholder';
+      },
       async hasTotp() {
         return false;
       },
@@ -543,6 +547,9 @@ describe('vault values', () => {
       async get() {
         throw new Error('must not be read');
       },
+      async getCustom() {
+        throw new Error('must not be read');
+      },
       async hasTotp() {
         throw new Error('must not be read');
       },
@@ -594,6 +601,156 @@ describe('vault values', () => {
     };
     const out = await call(FN_SAVE_TOOL, { name: bad.name, definition: bad, changelog: 'x' });
     expect(body(out)).toMatch(/\{vault\.password\} can only be the whole value of a fill/);
+  });
+
+  test('custom field: js question -> fill types answer while reply and prev scrub it', async () => {
+    const customFn: FnDefinition = {
+      name: 'acme.login.question',
+      description: 'Answer a security question',
+      kind: 'read',
+      params: {
+        type: 'object',
+        properties: { bw_item: { type: 'string' } },
+        required: ['bw_item'],
+      },
+      target: { url: 'https://acme.example.com/securityquestions' },
+      vault: { answer: { item: '{bw_item}', field: 'custom', name: '{prev.question}' } },
+      steps: [
+        {
+          id: 'question',
+          type: 'js',
+          code: 'return "What was your first pet\'s name?";',
+        },
+        {
+          id: 'fill_answer',
+          type: 'tool',
+          tool: 'chrome_fill_or_select',
+          args: { selector: '#answer', value: '{vault.answer}' },
+        },
+        {
+          id: 'inspect',
+          type: 'js',
+          code: 'return { filled: page.filled[0], prevEcho: prev.fill_answer.echoed };',
+        },
+        {
+          id: 'done',
+          type: 'finish',
+          value: {
+            question: '{prev.question}',
+            echo: '{prev.fill_answer.echoed}',
+            inspect: '{prev.inspect}',
+          },
+        },
+      ],
+    };
+    await commitByHand(customFn);
+
+    const out = body(
+      await call(FN_RUN_TOOL, { name: 'acme.login.question', params: { bw_item: 'item-1' } }),
+    );
+    expect(out.status).toBe('ok');
+    expect(reads).toEqual(["item-1:custom:What was your first pet's name?"]);
+    expect(out.result).toEqual({
+      question: "What was your first pet's name?",
+      echo: '<vault value>',
+      inspect: { filled: '<vault value>', prevEcho: '<vault value>' },
+    });
+    expect(JSON.stringify(out)).not.toContain('rex-placeholder');
+
+    const runs = body(await call(FN_RUNS_TOOL, { name: 'acme.login.question' })).runs;
+    expect(runs[0].vault_items).toEqual(['item-1']);
+
+    // Direct runner check: fill receives the real secret, while state.prev holds '<vault value>'.
+    const runner = new FnRunner(browser.driver, undefined, deps.vault);
+    const state = newRunState('Rdirect1', customFn, [], { bw_item: 'item-1' });
+    await runner.open(state);
+    const outcome = await runner.run(state);
+    expect(outcome.status).toBe('done');
+    expect(browser.tabs.get(state.tabId!)?.page.filled).toEqual(['rex-placeholder']);
+    expect((state.prev.fill_answer as any).echoed).toBe('<vault value>');
+    expect(state.prev.inspect).toEqual({ filled: '<vault value>', prevEcho: '<vault value>' });
+    expect(JSON.stringify(state.prev)).not.toContain('rex-placeholder');
+  });
+
+  test('custom field: supports nested path {prev.question.text}, and stops on off-site or unresolved name', async () => {
+    const nestedFn: FnDefinition = {
+      name: 'acme.login.nested_question',
+      description: 'Answer a security question from nested step value',
+      kind: 'read',
+      params: {
+        type: 'object',
+        properties: { bw_item: { type: 'string' } },
+        required: ['bw_item'],
+      },
+      target: { url: 'https://acme.example.com/securityquestions' },
+      vault: { answer: { item: '{bw_item}', field: 'custom', name: '{prev.question.text}' } },
+      steps: [
+        {
+          id: 'question',
+          type: 'js',
+          code: 'return args.missing ? null : { text: "What was your first pet\'s name?" };',
+        },
+        {
+          id: 'fill_answer',
+          type: 'tool',
+          tool: 'chrome_fill_or_select',
+          args: { selector: '#answer', value: '{vault.answer}' },
+        },
+      ],
+    };
+
+    const runner = new FnRunner(browser.driver, undefined, deps.vault);
+    const okState = newRunState('Rnested1', nestedFn, [], { bw_item: 'item-1' });
+    await runner.open(okState);
+    const okOutcome = await runner.run(okState);
+    expect(okOutcome.status).toBe('done');
+    expect(browser.tabs.get(okState.tabId!)?.page.filled).toEqual(['rex-placeholder']);
+    expect(reads).toEqual(["item-1:custom:What was your first pet's name?"]);
+
+    // Unresolved name: prev.question is null -> StepError, getCustom not called, nothing typed.
+    reads = [];
+    const unresolvedState = newRunState('Rnested2', nestedFn, [], {
+      bw_item: 'item-1',
+      missing: true,
+    });
+    await runner.open(unresolvedState);
+    const unresolvedOutcome = await runner.run(unresolvedState);
+    expect(unresolvedOutcome.status).toBe('failed');
+    if (unresolvedOutcome.status === 'failed') {
+      expect(unresolvedOutcome.message).toMatch(/Nothing was typed/);
+    }
+    expect(reads).toEqual([]);
+    expect(browser.tabs.get(unresolvedState.tabId!)?.page.filled).toBeUndefined();
+
+    // Page outside the item's URIs -> StepError, getCustom not called, nothing typed.
+    let customCalls = 0;
+    const offSiteVault: FnVault = {
+      async uris() {
+        return [{ uri: 'https://other.example.org', match: null }];
+      },
+      async get() {
+        throw new Error('must not be read');
+      },
+      async getCustom() {
+        customCalls += 1;
+        throw new Error('must not be read');
+      },
+      async hasTotp() {
+        return false;
+      },
+    };
+    const offSiteRunner = new FnRunner(browser.driver, undefined, offSiteVault);
+    const offSiteState = newRunState('Rnested3', nestedFn, [], { bw_item: 'item-1' });
+    await offSiteRunner.open(offSiteState);
+    const offSiteOutcome = await offSiteRunner.run(offSiteState);
+    expect(offSiteOutcome.status).toBe('failed');
+    if (offSiteOutcome.status === 'failed') {
+      expect(offSiteOutcome.message).toMatch(
+        /is not a website of vault item item-1\. Nothing was typed/,
+      );
+    }
+    expect(customCalls).toBe(0);
+    expect(browser.tabs.get(offSiteState.tabId!)?.page.filled).toBeUndefined();
   });
 });
 

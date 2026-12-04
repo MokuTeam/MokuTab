@@ -37,9 +37,26 @@ export interface VaultUri {
 
 export interface FnVault {
   get(item: string, field: VaultField): Promise<string>;
+  getCustom(item: string, name: string): Promise<string>;
   uris(item: string): Promise<VaultUri[]>;
   /** Whether the item has a TOTP secret; the secret itself is never returned or kept. */
   hasTotp(item: string): Promise<boolean>;
+}
+
+/**
+ * Normalize a custom field name or page question for matching: Unicode NFKC,
+ * curly quotes and apostrophes to straight ASCII, lower case, collapsed and
+ * trimmed whitespace, trailing "?", ":" and "." dropped.
+ */
+export function normalizeCustomFieldName(name: string): string {
+  return name
+    .normalize('NFKC')
+    .replace(/[\u2018\u2019\u201A\u201B\u02BC\u2032]/g, "'")
+    .replace(/[\u201C\u201D\u201E\u201F\u2033]/g, '"')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[\s?:.]+$/, '');
 }
 
 /** A vault problem the caller can act on (locked, missing item); never carries a secret. */
@@ -259,6 +276,40 @@ export function bitwardenVault(exec: Exec = execBw, hostOverride?: Partial<Vault
       assertItemId(item);
       const value = await run(['get', field, item]);
       if (!value) throw new VaultError(`the vault item has no ${field}`);
+      return value;
+    },
+    async getCustom(item, name) {
+      assertItemId(item);
+      const target = normalizeCustomFieldName(name);
+      if (!target) throw new VaultError('the vault item has no custom field for this question');
+      const parsed = await getItem(item);
+      const fields = Array.isArray(parsed?.fields) ? parsed.fields : [];
+      // Look only at text (0) and hidden (1) fields; drop the rest of the item here.
+      let count = 0;
+      const matches: string[] = [];
+      for (const field of fields) {
+        if (!field || (field.type !== 0 && field.type !== 1) || typeof field.name !== 'string') {
+          continue;
+        }
+        count += 1;
+        if (normalizeCustomFieldName(field.name) === target) {
+          matches.push(typeof field.value === 'string' ? field.value : '');
+        }
+      }
+      if (matches.length === 0) {
+        throw new VaultError(
+          `the vault item has no custom field for this question (${count} text/hidden ${count === 1 ? 'field' : 'fields'})`,
+        );
+      }
+      if (matches.length > 1) {
+        throw new VaultError(
+          `several custom fields of the vault item match this question (${matches.length} of ${count} text/hidden fields matched)`,
+        );
+      }
+      const value = matches[0];
+      if (!value || value.trim() === '') {
+        throw new VaultError('the matching custom field of the vault item has no value');
+      }
       return value;
     },
     async uris(item) {

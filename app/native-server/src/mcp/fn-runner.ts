@@ -266,6 +266,7 @@ export class FnRunner {
   ): StepsOutcome {
     // A tool error can echo its arguments: never let a vault value out.
     const message = scrubSecrets(rawMessage, state.secrets);
+    const url = state.url ? scrubSecrets(state.url, state.secrets) : undefined;
     state.trace.push({
       step: stepId,
       type,
@@ -277,7 +278,7 @@ export class FnRunner {
       status: state.committed ? 'unknown' : 'failed',
       step: stepId,
       message,
-      ...(state.url ? { url: state.url } : {}),
+      ...(url ? { url } : {}),
       ...(refused && !state.committed ? { refused: true } : {}),
     };
   }
@@ -363,7 +364,10 @@ export class FnRunner {
       }
     }
     const resultStep = state.def.result ?? state.last_value_step;
-    return { status: 'done', value: resultStep ? (state.prev[resultStep] ?? null) : null };
+    return {
+      status: 'done',
+      value: scrubSecrets(resultStep ? (state.prev[resultStep] ?? null) : null, state.secrets),
+    };
   }
 
   private previewValue(state: RunState): unknown {
@@ -381,7 +385,7 @@ export class FnRunner {
       return await run();
     } catch (err: any) {
       if (!(err instanceof StepError)) throw err;
-      state.prev[step.id] = { state: 'error', error: err.message };
+      state.prev[step.id] = scrubSecrets({ state: 'error', error: err.message }, state.secrets);
       return null;
     }
   }
@@ -406,7 +410,7 @@ export class FnRunner {
         if (!info.exists) throw new StepError('the function window was closed');
         state.url = info.url;
         if (info.timed_out) throw new StepError(`the page did not finish loading: ${info.url}`);
-        state.prev[step.id] = { url: info.url, title: info.title };
+        state.prev[step.id] = scrubSecrets({ url: info.url, title: info.title }, state.secrets);
         return null;
       }
       case 'wait_for': {
@@ -415,14 +419,16 @@ export class FnRunner {
             this.execute(state, { ...step, optional: false }),
           );
         }
-        state.prev[step.id] = await this.waitFor(state, step, timeout || DEFAULT_WAIT_MS);
+        state.prev[step.id] = scrubSecrets(
+          await this.waitFor(state, step, timeout || DEFAULT_WAIT_MS),
+          state.secrets,
+        );
         return null;
       }
       case 'js': {
-        state.prev[step.id] = await this.runJs(
-          state,
-          step.code as string,
-          timeout || DEFAULT_JS_MS,
+        state.prev[step.id] = scrubSecrets(
+          await this.runJs(state, step.code as string, timeout || DEFAULT_JS_MS),
+          state.secrets,
         );
         state.last_value_step = step.id;
         return null;
@@ -471,7 +477,10 @@ export class FnRunner {
         return { status: 'paused', needs, step: step.id, ...(message ? { message } : {}) };
       }
       case 'finish': {
-        const value = renderValue(step.value ?? null, this.scope(state));
+        const value = scrubSecrets(
+          renderValue(step.value ?? null, this.scope(state)),
+          state.secrets,
+        );
         state.prev[step.id] = value;
         state.last_value_step = step.id;
         return { status: 'done', value };
@@ -491,7 +500,23 @@ export class FnRunner {
     const entry = state.def.vault?.[name];
     if (!entry) throw new StepError(`{vault.${name}} is not declared under vault`);
     if (!this.vault) throw new StepError('this bridge has no vault reader');
-    const item = renderTemplate(entry.item, this.scope(state), false);
+    let item: string;
+    let customName: string | undefined;
+    try {
+      item = renderTemplate(entry.item, this.scope(state), false);
+      if (entry.field === 'custom') {
+        if (typeof entry.name !== 'string' || !entry.name.trim()) {
+          throw new StepError(`vault.${name}.name is missing. Nothing was typed.`);
+        }
+        customName = renderTemplate(entry.name, this.scope(state), false);
+        if (!customName.trim()) {
+          throw new StepError(`vault.${name}.name has no value for this run. Nothing was typed.`);
+        }
+      }
+    } catch (err: any) {
+      if (err instanceof StepError) throw err;
+      throw new StepError(`${err?.message || String(err)}. Nothing was typed.`);
+    }
     const info = await this.driver.tabInfo(this.tab(state));
     if (!info.exists) throw new StepError('the function window was closed');
     state.url = info.url;
@@ -509,7 +534,10 @@ export class FnRunner {
             'Nothing was typed.',
         );
       }
-      const value = await this.vault.get(item, entry.field as VaultField);
+      const value =
+        entry.field === 'custom'
+          ? await this.vault.getCustom(item, customName as string)
+          : await this.vault.get(item, entry.field as VaultField);
       state.secrets.push(value);
       // Reading took seconds (bw); the page may have moved meanwhile.
       const now = await this.driver.tabInfo(this.tab(state));

@@ -144,6 +144,13 @@ export interface FnTarget {
   host?: string;
 }
 
+export interface VaultEntry {
+  item: string;
+  field: string;
+  /** Template string for the custom field name (required when field is 'custom', refused otherwise). */
+  name?: string;
+}
+
 export interface FnDefinition {
   name: string;
   description: string;
@@ -166,11 +173,12 @@ export interface FnDefinition {
   verify_hint?: string;
   notes?: string;
   /**
-   * Bitwarden values the function types (fn-vault.ts): name -> {item, field}.
+   * Bitwarden values the function types (fn-vault.ts): name -> {item, field}
+   * or {item, field: 'custom', name}.
    * Usable only as the whole `value` of a fill tool step: `"{vault.password}"`.
    * chrome_fn_save never saves a definition with this; a person commits it.
    */
-  vault?: Record<string, { item: string; field: string }>;
+  vault?: Record<string, VaultEntry>;
 }
 
 /** Tool steps whose `value` argument may be a vault value. */
@@ -975,17 +983,27 @@ export function validateDefinition(def: unknown): string[] {
     } else {
       for (const [key, entry] of Object.entries(d.vault)) {
         if (!IDENT.test(key)) errors.push(`vault.${key}: use lower_snake_case`);
-        if (entry && typeof entry === 'object')
-          unknownKeys(entry, ['item', 'field'], `vault.${key}`, errors);
-        if (!entry || typeof entry.item !== 'string' || !entry.item) {
+        const isObj = !!entry && typeof entry === 'object' && !Array.isArray(entry);
+        if (isObj) unknownKeys(entry, ['item', 'field', 'name'], `vault.${key}`, errors);
+        if (!isObj || typeof entry.item !== 'string' || !entry.item) {
           errors.push(
             `vault.${key}.item: the vault item id, usually a param template like "{bw_item}"`,
           );
         } else {
           checkRefs(entry.item, `vault.${key}.item`, params, none, errors);
         }
-        if (!['username', 'password', 'totp'].includes(entry?.field)) {
-          errors.push(`vault.${key}.field: username, password or totp`);
+        if (!isObj || !['username', 'password', 'totp', 'custom'].includes(entry.field)) {
+          errors.push(`vault.${key}.field: username, password, totp or custom`);
+        } else if (entry.field === 'custom') {
+          if (typeof entry.name !== 'string' || !entry.name.trim()) {
+            errors.push(
+              `vault.${key}.name: required when field is custom (a template string, e.g. "{prev.question}")`,
+            );
+          } else {
+            checkRefs(entry.name, `vault.${key}.name`, params, earlier, errors);
+          }
+        } else if (entry.name !== undefined) {
+          errors.push(`vault.${key}.name: only allowed when field is custom`);
         }
       }
     }
