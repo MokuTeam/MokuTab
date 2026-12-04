@@ -622,4 +622,16 @@ describe('getCustom', () => {
     // Exact Tier 1 match wins even though another field shares all its words.
     expect(await vault.getCustom(ITEM, 'City you grew up in?')).toBe('city-placeholder');
   });
+
+  test('picks NetSuite spouse-city paraphrase out of standard NetSuite security questions', async () => {
+    const vault = makeVault([
+      { name: 'What was your childhood nickname?', value: 'nick-placeholder', type: 0 },
+      { name: 'City you met spouse or significant other', value: 'met-city-placeholder', type: 0 },
+      { name: 'College you applied to but did not attend', value: 'college-placeholder', type: 1 },
+      { name: 'In what city or town was your first job', value: 'job-city-placeholder', type: 1 },
+    ]);
+    expect(
+      await vault.getCustom(ITEM, 'In what city did you meet your spouse/significant other?'),
+    ).toBe('met-city-placeholder');
+  });
 });
