@@ -9,10 +9,16 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) co
 ### Added
 
 - **`chrome_session_tabs`** ([#23](https://github.com/MokuTeam/MokuTab/issues/23)). `name` labels an MCP session (1 to 40 characters) and puts every tab it leases or opens into a Chrome tab group with that title, with a stable color per name; renaming retitles. `list` shows the session's tabs per profile. `close` releases every lease of the session and closes every tab it leased or opened, in all profiles, and reports closed and kept tabs with reasons. Another session's tabs, the user's tabs and adopted tabs (whose lease is only released) are never closed. A session without a name keeps today's behaviour. The extension gains the `tabGroups` permission: reload it after upgrading.
+- **Profile allowlist, session lock and session profile** ([#22](https://github.com/MokuTeam/MokuTab/issues/22)), all opt-in. `MOKUTAB_AGENT_PROFILES` (a comma list) refuses any call that would reach another Chrome profile with `ProfileNotAllowed`, before anything is sent: explicit `profile`, the session pin, the default, the stdio native-host fallback, `chrome_switch_profile`, `chrome_fn_run`, `chrome_watch_start`, Workato and NetSuite tools. `chrome_switch_profile` takes `lock: true`: a locked session refuses another profile with `ProfileLocked`. `MOKUTAB_SESSION_PROFILE` on a stdio server, or the `X-MokuTab-Session-Profile` header or `session_profile` query parameter on the HTTP endpoint, starts a session pinned and locked. With none of them set, behaviour is unchanged.
 
 ### Changed
 
 - The `chrome_lease_tab` description points to `chrome_session_tabs`, so `schema_revision` changes.
+- The `chrome_switch_profile` description and schema gain `lock`, so `schema_revision` changes.
+
+### Fixed
+
+- **`chrome_javascript` on another extension's page** ([#21](https://github.com/MokuTeam/MokuTab/issues/21)). A tab on a `chrome-extension://` page of another extension (a password manager prompt after a login step, say) ended in `cdp_error: Cannot access a chrome-extension:// URL of different extension`. The tool now runs nothing there and returns the error kind `foreign_extension_page`, so an agent can tell that a person has to finish the prompt, and a function step reports the kind in its error text. A function can also branch before the step with a `url` condition such as `^chrome-extension://`. The `netsuite.login` function itself lives in the user's function registry, not in this repository.
 
 ## bridge 2.6.1 · shared 2.6.1 (2026-12-04)
 

@@ -74,6 +74,42 @@ describe('server tests', () => {
     expect(response.headers['mcp-session-id']).toBeTruthy();
   });
 
+  test('POST /mcp pins and locks the session to the profile its header names', async () => {
+    const post = (sessionId: string | null, body: object, profile?: string) => {
+      let req = supertest(Server.getInstance().server)
+        .post('/mcp')
+        .set('Accept', 'application/json, text/event-stream')
+        .set('Content-Type', 'application/json');
+      if (sessionId) req = req.set('mcp-session-id', sessionId);
+      if (profile) req = req.set('x-mokutab-session-profile', profile);
+      return req.send(body);
+    };
+    const init = await post(
+      null,
+      {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2024-11-05',
+          capabilities: {},
+          clientInfo: { name: 't', version: '0' },
+        },
+      },
+      'agent',
+    ).expect(200);
+    const sessionId = init.headers['mcp-session-id'];
+    const listed = await post(sessionId, {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'chrome_list_profiles', arguments: {} },
+    }).expect(200);
+    const payload = JSON.parse(listed.body.result.content[0].text);
+    expect(payload.session_profile).toBe('agent');
+    expect(payload.session_locked).toBe(true);
+  });
+
   test('POST /mcp with an invalid session should return a JSON-RPC error', async () => {
     const response = await supertest(Server.getInstance().server)
       .post('/mcp')
