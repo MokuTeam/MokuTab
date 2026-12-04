@@ -88,6 +88,8 @@ A schema change takes effect after a rebuild, `chrome_reload_extension` (or a ma
 
 ## Releasing
 
+Contributors, and the agents working for them, only open pull requests. The MokuTab maintainer (GitHub `Eithery-rc`) reviews and merges them, bumps the versions, tags and releases. Nobody else merges into `master` or pushes a `v*` tag: a pushed `v*` tag publishes the npm packages and creates the GitHub release. The steps below are the maintainer's.
+
 1. Bump the versions (bridge, shared, extension) and move the `Unreleased` entries in `CHANGELOG.md` under a `## bridge X.Y.Z · shared A.B.C (date)` heading.
 2. Commit as `chore(release): ...` and publish the npm packages.
 3. Tag that commit with the extension version and push the tag: `git tag vX.Y.Z && git push origin vX.Y.Z`. The release workflow builds the extension, attests the zip and publishes the GitHub release, with the matching `CHANGELOG.md` section (the one whose heading starts with `## bridge X.Y.Z `) as its notes. It fails if the tag disagrees with the extension version.

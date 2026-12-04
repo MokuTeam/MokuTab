@@ -22,3 +22,7 @@ Outside CI both test configs cap the workers at 2: the default of one worker per
 - No AI attribution in commits or pull requests.
 - Test data and docs use placeholders: NetSuite account `1234567` or `1234567_SB1`, `user@example.com`, Chrome profile `work`. No real account ids, emails or company names.
 - No cookie value, token, password or TOTP code in a log line, a tool result, a test fixture or an error message.
+
+## Merging and releasing
+
+Only open pull requests: never merge into `master`, bump versions, push a `v*` tag or publish. The maintainer (`Eithery-rc`) does that, see [Releasing](CONTRIBUTING.md#releasing).
