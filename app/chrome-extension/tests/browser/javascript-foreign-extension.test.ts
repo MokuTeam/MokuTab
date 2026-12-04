@@ -17,6 +17,12 @@ vi.mock('@/utils/cdp-session-manager', () => ({
   },
 }));
 
+vi.mock('@/entrypoints/background/tools/browser/snapshot/element-actions', () => ({
+  resolveElement: async () => {
+    throw new Error(cdp.failWith || 'no such uid');
+  },
+}));
+
 import {
   isForeignExtensionUrl,
   javascriptTool,
@@ -35,7 +41,7 @@ describe('chrome_javascript on another extension page', () => {
   it('names the state and attaches nothing when the tab is on a foreign extension URL', async () => {
     chromeAny.tabs.get.mockImplementation(async (id: number) => ({
       id,
-      url: 'chrome-extension://otherextensionid/prompt.html?token=abc',
+      url: 'chrome-extension://otherextensionid/prompt.html?q=abc',
     }));
     const result = await javascriptTool.execute({ code: 'return 1', tabId: 7 });
     const payload = payloadOf(result);
@@ -54,6 +60,27 @@ describe('chrome_javascript on another extension page', () => {
     cdp.failWith = 'Cannot access a chrome-extension:// URL of different extension';
     const payload = payloadOf(await javascriptTool.execute({ code: 'return 1', tabId: 7 }));
     expect(payload.error.kind).toBe('foreign_extension_page');
+  });
+
+  it('maps the error raised while resolving snapshot uids', async () => {
+    chromeAny.tabs.get.mockImplementation(async (id: number) => ({
+      id,
+      url: 'https://example.com/',
+    }));
+    cdp.failWith = 'Cannot access a chrome-extension:// URL of different extension';
+    const payload = payloadOf(
+      await javascriptTool.execute({ code: 'return 1', tabId: 7, uids: [1] }),
+    );
+    expect(payload.error.kind).toBe('foreign_extension_page');
+  });
+
+  it('does not answer a job poll with the precheck', async () => {
+    chromeAny.tabs.get.mockImplementation(async (id: number) => ({
+      id,
+      url: 'chrome-extension://otherextensionid/prompt.html',
+    }));
+    const payload = payloadOf(await javascriptTool.execute({ job_id: 'nope', tabId: 7 }));
+    expect(payload.error?.kind).not.toBe('foreign_extension_page');
   });
 
   it('keeps cdp_error for any other CDP failure', async () => {

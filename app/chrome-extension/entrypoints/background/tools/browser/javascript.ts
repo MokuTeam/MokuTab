@@ -383,6 +383,7 @@ async function executeWithElements(
     elements = [];
     for (const uid of uids) elements.push(await resolveElement(tabId, Number(uid)));
   } catch (error) {
+    if (isForeignExtensionError(error)) return foreignExtensionFailure();
     const message = sanitizeText(error instanceof Error ? error.message : String(error)).text;
     return { ok: false, engine: 'cdp', error: { kind: 'runtime_error', message } };
   }
@@ -521,6 +522,10 @@ async function executeViaScripting(
       };
     }
 
+    if (isForeignExtensionError(error)) {
+      const failure = foreignExtensionFailure();
+      return { ...failure, engine: 'scripting' };
+    }
     const message = sanitizeText(error instanceof Error ? error.message : String(error)).text;
     return {
       ok: false,
@@ -1016,7 +1021,8 @@ class JavaScriptTool extends BaseBrowserToolExecutor {
 
       // Another extension's page cannot be debugged from here: answer with a
       // named state instead of the CDP error the attach would end in.
-      if (isForeignExtensionUrl(tab.url || tab.pendingUrl)) {
+      // A job poll is left alone: pollJob reports a job it lost track of.
+      if (!jobId && isForeignExtensionUrl(tab.url || tab.pendingUrl)) {
         return this.buildErrorResponse(
           tabId,
           foreignExtensionFailure(tab.url || tab.pendingUrl),
