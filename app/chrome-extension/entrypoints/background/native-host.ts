@@ -573,6 +573,7 @@ async function connectWebSocket(port: number): Promise<boolean> {
                       ? await groupAgentTabs(message.payload ?? {})
                       : await closeAgentTab(message.payload?.tabId, {
                           skipIfFocused: message.payload?.skip_if_focused === true,
+                          skipIfKept: message.payload?.skip_if_kept === true,
                         });
             payload = { status: 'success', data };
           } catch (error) {

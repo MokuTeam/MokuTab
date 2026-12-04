@@ -10,6 +10,14 @@
  * (promoteToOwnWindow), so own_window is an optimisation, not a requirement.
  */
 
+import {
+  matchesKeepPattern,
+  normalizeKeepPatterns,
+  type TabKeepReason,
+} from '@mokuhub/mokutab-shared';
+import { STORAGE_KEYS } from '@/common/constants';
+import { readTabKeepPatterns } from '@/common/tab-hygiene';
+
 const AGENT_WINDOW_KEY = 'agentWindowId';
 const DEFAULT_URL = 'about:blank';
 
@@ -121,6 +129,10 @@ export interface AgentTabInfo {
   last_accessed?: number;
   /** The wait ran out before the tab finished loading. */
   timed_out?: boolean;
+  /** Whether the user pinned this tab. */
+  pinned?: boolean;
+  /** Present when tab hygiene must never close this tab. */
+  keep?: TabKeepReason;
 }
 
 const MAX_TAB_WAIT_MS = 120_000;
@@ -159,12 +171,51 @@ async function describeTabWithFocus(
   // Chrome sets window.focused to false whenever another OS app is in the foreground,
   // so report last_accessed too to let the bridge tell whether the user visited it.
   const lastAccessed = (tab as { lastAccessed?: unknown }).lastAccessed;
+  const keep = await keepReason(tab);
   return {
     ...info,
+    pinned: Boolean(tab.pinned),
+    ...(keep ? { keep } : {}),
     active,
     window_focused: active ? await isWindowFocused(tab.windowId) : false,
     ...(typeof lastAccessed === 'number' ? { last_accessed: lastAccessed } : {}),
   };
+}
+
+// The keep list, read once and refreshed when the popup saves it, so a tab poll
+// costs no storage round trip.
+let keepPatterns: string[] | null = null;
+let keepListening = false;
+
+async function currentKeepPatterns(): Promise<string[]> {
+  if (!keepListening) {
+    keepListening = true;
+    try {
+      chrome.storage.onChanged.addListener((changes, area) => {
+        if (area === 'local' && STORAGE_KEYS.TAB_KEEP_PATTERNS in changes) {
+          keepPatterns = normalizeKeepPatterns(changes[STORAGE_KEYS.TAB_KEEP_PATTERNS]?.newValue);
+        }
+      });
+    } catch {
+      // No change events: read every time instead of caching.
+      keepListening = false;
+    }
+  }
+  if (keepListening && keepPatterns !== null) return keepPatterns;
+  const read = await readTabKeepPatterns(chrome.storage.local);
+  if (keepListening) keepPatterns = read;
+  return read;
+}
+
+/** Pinned tabs and tabs on the profile's keep list are never closed by tab hygiene. */
+async function keepReason(tab: chrome.tabs.Tab): Promise<TabKeepReason | undefined> {
+  if (tab.pinned) return 'pinned';
+  const patterns = await currentKeepPatterns();
+  if (patterns.length === 0) return undefined;
+  // During a navigation url is still the page being left: either one keeps the tab.
+  return matchesKeepPattern(tab.url, patterns) || matchesKeepPattern(tab.pendingUrl, patterns)
+    ? 'url_pattern'
+    : undefined;
 }
 
 async function getTabOrNull(tabId: number): Promise<chrome.tabs.Tab | null> {
@@ -288,16 +339,22 @@ export async function navigateAgentTab(args: {
  * Close a tab. `gone` says whether it is really gone afterwards: a page with a
  * leave-page prompt can outlive the call. With `skipIfFocused`, an active tab
  * in the focused window is left open and reported as `skipped: 'active_focused'`.
+ * With `skipIfKept`, a pinned tab or one on the keep list is left open and
+ * reported as `skipped: 'kept'`: checked here, right before the close, because
+ * the user may pin the tab after the bridge asked about it.
  */
 export async function closeAgentTab(
   tabId: unknown,
-  options?: { skipIfFocused?: boolean },
-): Promise<{ closed: boolean; gone: boolean; skipped?: 'active_focused' }> {
+  options?: { skipIfFocused?: boolean; skipIfKept?: boolean },
+): Promise<{ closed: boolean; gone: boolean; skipped?: 'active_focused' | 'kept' }> {
   if (typeof tabId !== 'number') throw new Error('tabId must be a number.');
-  if (options?.skipIfFocused === true) {
+  if (options?.skipIfFocused === true || options?.skipIfKept === true) {
     const tab = await getTabOrNull(tabId);
     if (!tab) return { closed: false, gone: true };
-    if (tab.active && (await isWindowFocused(tab.windowId))) {
+    if (options.skipIfKept === true && (await keepReason(tab))) {
+      return { closed: false, gone: false, skipped: 'kept' };
+    }
+    if (options.skipIfFocused === true && tab.active && (await isWindowFocused(tab.windowId))) {
       return { closed: false, gone: false, skipped: 'active_focused' };
     }
   }

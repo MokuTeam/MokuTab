@@ -571,7 +571,7 @@ export function formatPageReport(page: PageReport | null): string {
     const idleMinutes = getCachedTabIdleCloseMinutes();
     const hygieneHint =
       idleMinutes !== null
-        ? `tabs this session opened close after ${idleMinutes} min idle unless leased with chrome_lease_tab adopt_tab_id`
+        ? `tabs this session opened close after ${idleMinutes} min idle unless leased with chrome_lease_tab adopt_tab_id; pinned tabs and tabs matching the profile keep list are never closed`
         : 'lease one with chrome_lease_tab adopt_tab_id';
     parts.push(
       `opened tabs: ${page.new_tabs.map((t) => `${t.tabId} ${t.url}`).join(', ')} (${hygieneHint})`,
