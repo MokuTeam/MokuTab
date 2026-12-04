@@ -293,6 +293,18 @@
     "message": "Close idle agent tabs automatically",
     "description": "Accessible label for toggling idle agent tab auto-closing"
   },
+  "tabKeepLabel": {
+    "message": "Never close tabs matching",
+    "description": "Label for the per-profile list of URL patterns whose tabs idle auto-close never closes"
+  },
+  "tabKeepPlaceholder": {
+    "message": "mail.example.com/*",
+    "description": "Placeholder for the keep list textarea"
+  },
+  "tabKeepHint": {
+    "message": "One pattern per line, matched against the URL without https://. * matches anything. Pinned tabs are never closed.",
+    "description": "Helper text for the keep list"
+  },
   "tabIdleCloseHint": {
     "message": "After N minutes unused (5 to 1440). Off never closes tabs on its own.",
     "description": "Helper text for the idle agent tab auto-close setting"

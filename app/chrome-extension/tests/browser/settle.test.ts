@@ -73,7 +73,7 @@ describe('appendPageReport', () => {
     );
     expect(plain.opened_tab_ids).toEqual([900]);
     expect((plain.content[0] as any).text).toContain(
-      'tabs this session opened close after 30 min idle unless leased with chrome_lease_tab adopt_tab_id',
+      'tabs this session opened close after 30 min idle unless leased with chrome_lease_tab adopt_tab_id; pinned tabs and tabs matching the profile keep list are never closed',
     );
   });
 

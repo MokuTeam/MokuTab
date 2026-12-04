@@ -31,7 +31,7 @@ interface NavigateToolParams {
 
 function openedTabHygieneNote(idleMinutes: TabIdleCloseMinutes): string | undefined {
   if (idleMinutes === null) return undefined;
-  return `Tabs this session opened close after ${idleMinutes} min idle unless leased with chrome_lease_tab adopt_tab_id.`;
+  return `Tabs this session opened close after ${idleMinutes} min idle unless leased with chrome_lease_tab adopt_tab_id. Pinned tabs and tabs matching the profile keep list are never closed.`;
 }
 
 function mergeNotes(a?: string, b?: string): string | undefined {

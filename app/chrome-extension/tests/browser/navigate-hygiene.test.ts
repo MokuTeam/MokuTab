@@ -50,7 +50,7 @@ describe('navigate reporting for tab hygiene', () => {
       opened_new_tab: true,
     });
     expect(payload.note).toContain(
-      'close after 30 min idle unless leased with chrome_lease_tab adopt_tab_id',
+      'close after 30 min idle unless leased with chrome_lease_tab adopt_tab_id. Pinned tabs and tabs matching the profile keep list are never closed.',
     );
   });
 
@@ -72,7 +72,7 @@ describe('navigate reporting for tab hygiene', () => {
       tabs: [{ tabId: 402, url: 'https://example.com/win' }],
     });
     expect(payload.note).toContain(
-      'close after 30 min idle unless leased with chrome_lease_tab adopt_tab_id',
+      'close after 30 min idle unless leased with chrome_lease_tab adopt_tab_id. Pinned tabs and tabs matching the profile keep list are never closed.',
     );
   });
 

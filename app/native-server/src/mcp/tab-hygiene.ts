@@ -148,7 +148,9 @@ type AutoCloseOutcome = 'closed' | 'forget' | 'retry';
 
 /**
  * Safely close a tab for hygiene:
- * - `'forget'` when already gone, leased, or visited by the user after the agent
+ * - `'forget'` when already gone, leased, pinned or on the profile's keep list
+ *   (also when the close itself answers `skipped: 'kept'`), or visited by the
+ *   user after the agent
  * - `'retry'` when disconnected, errored/timed out, active+focused, or an older
  *   extension lacks `window_focused` on a tracked tab (re-queued with fresh `last_used`)
  * - `'closed'` when closed cleanly.
@@ -170,6 +172,9 @@ export async function safeAutoCloseTab(
     );
     if (info?.status !== 'success' || !info?.data) return 'retry';
     if (info.data.exists === false) return 'forget';
+    // Pinned tabs and the profile's keep list are never closed. An older
+    // extension sends neither field and keeps today's behaviour.
+    if (info.data.keep === 'pinned' || info.data.keep === 'url_pattern') return 'forget';
     // Chrome sets window.focused to false whenever another OS app is foreground;
     // last_accessed catches user visits to the tab even when Chrome is not focused.
     if (
@@ -188,10 +193,12 @@ export async function safeAutoCloseTab(
 
     const reply = await profileRegistry.sendRequest(
       profile,
-      { tabId, skip_if_focused: true },
+      { tabId, skip_if_focused: true, skip_if_kept: true },
       NativeMessageType.AGENT_TAB_CLOSE,
       15_000,
     );
+    // Pinned or matched between the info call and the close: stop tracking.
+    if (reply?.status === 'success' && reply?.data?.skipped === 'kept') return 'forget';
     if (reply?.status !== 'success' || reply?.data?.skipped === 'active_focused') {
       return 'retry';
     }

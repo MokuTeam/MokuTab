@@ -4,6 +4,12 @@ All notable changes to MokuTab, called WorkatoMCP before 2.0. Versions refer to 
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions. Dates are the commit dates of the corresponding release.
 
+## Unreleased
+
+### Added
+
+- **Pinned tabs and a keep list survive idle tab auto-close.** Tab hygiene (the idle timeout and the grace after a session closes) never closes a pinned tab, with no setting. A per-profile "Never close tabs matching" list in the popup, empty by default, keeps tabs whose URL matches a pattern: one per line, compared with the URL without its scheme, `*` matches any run of characters, the host part ignores case, `#` starts a comment line, at most 50 patterns of 200 characters. The extension decides (`AGENT_TAB_INFO` reports `pinned` and `keep`; `AGENT_TAB_CLOSE` takes `skip_if_kept` and re-checks right before closing), and the bridge stops tracking such a tab instead of closing or retrying it. Explicit closes (`chrome_close_tabs`, `chrome_release_tab` with `keep_tab: false`) are unchanged, and an older extension keeps today's behaviour.
+
 ## bridge 2.6.1 · shared 2.6.1 (2026-12-04)
 
 ### Added

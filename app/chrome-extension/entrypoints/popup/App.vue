@@ -129,12 +129,14 @@
         :port="nativeServerPort"
         :profile-name="profileName"
         :tab-idle-close-minutes="tabIdleCloseMinutes"
+        :tab-keep-patterns="tabKeepPatterns"
         :show-mcp-config="showMcpConfig"
         :mcp-config-json="mcpConfigJson"
         :copy-label="copyButtonText"
         @update-port="updatePort"
         @update-profile="updateProfileName"
         @update-tab-idle-close="updateTabIdleCloseMinutes"
+        @update-tab-keep="updateTabKeepPatterns"
         @copy-config="copyMcpConfig"
       />
     </main>
@@ -191,7 +193,9 @@ import { LINKS, NATIVE_HOST, STORAGE_KEYS } from '@/common/constants';
 import {
   DEFAULT_TAB_IDLE_CLOSE_MINUTES,
   readTabIdleCloseMinutes,
+  readTabKeepPatterns,
   writeTabIdleCloseMinutes,
+  writeTabKeepPatterns,
   type TabIdleCloseMinutes,
 } from '@/common/tab-hygiene';
 import { getMessage } from '@/utils/i18n';
@@ -218,6 +222,7 @@ const isConnecting = ref(false);
 const nativeServerPort = ref<number>(NATIVE_HOST.DEFAULT_PORT);
 const profileName = ref<string>('default');
 const tabIdleCloseMinutes = ref<TabIdleCloseMinutes>(DEFAULT_TAB_IDLE_CLOSE_MINUTES);
+const tabKeepPatterns = ref<string[]>([]);
 const settingsOpen = ref(false);
 
 const serverStatus = ref<{
@@ -627,6 +632,15 @@ const loadProfileNamePreference = async () => {
 
 const loadTabIdleClosePreference = async () => {
   tabIdleCloseMinutes.value = await readTabIdleCloseMinutes(chrome.storage.local);
+  tabKeepPatterns.value = await readTabKeepPatterns(chrome.storage.local);
+};
+
+const updateTabKeepPatterns = async (next: string[]) => {
+  try {
+    tabKeepPatterns.value = await writeTabKeepPatterns(chrome.storage.local, next);
+  } catch (error) {
+    console.error('Failed to save tab keep list:', error);
+  }
 };
 
 const updateTabIdleCloseMinutes = async (next: TabIdleCloseMinutes) => {

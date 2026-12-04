@@ -3,6 +3,7 @@ import {
   MAX_IDLE_CLOSE_MINUTES,
   MIN_IDLE_CLOSE_MINUTES,
   normalizeIdleCloseMinutes,
+  normalizeKeepPatterns,
   type IdleCloseMinutes,
   type TabHygieneSettingPayload,
 } from '@mokuhub/mokutab-shared';
@@ -70,6 +71,28 @@ export async function writeTabIdleCloseMinutes(
   const normalized = normalizeTabIdleCloseMinutes(value);
   await storage.set({ [STORAGE_KEYS.TAB_IDLE_CLOSE_MINUTES]: normalized });
   cachedIdleCloseMinutes = normalized;
+  return normalized;
+}
+
+/** Read this profile's keep list (URL patterns tab hygiene never closes; empty by default). */
+export async function readTabKeepPatterns(
+  storage: Pick<TabHygieneStorageArea, 'get'>,
+): Promise<string[]> {
+  try {
+    const result = await storage.get([STORAGE_KEYS.TAB_KEEP_PATTERNS]);
+    return normalizeKeepPatterns(result?.[STORAGE_KEYS.TAB_KEEP_PATTERNS]);
+  } catch {
+    return [];
+  }
+}
+
+/** Persist this profile's keep list (normalized: comments, blanks and over-limit lines dropped). */
+export async function writeTabKeepPatterns(
+  storage: Pick<TabHygieneStorageArea, 'set'>,
+  value: unknown,
+): Promise<string[]> {
+  const normalized = normalizeKeepPatterns(value);
+  await storage.set({ [STORAGE_KEYS.TAB_KEEP_PATTERNS]: normalized });
   return normalized;
 }
 

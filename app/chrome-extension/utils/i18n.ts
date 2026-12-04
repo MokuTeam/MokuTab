@@ -64,6 +64,10 @@ const fallbackMessages: Record<string, string> = {
   tabIdleCloseMinutesSuffix: 'min',
   tabIdleCloseOffLabel: 'Off',
   tabIdleCloseToggleLabel: 'Close idle agent tabs automatically',
+  tabKeepLabel: 'Never close tabs matching',
+  tabKeepPlaceholder: 'mail.example.com/*',
+  tabKeepHint:
+    'One pattern per line, matched against the URL without https://. * matches anything. Pinned tabs are never closed.',
   tabIdleCloseHint: 'After N minutes unused (5 to 1440). Off never closes tabs on its own.',
   guideLinkLabel: 'Guide',
   guideLinkTitle: 'View installation guide',

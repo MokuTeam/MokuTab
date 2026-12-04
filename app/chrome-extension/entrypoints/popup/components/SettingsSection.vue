@@ -104,6 +104,19 @@
           </div>
         </div>
         <p class="hygiene-hint">{{ getMessage('tabIdleCloseHint') }}</p>
+        <label for="tab-keep-patterns" class="field-label keep-label">{{
+          getMessage('tabKeepLabel')
+        }}</label>
+        <textarea
+          id="tab-keep-patterns"
+          class="field-input mono keep-input"
+          rows="3"
+          spellcheck="false"
+          :placeholder="getMessage('tabKeepPlaceholder')"
+          :value="keepPatternsText"
+          @change="onKeepPatternsChange($event)"
+        ></textarea>
+        <p class="hygiene-hint">{{ getMessage('tabKeepHint') }}</p>
       </div>
 
       <div v-if="showMcpConfig" class="mcp-block">
@@ -150,7 +163,7 @@
  * Author: Roman Chikalenko
  * Version: 1.0.0
  */
-import { ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { getMessage } from '@/utils/i18n';
 import {
   DEFAULT_TAB_IDLE_CLOSE_MINUTES,
@@ -158,12 +171,14 @@ import {
   MIN_TAB_IDLE_CLOSE_MINUTES,
   normalizeTabIdleCloseMinutes,
 } from '@/common/tab-hygiene';
+import { normalizeKeepPatterns } from '@mokuhub/mokutab-shared';
 
 const props = defineProps<{
   open: boolean;
   port: number;
   profileName: string;
   tabIdleCloseMinutes: number | null;
+  tabKeepPatterns: string[];
   showMcpConfig: boolean;
   mcpConfigJson: string;
   copyLabel: string;
@@ -174,6 +189,7 @@ const emit = defineEmits<{
   'update-port': [event: Event];
   'update-profile': [event: Event];
   'update-tab-idle-close': [value: number | null];
+  'update-tab-keep': [value: string[]];
   'copy-config': [];
 }>();
 
@@ -196,6 +212,16 @@ const toggleIdleClose = () => {
     lastNumericIdleMinutes.value = props.tabIdleCloseMinutes;
     emit('update-tab-idle-close', null);
   }
+};
+
+const keepPatternsText = computed(() => props.tabKeepPatterns.join('\n'));
+
+const onKeepPatternsChange = (event: Event) => {
+  const target = event.target as HTMLTextAreaElement;
+  const normalized = normalizeKeepPatterns(target.value);
+  // Show what was kept: comments, blanks and over-limit lines are dropped on save.
+  target.value = normalized.join('\n');
+  emit('update-tab-keep', normalized);
 };
 
 const onIdleMinutesChange = (event: Event) => {
@@ -448,6 +474,16 @@ const onIdleMinutesChange = (event: Event) => {
 .hygiene-off {
   font-size: 11px;
   color: var(--label-2);
+}
+
+.keep-label {
+  margin-top: 8px;
+}
+
+.keep-input {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
 }
 
 .hygiene-hint {

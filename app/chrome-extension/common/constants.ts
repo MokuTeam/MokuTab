@@ -187,6 +187,8 @@ export const STORAGE_KEYS = {
   NS_TRANSPARENT: 'nsTransparent',
   /** Idle minutes before closing agent-opened tabs in this profile (5 to 1440, or null for Off). */
   TAB_IDLE_CLOSE_MINUTES: 'tabIdleCloseMinutes',
+  /** URL patterns (one per entry) whose tabs tab hygiene never closes in this profile. */
+  TAB_KEEP_PATTERNS: 'tabKeepPatterns',
   /** Random id held in chrome.storage.session, cleared on browser restart. */
   BROWSER_RUN_ID: 'browserRunId',
 } as const;

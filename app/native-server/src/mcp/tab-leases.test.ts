@@ -536,7 +536,7 @@ describe('tab hygiene', () => {
                 type: 'text',
                 text:
                   'Clicked uid=1\n' +
-                  'page: https://a.example; opened tabs: 302 https://popup2.example (tabs this session opened close after 30 min idle unless leased with chrome_lease_tab adopt_tab_id)',
+                  'page: https://a.example; opened tabs: 302 https://popup2.example (tabs this session opened close after 30 min idle unless leased with chrome_lease_tab adopt_tab_id; pinned tabs and tabs matching the profile keep list are never closed)',
               },
             ],
           };
