@@ -308,5 +308,17 @@
   "tabIdleCloseHint": {
     "message": "After N minutes unused (5 to 1440). Off never closes tabs on its own.",
     "description": "Helper text for the idle agent tab auto-close setting"
+  },
+  "ownerTabDone": {
+    "message": "Done",
+    "description": "Button on the banner of a tab an agent prepared for you: marks it done and hides the banner"
+  },
+  "ownerTabHide": {
+    "message": "Hide",
+    "description": "Button that collapses the banner of an owner tab"
+  },
+  "ownerTabShow": {
+    "message": "Show",
+    "description": "Button that expands a collapsed owner tab banner"
   }
 }

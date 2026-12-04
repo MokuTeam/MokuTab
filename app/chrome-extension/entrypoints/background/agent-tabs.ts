@@ -368,3 +368,99 @@ export async function closeAgentTab(
   }
   return { closed, gone: (await getTabOrNull(tabId)) === null };
 }
+
+// ---------------------------------------------------------------------------
+// Tab groups (chrome_session_tabs)
+// ---------------------------------------------------------------------------
+
+const GROUP_COLORS = [
+  'grey',
+  'blue',
+  'red',
+  'yellow',
+  'green',
+  'pink',
+  'purple',
+  'cyan',
+  'orange',
+] as const;
+
+/** The same name always gets the same color. */
+export function groupColorFor(title: string): (typeof GROUP_COLORS)[number] {
+  let hash = 0;
+  for (let i = 0; i < title.length; i++) hash = (hash * 31 + title.charCodeAt(i)) >>> 0;
+  return GROUP_COLORS[hash % GROUP_COLORS.length];
+}
+
+async function isNormalWindow(windowId: number): Promise<boolean> {
+  try {
+    return (await chrome.windows.get(windowId)).type === 'normal';
+  } catch {
+    // Unknown: let the grouping call decide.
+    return true;
+  }
+}
+
+export interface GroupAgentTabsResult {
+  grouped: number[];
+  skipped: Array<{ tabId: number; reason: string }>;
+}
+
+/**
+ * Put the given tabs into a tab group titled `title`, one group per window: the
+ * window's existing group with that title when there is one. Only the tabs
+ * named are touched, so another session's tabs never move. A tab that is
+ * already in a group of another title is moved: that is how a renamed session
+ * retitles its tabs (Chrome drops the old group once it is empty).
+ */
+export async function groupAgentTabs(args: {
+  tabIds?: unknown;
+  title?: unknown;
+}): Promise<GroupAgentTabsResult> {
+  const title = typeof args?.title === 'string' ? args.title.trim() : '';
+  if (title === '') throw new Error('title must be a non-empty string.');
+  if (!Array.isArray(args?.tabIds) || args.tabIds.some((id) => typeof id !== 'number')) {
+    throw new Error('tabIds must be an array of numbers.');
+  }
+  const result: GroupAgentTabsResult = { grouped: [], skipped: [] };
+  const byWindow = new Map<number, number[]>();
+  for (const tabId of args.tabIds as number[]) {
+    const tab = await getTabOrNull(tabId);
+    if (!tab) {
+      result.skipped.push({ tabId, reason: 'tab is gone' });
+      continue;
+    }
+    // A pinned tab would be unpinned by grouping it, and only normal windows hold groups.
+    if (tab.pinned) {
+      result.skipped.push({ tabId, reason: 'tab is pinned' });
+      continue;
+    }
+    if (!(await isNormalWindow(tab.windowId))) {
+      result.skipped.push({ tabId, reason: 'tab is not in a normal window' });
+      continue;
+    }
+    const list = byWindow.get(tab.windowId) ?? [];
+    list.push(tabId);
+    byWindow.set(tab.windowId, list);
+  }
+  for (const [windowId, tabIds] of byWindow) {
+    try {
+      // query() treats title as a pattern: keep exact matches only.
+      const existing = (await chrome.tabGroups.query({ windowId, title })).filter(
+        (group) => group.title === title,
+      );
+      const groupId = existing[0]?.id;
+      if (typeof groupId === 'number') {
+        await chrome.tabs.group({ tabIds, groupId });
+      } else {
+        const created = await chrome.tabs.group({ tabIds, createProperties: { windowId } });
+        await chrome.tabGroups.update(created, { title, color: groupColorFor(title) });
+      }
+      result.grouped.push(...tabIds);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      for (const tabId of tabIds) result.skipped.push({ tabId, reason });
+    }
+  }
+  return result;
+}

@@ -57,7 +57,7 @@ On top of the core, **modules** add tool families for one product. Workato is th
 What the core is built around:
 
 - **Your own session.** One bridge serves every Chrome profile on the machine. `chrome_switch_profile` routes a session to a profile and pins a tab.
-- **Parallel agents.** Each agent leases its own tab and passes the lease on every call, so several agents share one MCP server without stepping on each other's tabs.
+- **Parallel agents.** Each agent leases its own tab and passes the lease on every call, so several agents share one MCP server without stepping on each other's tabs. `chrome_session_tabs` names a session's tabs and closes them all; `chrome_owner_tabs` opens pages for you to look at, each with a note banner, that outlive the agent.
 - **Actions that report what they did.** Clicks, fills and navigations wait for the page to settle and report the URL it landed on, a dialog it opened, and the tabs it opened.
 - **Saved browser functions.** A flow written once (open a page, wait, run JS, check, commit) is saved as a versioned YAML file in a private git registry and run by name. Logins can type values from your Bitwarden vault without any model seeing them.
 - **Watches.** An agent waits on a CLI that long-polls the bridge until a page changes, so a quiet page costs no tokens.

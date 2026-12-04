@@ -8,6 +8,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { v4 as uuidv4 } from 'uuid';
 import { readEnv } from '../env';
+import { assertProfileAllowed } from './profile-policy';
 
 /** Pins the default profile; beats default-profile.json and chrome_switch_profile. */
 export const DEFAULT_PROFILE_ENV = 'MOKUTAB_DEFAULT_PROFILE';
@@ -424,6 +425,13 @@ export class ProfileRegistry {
     timeoutMs: number = this.defaultTimeoutMs,
   ): Promise<any> {
     return new Promise((resolve, reject) => {
+      // The last line of the agent profile allowlist: nothing reaches a
+      // profile outside it, whichever path asked.
+      try {
+        assertProfileAllowed(profileName);
+      } catch (err) {
+        return reject(err);
+      }
       const socket = this.connections.get(profileName);
       if (!socket) {
         return reject(new Error(`Profile "${profileName}" is not connected`));

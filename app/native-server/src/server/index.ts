@@ -22,6 +22,7 @@ import { randomUUID } from 'node:crypto';
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import { createMcpServer } from '../mcp/mcp-server';
 import { profileRegistry } from './profile-registry';
+import { requestedSessionProfile } from './profile-policy';
 import { markMcpActivity } from '../update-checker';
 import { watchManager } from '../mcp/watch-instance';
 import { parseWaitQuery } from '../mcp/browser-watch';
@@ -282,7 +283,7 @@ export class Server {
 
   private setupMcpRoutes(): void {
     // SSE endpoint
-    this.fastify.get('/sse', async (_, reply) => {
+    this.fastify.get('/sse', async (req, reply) => {
       reply.hijack();
       try {
         const transport = new SSEServerTransport('/messages', reply.raw);
@@ -292,7 +293,7 @@ export class Server {
           this.transportsMap.delete(transport.sessionId);
         });
 
-        const server = createMcpServer();
+        const server = createMcpServer({ sessionProfile: requestedSessionProfile(req) });
         await server.connect(transport);
       } catch (error) {
         if (!reply.raw.writableEnded) {
@@ -348,7 +349,9 @@ export class Server {
             this.transportsMap.delete(transport.sessionId);
           }
         };
-        await createMcpServer().connect(transport);
+        await createMcpServer({ sessionProfile: requestedSessionProfile(request) }).connect(
+          transport,
+        );
       } else {
         const hasStaleSession = Boolean(sessionId);
         sendJsonRpcError(

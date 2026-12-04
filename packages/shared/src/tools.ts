@@ -51,6 +51,8 @@ export const CORE_TOOL_NAMES = {
     SEARCH_PAGE: 'chrome_search_page',
     FIND_ELEMENTS: 'chrome_find_elements',
     RELEASE_TAB: 'chrome_release_tab',
+    SESSION_TABS: 'chrome_session_tabs',
+    OWNER_TABS: 'chrome_owner_tabs',
     WATCH_START: 'chrome_watch_start',
     WATCH_STOP: 'chrome_watch_stop',
     WATCH_LIST: 'chrome_watch_list',
@@ -630,7 +632,7 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
   {
     name: CORE_TOOL_NAMES.BROWSER.LEASE_TAB,
     description:
-      "Get a tab of your own for parallel work: several agents sharing one Chrome profile (in one MCP session or in several) must each lease a tab and pass the returned `lease` on every browser call, instead of relying on the active tab. Opens the tab in a separate, unfocused agents window. Screenshots that need a visible tab move a hidden agents-window tab to a window of its own by themselves; own_window:true (that window up front) is still the choice for chrome_computer mouse/keyboard input, which a hidden tab drops. The bridge turns `lease` into the right profile and tabId, never activates or focuses the tab, and while this MCP session holds any lease it REFUSES tab-targeting calls that carry neither `lease` nor tabId. A leased tab is off limits to every other MCP session of this bridge: a call that names it without the lease is refused (TabLeased), and a Workato call that names no tab never picks it. Whoever passes the lease uses the tab. Calls that drive a page run one at a time per tab; read-only Workato calls overlap. Leases end with chrome_release_tab, when the tab is closed, after the profile's idle timeout (default 30 minutes, set in the extension popup), or shortly after the MCP session closes. Returns {lease, tabId, windowId, profile}.",
+      "Get a tab of your own for parallel work: several agents sharing one Chrome profile (in one MCP session or in several) must each lease a tab and pass the returned `lease` on every browser call, instead of relying on the active tab. Opens the tab in a separate, unfocused agents window. Screenshots that need a visible tab move a hidden agents-window tab to a window of its own by themselves; own_window:true (that window up front) is still the choice for chrome_computer mouse/keyboard input, which a hidden tab drops. The bridge turns `lease` into the right profile and tabId, never activates or focuses the tab, and while this MCP session holds any lease it REFUSES tab-targeting calls that carry neither `lease` nor tabId. A leased tab is off limits to every other MCP session of this bridge: a call that names it without the lease is refused (TabLeased), and a Workato call that names no tab never picks it. Whoever passes the lease uses the tab. Calls that drive a page run one at a time per tab; read-only Workato calls overlap. Leases end with chrome_release_tab, when the tab is closed, after the profile's idle timeout (default 30 minutes, set in the extension popup), or shortly after the MCP session closes. Returns {lease, tabId, windowId, profile}. To name this session's tabs (a Chrome tab group) or close all of them at once, use chrome_session_tabs. For pages the human owner should look at, use chrome_owner_tabs instead: those tabs outlive the session.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -648,6 +650,81 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
         },
       },
       required: [],
+    },
+  },
+  {
+    name: CORE_TOOL_NAMES.BROWSER.SESSION_TABS,
+    description:
+      "Name this MCP session's tabs and close them all in one call. action:'name' (name: 1 to 40 chars, e.g. 'acme/invoice-check') puts every tab this session leases or opens, now and later, into a Chrome tab group with that title in the tab's window; renaming retitles them. A session without a name gets no group. action:'list' shows this session's tabs per profile (tabId, url, title, lease, group_title). action:'close' releases every lease of this session and closes every tab it leased or opened, in all profiles: never another session's tab, never a tab the user opened, and an adopted tab (chrome_lease_tab adopt_tab_id) stays open once its lease is released. Returns {closed, kept} with a reason for each kept tab.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['name', 'list', 'close'],
+          description:
+            'name: label the session and group its tabs. list: show them. close: release and close them all.',
+        },
+        name: {
+          type: 'string',
+          description: 'For action:name: 1 to 40 characters, e.g. acme/invoice-check.',
+        },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: CORE_TOOL_NAMES.BROWSER.OWNER_TABS,
+    description:
+      "Prepare pages for the human owner to look at (\"check these three records\"). Use this, not chrome_lease_tab, when the tabs are for the owner rather than for your own work: owner tabs belong to no session, so tab hygiene, lease cleanup and the end of your session never close them. Only action:'close' or the user does. open {set, tabs:[{url, note?, highlight?}], focus?} opens up to 20 tabs in one new window (unfocused unless focus:true), in a Chrome tab group titled with the set name (1 to 40 chars, e.g. 'acme/invoice-check'); opening an existing set adds to it. add {set, tabs} adds to the set's window (a new one when it is gone). note {set, tab_id, note?, highlight?} changes a tab's banner. list {set?} returns the live sets with notes and whether the owner marked each tab done. close {set} closes the set's tabs that are still open. Each tab shows a small banner at the top with the set name and your note (plain text, up to 500 chars) and a Done button, again after a reload; highlight is a CSS selector whose matches (up to 20) get an outline. Where nothing can be injected (chrome://, the Web Store) the tab still opens and its entry says banner:false. The sets are kept in the profile and survive restarts; after a browser restart tab ids change and list shows only what is live. Returns {set, window_id, tabs:[{tab_id, url, banner}]}.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['open', 'add', 'note', 'list', 'close'],
+          description:
+            'open and add put tabs in a set; note edits a banner; list shows sets; close closes a set.',
+        },
+        set: {
+          type: 'string',
+          description: 'Set name, 1 to 40 characters. Required except for list.',
+        },
+        tabs: {
+          type: 'array',
+          maxItems: 20,
+          description: 'For open and add: the tabs to open, at most 20.',
+          items: {
+            type: 'object',
+            properties: {
+              url: { type: 'string', description: 'Full URL to open.' },
+              note: {
+                type: 'string',
+                description: 'What the owner should check. Plain text, up to 500 chars.',
+              },
+              highlight: {
+                type: 'string',
+                description: 'CSS selector: matching elements (up to 20) get an outline.',
+              },
+            },
+            required: ['url'],
+          },
+        },
+        tab_id: { type: 'number', description: 'For note: the tab id from open, add or list.' },
+        note: {
+          type: 'string',
+          description: 'For note: the new banner text; an empty string removes it.',
+        },
+        highlight: {
+          type: 'string',
+          description: 'For note: the new CSS selector; an empty string removes the outline.',
+        },
+        focus: {
+          type: 'boolean',
+          description: 'For open and add: bring the window to the front. Default false.',
+        },
+      },
+      required: ['action'],
     },
   },
   {
@@ -2144,7 +2221,8 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
       'specific Workato tab id so browser focus changes do not retarget the session. ' +
       'With a tabId the bridge also pins that tab workspace/environment and returns it: later ' +
       'writes are refused when the tab moved to another workspace, and a pinned session never ' +
-      'falls back to another profile or transport.',
+      'falls back to another profile or transport. lock:true also refuses any later call naming ' +
+      'another profile for the rest of the MCP session.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2157,6 +2235,12 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
           type: 'number',
           description:
             'Optional Workato tab id to pin for this MCP session. Get it from get_windows_and_tabs.',
+        },
+        lock: {
+          type: 'boolean',
+          description:
+            'Lock the session to this profile: a call naming another profile (ProfileLocked) and a ' +
+            'later switch to another profile are refused. Lasts as long as the MCP session.',
         },
       },
       required: ['profile'],

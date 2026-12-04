@@ -50,6 +50,8 @@ export default defineConfig({
     permissions: [
       'nativeMessaging',
       'tabs',
+      // chrome_session_tabs: agent tabs grouped under the session's name.
+      'tabGroups',
       'activeTab',
       'scripting',
       'downloads',

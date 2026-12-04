@@ -11,6 +11,8 @@ const liveServers = new Set<Server>();
 export interface McpServerOptions {
   modules?: readonly BridgeModule[];
   switch?: ModuleSwitch;
+  /** Pin and lock the session to this profile from its first call. */
+  sessionProfile?: string;
 }
 
 /**
@@ -43,7 +45,7 @@ export const createMcpServer = (options: McpServerOptions = {}): Server => {
     },
   );
 
-  setupTools(server, { modules, switch: switches });
+  setupTools(server, { modules, switch: switches, sessionProfile: options.sessionProfile });
   // Registered once the client finished initializing: before that there is
   // no session to tell, and a transport that never initializes (a failed
   // handshake) would otherwise stay in the set for good.
