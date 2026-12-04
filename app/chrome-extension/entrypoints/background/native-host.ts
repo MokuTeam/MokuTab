@@ -12,7 +12,13 @@ import { NATIVE_HOST, STORAGE_KEYS, ERROR_MESSAGES, SUCCESS_MESSAGES } from '@/c
 import { handleCallTool } from './tools';
 import { acquireKeepalive } from './keepalive-manager';
 import { getExtensionBuildInfo, scheduleExtensionReload } from './dev-reload';
-import { agentTabInfo, closeAgentTab, navigateAgentTab, openAgentTab } from './agent-tabs';
+import {
+  agentTabInfo,
+  closeAgentTab,
+  groupAgentTabs,
+  navigateAgentTab,
+  openAgentTab,
+} from './agent-tabs';
 import { runWatchProbe } from './watch-probe';
 import { applyBridgeModulesState, clearModuleStates, moduleExplicitlyOn } from './extension-module';
 import { answerModuleBridgeRequest, findModuleBridgeRequest } from './module-bridge-requests';
@@ -550,7 +556,8 @@ async function connectWebSocket(port: number): Promise<boolean> {
           (message.type === NativeMessageType.AGENT_TAB_OPEN ||
             message.type === NativeMessageType.AGENT_TAB_CLOSE ||
             message.type === NativeMessageType.AGENT_TAB_INFO ||
-            message.type === NativeMessageType.AGENT_TAB_NAVIGATE) &&
+            message.type === NativeMessageType.AGENT_TAB_NAVIGATE ||
+            message.type === NativeMessageType.AGENT_TAB_GROUP) &&
           message.requestId
         ) {
           let payload: Record<string, unknown>;
@@ -562,9 +569,11 @@ async function connectWebSocket(port: number): Promise<boolean> {
                   ? await agentTabInfo(message.payload ?? {})
                   : message.type === NativeMessageType.AGENT_TAB_NAVIGATE
                     ? await navigateAgentTab(message.payload ?? {})
-                    : await closeAgentTab(message.payload?.tabId, {
-                        skipIfFocused: message.payload?.skip_if_focused === true,
-                      });
+                    : message.type === NativeMessageType.AGENT_TAB_GROUP
+                      ? await groupAgentTabs(message.payload ?? {})
+                      : await closeAgentTab(message.payload?.tabId, {
+                          skipIfFocused: message.payload?.skip_if_focused === true,
+                        });
             payload = { status: 'success', data };
           } catch (error) {
             payload = {

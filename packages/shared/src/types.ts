@@ -22,6 +22,8 @@ export enum NativeMessageType {
   // Bridge -> extension: tabs for chrome_lease_tab / chrome_release_tab
   AGENT_TAB_OPEN = 'agent_tab_open',
   AGENT_TAB_CLOSE = 'agent_tab_close',
+  // Bridge -> extension: put tabs into a named Chrome tab group (chrome_session_tabs)
+  AGENT_TAB_GROUP = 'agent_tab_group',
   // Extension -> bridge: per-profile idle tab auto-close setting (minutes, or
   // null for Off). Sent on connect and whenever the user changes it in the popup.
   TAB_HYGIENE_SET = 'tab_hygiene_set',
