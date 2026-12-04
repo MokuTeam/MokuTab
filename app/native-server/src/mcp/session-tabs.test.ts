@@ -16,6 +16,10 @@ interface Opts {
   /** Tabs the user visited after the agent last used them. */
   visited?: Set<number>;
   failGroup?: boolean;
+  /** Group requests answer success but skip every tab (no tabGroups permission). */
+  skipGroup?: boolean;
+  /** Closing a tab fails (profile unreachable). */
+  failClose?: boolean;
 }
 
 function mockExtension(opts: Opts = {}) {
@@ -32,6 +36,15 @@ function mockExtension(opts: Opts = {}) {
         return { status: 'success', data: { tabId, windowId: 5 } };
       }
       if (type === NativeMessageType.AGENT_TAB_GROUP) {
+        if (opts.skipGroup) {
+          return {
+            status: 'success',
+            data: {
+              grouped: [],
+              skipped: payload.tabIds.map((tabId: number) => ({ tabId, reason: 'x' })),
+            },
+          };
+        }
         return opts.failGroup
           ? { status: 'error', error: 'no tabGroups permission' }
           : { status: 'success', data: { grouped: payload.tabIds, skipped: [] } };
@@ -49,6 +62,9 @@ function mockExtension(opts: Opts = {}) {
               : {}),
           },
         };
+      }
+      if (type === NativeMessageType.AGENT_TAB_CLOSE && opts.failClose) {
+        return { status: 'error', error: 'profile unreachable' };
       }
       if (type === NativeMessageType.AGENT_TAB_CLOSE) {
         open.delete(payload.tabId);
@@ -167,6 +183,41 @@ describe('chrome_session_tabs', () => {
     );
     expect(named.not_grouped).toHaveLength(1);
     expect(named.grouped).toEqual([]);
+  });
+
+  test('tabs the extension skipped are reported, and an adopted tab is never grouped', async () => {
+    const sendRequest = mockExtension({ skipGroup: true });
+    const router = createToolRouter();
+    await router.handleToolCall('chrome_lease_tab', { adopt_tab_id: 55 });
+    await router.handleToolCall('chrome_lease_tab', {});
+    const named = parse(
+      await router.handleToolCall('chrome_session_tabs', { action: 'name', name: 'acme' }),
+    );
+    expect(named.grouped).toEqual([]);
+    expect(named.not_grouped).toEqual([{ profile: 'work', tab_ids: [100] }]);
+    expect(groupCalls(sendRequest).flatMap((c: any) => c.tabIds)).not.toContain(55);
+    const listed = parse(await router.handleToolCall('chrome_session_tabs', { action: 'list' }));
+    expect(listed.profiles.work.find((t: any) => t.tabId === 55).group_title).toBeNull();
+  });
+
+  test("a tab that could not be closed stays the session's, for the sweep to retry", async () => {
+    mockExtension({ failClose: true });
+    const router = createToolRouter();
+    const leased = parse(await router.handleToolCall('chrome_lease_tab', {}));
+    const result = parse(await router.handleToolCall('chrome_session_tabs', { action: 'close' }));
+    expect(result.closed).toEqual([]);
+    expect(result.kept[0]).toMatchObject({ tabId: leased.tabId });
+    expect(bridgeLeases.get(leased.lease)).toBeDefined();
+  });
+
+  test('a tracked tab that stays open stays tracked', async () => {
+    mockExtension({ visited: new Set() });
+    const router = createToolRouter();
+    await router.handleToolCall('chrome_navigate', { url: 'https://example.com', newWindow: true });
+    jest.spyOn(profileRegistry, 'getConnectedProfiles').mockReturnValue(['agent']);
+    const result = parse(await router.handleToolCall('chrome_session_tabs', { action: 'close' }));
+    expect(result.kept).toHaveLength(1);
+    expect(bridgeTrackedTabs.has('work', 100)).toBe(true);
   });
 
   test('refuses a bad name and a bad action', async () => {

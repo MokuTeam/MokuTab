@@ -335,6 +335,15 @@ export function groupColorFor(title: string): (typeof GROUP_COLORS)[number] {
   return GROUP_COLORS[hash % GROUP_COLORS.length];
 }
 
+async function isNormalWindow(windowId: number): Promise<boolean> {
+  try {
+    return (await chrome.windows.get(windowId)).type === 'normal';
+  } catch {
+    // Unknown: let the grouping call decide.
+    return true;
+  }
+}
+
 export interface GroupAgentTabsResult {
   grouped: number[];
   skipped: Array<{ tabId: number; reason: string }>;
@@ -364,13 +373,25 @@ export async function groupAgentTabs(args: {
       result.skipped.push({ tabId, reason: 'tab is gone' });
       continue;
     }
+    // A pinned tab would be unpinned by grouping it, and only normal windows hold groups.
+    if (tab.pinned) {
+      result.skipped.push({ tabId, reason: 'tab is pinned' });
+      continue;
+    }
+    if (!(await isNormalWindow(tab.windowId))) {
+      result.skipped.push({ tabId, reason: 'tab is not in a normal window' });
+      continue;
+    }
     const list = byWindow.get(tab.windowId) ?? [];
     list.push(tabId);
     byWindow.set(tab.windowId, list);
   }
   for (const [windowId, tabIds] of byWindow) {
     try {
-      const existing = await chrome.tabGroups.query({ windowId, title });
+      // query() treats title as a pattern: keep exact matches only.
+      const existing = (await chrome.tabGroups.query({ windowId, title })).filter(
+        (group) => group.title === title,
+      );
       const groupId = existing[0]?.id;
       if (typeof groupId === 'number') {
         await chrome.tabs.group({ tabIds, groupId });

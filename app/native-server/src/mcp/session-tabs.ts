@@ -12,7 +12,6 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { CORE_TOOL_NAMES, NativeMessageType } from '@mokuhub/mokutab-shared';
 import type { LeaseTable, TabLease, TrackedTab, TrackedTabTable } from './tab-leases';
 
-export const SESSION_TABS_TOOL = CORE_TOOL_NAMES.BROWSER.SESSION_TABS;
 export const MAX_SESSION_NAME_CHARS = 40;
 
 type Outcome = 'closed' | 'forget' | 'retry';
@@ -59,7 +58,8 @@ export class SessionTabs {
         NativeMessageType.AGENT_TAB_GROUP,
         15_000,
       );
-      return reply?.status === 'success';
+      const skipped = reply?.data?.skipped;
+      return reply?.status === 'success' && !(Array.isArray(skipped) && skipped.length > 0);
     } catch {
       // An older extension, or one that lost the permission: the tabs stay ungrouped.
       return false;
@@ -111,7 +111,9 @@ export class SessionTabs {
     const grouped: Array<{ profile: string; tab_ids: number[] }> = [];
     const failed: Array<{ profile: string; tab_ids: number[] }> = [];
     for (const [profile, entries] of this.byProfile()) {
-      const tabIds = entries.map((e) => e.tabId);
+      // An adopted tab may be the user's: it is never moved into a group.
+      const tabIds = entries.filter((e) => !e.lease?.adopted).map((e) => e.tabId);
+      if (tabIds.length === 0) continue;
       ((await this.group(profile, tabIds)) ? grouped : failed).push({ profile, tab_ids: tabIds });
     }
     return result({
@@ -137,7 +139,7 @@ export class SessionTabs {
         title: info.get(tabId)?.title ?? null,
         ...(lease ? { lease: lease.lease } : {}),
         ...(lease?.adopted ? { adopted: true } : {}),
-        group_title: this.title,
+        group_title: lease?.adopted ? null : this.title,
       }));
     }
     return result({ name: this.title, profiles });
@@ -181,8 +183,13 @@ export class SessionTabs {
       }
       tasks.push(
         this.deps.closeLeaseTab(lease).then((error) => {
-          if (error === null) closed.push({ profile, tabId, reason: 'leased by this session' });
-          else kept.push({ profile, tabId, reason: `could not close: ${error}` });
+          if (error === null) {
+            closed.push({ profile, tabId, reason: 'leased by this session' });
+            return;
+          }
+          // Still the session's: the lease goes back, so the sweep retries.
+          this.deps.leases.add(lease);
+          kept.push({ profile, tabId, reason: `could not close: ${error}` });
         }),
       );
     }
@@ -195,12 +202,15 @@ export class SessionTabs {
             closed.push({ profile, tabId, reason: 'opened by this session' });
           else if (outcome === 'forget') {
             kept.push({ profile, tabId, reason: 'already closed, or the user visited it' });
-          } else
+          } else {
+            // Back in the table with fresh use, as the idle sweep does on a retry.
+            this.deps.tracked.restore(tab, Date.now());
             kept.push({
               profile,
               tabId,
               reason: 'in use (active in a focused window) or unreachable',
             });
+          }
         }),
       );
     }

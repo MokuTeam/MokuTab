@@ -14,8 +14,15 @@ beforeEach(() => {
   nextGroup = 500;
   chromeAny.tabs.get = vi.fn(async (id: number) => {
     if (!(id in windowOf)) throw new Error('No tab with id');
-    return { id, windowId: windowOf[id] };
+    return { id, windowId: windowOf[id], pinned: id === 5 };
   });
+  windowOf[5] = 10;
+  windowOf[6] = 30;
+  chromeAny.windows = { ...chromeAny.windows };
+  chromeAny.windows.get = vi.fn(async (id: number) => ({
+    id,
+    type: id === 30 ? 'popup' : 'normal',
+  }));
   chromeAny.tabs.group = vi.fn(async (options: any) => {
     if (typeof options.groupId === 'number') return options.groupId;
     const id = nextGroup++;
@@ -89,6 +96,27 @@ describe('groupAgentTabs', () => {
     const failed = await groupAgentTabs({ tabIds: [3], title: 'acme' });
     expect(failed.grouped).toEqual([]);
     expect(failed.skipped[0]).toEqual({ tabId: 3, reason: 'Tabs cannot be edited right now' });
+  });
+
+  it('leaves pinned tabs and popup windows alone', async () => {
+    const result = await groupAgentTabs({ tabIds: [1, 5, 6], title: 'acme' });
+    expect(result.grouped).toEqual([1]);
+    expect(result.skipped).toEqual([
+      { tabId: 5, reason: 'tab is pinned' },
+      { tabId: 6, reason: 'tab is not in a normal window' },
+    ]);
+  });
+
+  it('never joins a group whose title only matches as a pattern', async () => {
+    groups.push({ id: 900, windowId: 10, title: 'acme/x' });
+    chromeAny.tabGroups.query = vi.fn(async (q: any) =>
+      groups.filter((g) => g.windowId === q.windowId),
+    );
+    await groupAgentTabs({ tabIds: [1], title: 'acme/*' });
+    expect(chromeAny.tabs.group).toHaveBeenCalledWith({
+      tabIds: [1],
+      createProperties: { windowId: 10 },
+    });
   });
 
   it('rejects a missing title or bad tab ids', async () => {

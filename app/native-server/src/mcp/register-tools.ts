@@ -672,7 +672,8 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
     } else {
       scheduleBridgeSweep(now);
     }
-    await sessionTabs.group(target, [tabId]);
+    // An adopted tab may be the user's: it is not moved into the session's group.
+    if (!adopted) void sessionTabs.group(target, [tabId]);
     const idleMinutes = getProfileIdleMinutes(target);
     const idleNote =
       idleMinutes === null
