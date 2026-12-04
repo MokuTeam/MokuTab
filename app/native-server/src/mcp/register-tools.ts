@@ -1007,7 +1007,11 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
             return allowed ? connected.filter((p) => allowed.includes(p)) : connected;
           },
           connectionSerial: (profile) => profileRegistry.getConnectionSerial(profile),
-          defaultProfile: () => profileRegistry.getActiveProfile(),
+          defaultProfile: () => {
+            const active = profileRegistry.getActiveProfile();
+            const allowed = allowedProfiles();
+            return active && allowed && !allowed.includes(active) ? null : active;
+          },
           request: (profile, type, payload, timeoutMs) =>
             profileRegistry.sendRequest(profile, payload, type, timeoutMs),
           sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -1039,6 +1043,8 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
               `but the call passed profile "${routed.profile}".`,
           );
         }
+        const leaseLocked = lockRefusal(applied.lease.profile);
+        if (leaseLocked) return routeError(leaseLocked);
         routed.args = applied.args;
         leaseProfile = applied.lease.profile;
       }

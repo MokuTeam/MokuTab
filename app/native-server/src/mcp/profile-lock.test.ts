@@ -192,6 +192,22 @@ describe('profile lock and allowlist', () => {
       expect(text(again)).toContain('ProfileLocked');
     });
 
+    test('a lease in another profile does not take a locked session out of it', async () => {
+      const sendRequest = connect(['work', 'agent'], 'work');
+      sendRequest.mockImplementation((async (_p: string, _payload: any, type?: string) =>
+        type === 'agent_tab_open'
+          ? { status: 'success', data: { tabId: 7, windowId: 1 } }
+          : ok) as any);
+      const router = createToolRouter();
+      const leased = JSON.parse(text(await router.handleToolCall('chrome_lease_tab', {})));
+      expect(leased.profile).toBe('work');
+      await router.handleToolCall('chrome_switch_profile', { profile: 'agent', lock: true });
+      sendRequest.mockClear();
+      const result = await router.handleToolCall('get_windows_and_tabs', { lease: leased.lease });
+      expect(text(result)).toContain('ProfileLocked');
+      expect(sendRequest).not.toHaveBeenCalled();
+    });
+
     test('another session is not locked', async () => {
       const sendRequest = connect(['work', 'agent'], 'agent');
       await createToolRouter().handleToolCall('chrome_switch_profile', {
