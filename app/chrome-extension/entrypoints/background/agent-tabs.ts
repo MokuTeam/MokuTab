@@ -10,7 +10,12 @@
  * (promoteToOwnWindow), so own_window is an optimisation, not a requirement.
  */
 
-import { matchesKeepPattern, type TabKeepReason } from '@mokuhub/mokutab-shared';
+import {
+  matchesKeepPattern,
+  normalizeKeepPatterns,
+  type TabKeepReason,
+} from '@mokuhub/mokutab-shared';
+import { STORAGE_KEYS } from '@/common/constants';
 import { readTabKeepPatterns } from '@/common/tab-hygiene';
 
 const AGENT_WINDOW_KEY = 'agentWindowId';
@@ -177,11 +182,40 @@ async function describeTabWithFocus(
   };
 }
 
+// The keep list, read once and refreshed when the popup saves it, so a tab poll
+// costs no storage round trip.
+let keepPatterns: string[] | null = null;
+let keepListening = false;
+
+async function currentKeepPatterns(): Promise<string[]> {
+  if (!keepListening) {
+    keepListening = true;
+    try {
+      chrome.storage.onChanged.addListener((changes, area) => {
+        if (area === 'local' && STORAGE_KEYS.TAB_KEEP_PATTERNS in changes) {
+          keepPatterns = normalizeKeepPatterns(changes[STORAGE_KEYS.TAB_KEEP_PATTERNS]?.newValue);
+        }
+      });
+    } catch {
+      // No change events: read every time instead of caching.
+      keepListening = false;
+    }
+  }
+  if (keepListening && keepPatterns !== null) return keepPatterns;
+  const read = await readTabKeepPatterns(chrome.storage.local);
+  if (keepListening) keepPatterns = read;
+  return read;
+}
+
 /** Pinned tabs and tabs on the profile's keep list are never closed by tab hygiene. */
 async function keepReason(tab: chrome.tabs.Tab): Promise<TabKeepReason | undefined> {
   if (tab.pinned) return 'pinned';
-  const patterns = await readTabKeepPatterns(chrome.storage.local);
-  return matchesKeepPattern(tab.url || tab.pendingUrl, patterns) ? 'url_pattern' : undefined;
+  const patterns = await currentKeepPatterns();
+  if (patterns.length === 0) return undefined;
+  // During a navigation url is still the page being left: either one keeps the tab.
+  return matchesKeepPattern(tab.url, patterns) || matchesKeepPattern(tab.pendingUrl, patterns)
+    ? 'url_pattern'
+    : undefined;
 }
 
 async function getTabOrNull(tabId: number): Promise<chrome.tabs.Tab | null> {

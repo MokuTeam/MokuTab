@@ -114,6 +114,7 @@
           spellcheck="false"
           :placeholder="getMessage('tabKeepPlaceholder')"
           :value="keepPatternsText"
+          @input="onKeepPatternsInput($event)"
           @change="onKeepPatternsChange($event)"
         ></textarea>
         <p class="hygiene-hint">{{ getMessage('tabKeepHint') }}</p>
@@ -215,6 +216,11 @@ const toggleIdleClose = () => {
 };
 
 const keepPatternsText = computed(() => props.tabKeepPatterns.join('\n'));
+
+// Saved as the user types, so closing the popup mid-edit loses nothing.
+const onKeepPatternsInput = (event: Event) => {
+  emit('update-tab-keep', normalizeKeepPatterns((event.target as HTMLTextAreaElement).value));
+};
 
 const onKeepPatternsChange = (event: Event) => {
   const target = event.target as HTMLTextAreaElement;

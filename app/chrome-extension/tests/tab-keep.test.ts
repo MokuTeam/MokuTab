@@ -219,6 +219,28 @@ describe('agentTabInfo and closeAgentTab with a keep list', () => {
     await expect(closeAgentTab(9)).resolves.toEqual({ closed: true, gone: true });
   });
 
+  it('keeps a pending URL match, and reads the list once then follows storage changes', async () => {
+    let onChanged: any;
+    (chrome.storage as any).onChanged = {
+      addListener: vi.fn((fn: any) => (onChanged = fn)),
+    };
+    patterns = [];
+    tab(11, { url: 'https://old.example.com/', pendingUrl: 'https://kept.example.com/x' });
+    // First call installs the listener and reads once (or the cache was made by an earlier test).
+    await agentTabInfo({ tabId: 11 });
+    const reads = (chrome.storage.local.get as any).mock.calls.length;
+    await agentTabInfo({ tabId: 11 });
+    await agentTabInfo({ tabId: 11 });
+    expect((chrome.storage.local.get as any).mock.calls.length).toBe(reads);
+    if (onChanged) {
+      onChanged(
+        { [STORAGE_KEYS.TAB_KEEP_PATTERNS]: { newValue: ['kept.example.com/*'] } },
+        'local',
+      );
+      expect(await agentTabInfo({ tabId: 11 })).toMatchObject({ keep: 'url_pattern' });
+    }
+  });
+
   it('the pin is re-checked at close time: pinned after the info call is still kept', async () => {
     tab(10);
     expect((await agentTabInfo({ tabId: 10 })).keep).toBeUndefined();
@@ -228,5 +250,27 @@ describe('agentTabInfo and closeAgentTab with a keep list', () => {
     ).resolves.toMatchObject({
       skipped: 'kept',
     });
+  });
+});
+
+describe('keep matching details', () => {
+  it('ignores user@, keeps the port, and lowercases only the host part of a pattern', () => {
+    expect(matchesKeepPattern('https://user@mail.example.com/x', ['mail.example.com/*'])).toBe(
+      true,
+    );
+    expect(matchesKeepPattern('https://mail.example.com:8443/', ['mail.example.com/*'])).toBe(
+      false,
+    );
+    expect(matchesKeepPattern('https://mail.example.com:8443/', ['mail.example.com:8443/*'])).toBe(
+      true,
+    );
+    expect(matchesKeepPattern('https://example.com/Reports', ['example.com*Reports'])).toBe(true);
+  });
+
+  it('bounds the work on a huge URL', () => {
+    const started = Date.now();
+    const url = 'data:text/plain,' + 'a'.repeat(3_000_000);
+    expect(matchesKeepPattern(url, ['*b'])).toBe(false);
+    expect(Date.now() - started).toBeLessThan(1000);
   });
 });

@@ -55,12 +55,28 @@ export function normalizeKeepPatterns(raw: unknown): string[] {
   return out;
 }
 
-/** The URL without its scheme, with the host lower-cased (path, query and hash keep their case). */
-function keepSubject(url: string): string {
-  const bare = url.trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');
-  const end = bare.search(/[/?#]/);
-  const host = end === -1 ? bare : bare.slice(0, end);
-  return host.toLowerCase() + (end === -1 ? '' : bare.slice(end));
+/** Longest URL compared: bounds the work on a huge data: URL. */
+const MAX_KEEP_SUBJECT_LENGTH = 8192;
+
+/**
+ * The URL without its scheme and any `user@` part, with the host lower-cased
+ * (path, query and hash keep their case). The port stays: write `host:8443/*`.
+ * A pattern is cut the same way, and its host stops at the first `*` too, so
+ * `example.com*Reports` keeps its capital.
+ */
+function keepSubject(url: string, isPattern = false): string {
+  const bare = url
+    .trim()
+    .slice(0, MAX_KEEP_SUBJECT_LENGTH)
+    .replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');
+  let end = bare.search(/[/?#]/);
+  if (isPattern) {
+    const star = bare.indexOf('*');
+    if (star !== -1 && (end === -1 || star < end)) end = star;
+  }
+  const authority = end === -1 ? bare : bare.slice(0, end);
+  const host = authority.slice(authority.lastIndexOf('@') + 1).toLowerCase();
+  return host + (end === -1 ? '' : bare.slice(end));
 }
 
 /** `*` matches any run of characters; iterative so a hostile pattern cannot backtrack. */
@@ -97,6 +113,6 @@ export function matchesKeepPattern(url: unknown, patterns: readonly string[]): b
   const subject = keepSubject(url);
   return patterns.some((pattern) => {
     const trimmed = pattern.trim();
-    return trimmed !== '' && globMatch(keepSubject(trimmed), subject);
+    return trimmed !== '' && globMatch(keepSubject(trimmed, true), subject);
   });
 }

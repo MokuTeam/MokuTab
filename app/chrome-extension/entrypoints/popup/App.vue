@@ -640,6 +640,7 @@ const updateTabKeepPatterns = async (next: string[]) => {
     tabKeepPatterns.value = await writeTabKeepPatterns(chrome.storage.local, next);
   } catch (error) {
     console.error('Failed to save tab keep list:', error);
+    tabKeepPatterns.value = await readTabKeepPatterns(chrome.storage.local);
   }
 };
 
