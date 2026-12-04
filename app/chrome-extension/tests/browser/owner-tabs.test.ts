@@ -24,6 +24,7 @@ let injectFails: Set<number>;
 let updated: Array<(id: number, change: any) => void>;
 let removed: Array<(id: number) => void>;
 let messages: Array<(message: any, sender: any) => void>;
+let startups: Array<() => void>;
 
 /** The shadow root of the last banner (the page script closes it, so capture it at creation). */
 let lastRoot: ShadowRoot | null = null;
@@ -44,6 +45,7 @@ beforeEach(() => {
   updated = [];
   removed = [];
   messages = [];
+  startups = [];
   document.body.innerHTML = '';
   bannerHost()?.remove();
   lastRoot = null;
@@ -71,6 +73,7 @@ beforeEach(() => {
     id: 'ownextension',
     sendMessage: vi.fn(),
     onMessage: { addListener: (fn: any) => messages.push(fn) },
+    onStartup: { addListener: (fn: any) => startups.push(fn) },
   };
   chromeAny.windows = {
     get: vi.fn(async (id: number) => {
@@ -326,6 +329,49 @@ describe('note, list and close', () => {
     expect(tabs.has(500)).toBe(true);
     expect([...tabs.keys()].sort()).toEqual([102, 500]);
     expect((await listOwnerTabs({})).sets.map((s) => s.set)).toEqual(['two']);
+  });
+});
+
+describe('robustness', () => {
+  it("forgets every set when the browser starts: old tab ids may name the user's tabs", async () => {
+    installOwnerTabListeners();
+    await openOwnerTabs({ set: 's', tabs: [{ url: url('a'), note: 'look' }] });
+    // After the restart tab 100 is one of the user's tabs.
+    startups.forEach((fn) => fn());
+    bannerHost()?.remove();
+    updated.forEach((fn) => fn(100, { status: 'complete' }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(bannerHost()).toBeNull();
+    expect((await listOwnerTabs({})).sets).toEqual([]);
+    expect((await closeOwnerSet({ set: 's' })).closed).toEqual([]);
+    expect(tabs.has(100)).toBe(true);
+  });
+
+  it('keeps the tabs already opened registered when a later one fails', async () => {
+    let calls = 0;
+    chromeAny.tabs.create = vi.fn(async (opts: any) => {
+      if (++calls === 2) throw new Error('window closed');
+      const id = nextTab++;
+      tabs.set(id, { windowId: opts.windowId, url: opts.url });
+      return { id };
+    });
+    await expect(
+      openOwnerTabs({ set: 's', tabs: [{ url: url('a') }, { url: url('b') }, { url: url('c') }] }),
+    ).rejects.toThrow(/window closed.*2 tab\(s\) were opened/);
+    const listed = await listOwnerTabs({});
+    expect(listed.sets[0].tabs.map((t) => t.tab_id)).toEqual([100, 101]);
+    expect((await closeOwnerSet({ set: 's' })).closed).toEqual([100, 101]);
+  });
+
+  it('add on an unknown set is an error and opens nothing', async () => {
+    await expect(openOwnerTabs({ set: 'typo', tabs: [{ url: url('a') }] }, 'add')).rejects.toThrow(
+      /Unknown set/,
+    );
+    expect(chromeAny.windows.create).not.toHaveBeenCalled();
+    await openOwnerTabs({ set: 's', tabs: [{ url: url('a') }] });
+    await expect(
+      openOwnerTabs({ set: 's', tabs: [{ url: url('b') }] }, 'add'),
+    ).resolves.toBeDefined();
   });
 });
 

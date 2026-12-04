@@ -17,7 +17,7 @@ class OwnerTabsTool extends BaseBrowserToolExecutor {
       switch (args?.action) {
         case 'open':
         case 'add':
-          body = await openOwnerTabs(args);
+          body = await openOwnerTabs(args, args.action);
           break;
         case 'note':
           body = await noteOwnerTab(args);

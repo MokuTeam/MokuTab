@@ -346,17 +346,21 @@ function waitForLoad(tabId: number): Promise<void> {
 }
 
 /** open and add: put tabs into the set's window, in a group titled with the set. */
-export async function openOwnerTabs(args: {
-  set?: unknown;
-  tabs?: unknown;
-  focus?: unknown;
-}): Promise<{ set: string; window_id: number; tabs: OpenedOwnerTab[] }> {
+export async function openOwnerTabs(
+  args: { set?: unknown; tabs?: unknown; focus?: unknown },
+  mode: 'open' | 'add' = 'open',
+): Promise<{ set: string; window_id: number; tabs: OpenedOwnerTab[] }> {
   const name = setName(args?.set);
   const inputs = tabInputs(args?.tabs);
   const focus = args?.focus === true;
-  return exclusive(async () => {
+
+  // The registry lock is held while tabs are created, not while they load.
+  const opened = await exclusive(async () => {
     const registry = await readRegistry();
-    await prune(registry);
+    if (await prune(registry)) await writeRegistry(registry);
+    if (mode === 'add' && !registry[name]) {
+      throw new Error(`Unknown set "${name}": use action open to create it.`);
+    }
     const set: OwnerSet = registry[name] ?? { windowId: null, tabs: {} };
 
     let windowId = set.windowId;
@@ -369,51 +373,65 @@ export async function openOwnerTabs(args: {
     }
 
     const created: Array<{ tabId: number; input: (typeof inputs)[number] }> = [];
-    let rest = inputs;
-    if (windowId === null) {
-      const win = await chrome.windows.create({ url: inputs[0].url, focused: focus });
-      const first = win?.tabs?.[0];
-      if (!win || typeof win.id !== 'number' || typeof first?.id !== 'number') {
-        throw new Error('Chrome did not return the new window and its tab.');
+    let failure: Error | null = null;
+    try {
+      let rest = inputs;
+      if (windowId === null) {
+        const win = await chrome.windows.create({ url: inputs[0].url, focused: focus });
+        const first = win?.tabs?.[0];
+        if (!win || typeof win.id !== 'number' || typeof first?.id !== 'number') {
+          throw new Error('Chrome did not return the new window and its tab.');
+        }
+        windowId = win.id;
+        created.push({ tabId: first.id, input: inputs[0] });
+        rest = inputs.slice(1);
+      } else if (focus) {
+        await chrome.windows.update(windowId, { focused: true });
       }
-      windowId = win.id;
-      created.push({ tabId: first.id, input: inputs[0] });
-      rest = inputs.slice(1);
-    } else if (focus) {
-      await chrome.windows.update(windowId, { focused: true });
-    }
-    for (const input of rest) {
-      const tab = await chrome.tabs.create({ windowId, url: input.url, active: false });
-      if (typeof tab.id !== 'number') throw new Error('Chrome did not return the new tab.');
-      created.push({ tabId: tab.id, input });
+      for (const input of rest) {
+        const tab = await chrome.tabs.create({ windowId, url: input.url, active: false });
+        if (typeof tab.id !== 'number') throw new Error('Chrome did not return the new tab.');
+        created.push({ tabId: tab.id, input });
+      }
+    } catch (error) {
+      failure = error instanceof Error ? error : new Error(String(error));
     }
 
-    set.windowId = windowId;
-    for (const { tabId, input } of created) {
-      set.tabs[String(tabId)] = {
-        url: input.url,
-        ...(input.note ? { note: input.note } : {}),
-        ...(input.highlight ? { highlight: input.highlight } : {}),
-      };
+    // Whatever was opened is registered, even after a failure, so close can reach it.
+    if (created.length > 0 && windowId !== null) {
+      set.windowId = windowId;
+      for (const { tabId, input } of created) {
+        set.tabs[String(tabId)] = {
+          url: input.url,
+          ...(input.note ? { note: input.note } : {}),
+          ...(input.highlight ? { highlight: input.highlight } : {}),
+        };
+      }
+      registry[name] = set;
+      await writeRegistry(registry);
     }
-    registry[name] = set;
-    await writeRegistry(registry);
+    if (failure) {
+      const opened =
+        created.length > 0 ? ` ${created.length} tab(s) were opened and are in set "${name}".` : '';
+      throw new Error(`${failure.message}${opened}`);
+    }
 
     try {
       await groupAgentTabs({ tabIds: created.map((c) => c.tabId), title: name });
     } catch {
       // Without the tabGroups permission the tabs stay ungrouped.
     }
-
-    const tabs = await Promise.all(
-      created.map(async ({ tabId, input }): Promise<OpenedOwnerTab> => {
-        await waitForLoad(tabId);
-        const banner = await showBanner(tabId, name, set.tabs[String(tabId)]);
-        return { tab_id: tabId, url: input.url, banner };
-      }),
-    );
-    return { set: name, window_id: windowId as number, tabs };
+    return { windowId: windowId as number, created, set };
   });
+
+  const tabs = await Promise.all(
+    opened.created.map(async ({ tabId, input }): Promise<OpenedOwnerTab> => {
+      await waitForLoad(tabId);
+      const banner = await showBanner(tabId, name, opened.set.tabs[String(tabId)]);
+      return { tab_id: tabId, url: input.url, banner };
+    }),
+  );
+  return { set: name, window_id: opened.windowId, tabs };
 }
 
 /** note: change a tab's banner and highlight. A given empty string clears that field. */
@@ -518,12 +536,20 @@ export async function closeOwnerSet(args: {
 // ---------------------------------------------------------------------------
 
 async function onTabLoaded(tabId: number): Promise<void> {
-  const registry = await readRegistry();
-  const name = findSetOfTab(registry, tabId);
-  if (name === null) return;
-  const entry = registry[name].tabs[String(tabId)];
-  if (entry.done) return;
-  await showBanner(tabId, name, entry);
+  // Behind any pending registry change, such as the clean-up at browser start.
+  const found = await exclusive(async () => {
+    const registry = await readRegistry();
+    const name = findSetOfTab(registry, tabId);
+    if (name === null) return null;
+    const entry = registry[name].tabs[String(tabId)];
+    return entry.done ? null : { name, entry };
+  });
+  if (found) await showBanner(tabId, found.name, found.entry);
+}
+
+/** Tab ids start over with the browser: a stored id could now name one of the user's tabs. */
+function onBrowserStart(): Promise<void> {
+  return exclusive(() => writeRegistry({}));
 }
 
 function onTabRemoved(tabId: number): Promise<void> {
@@ -548,6 +574,9 @@ function onDone(tabId: number): Promise<void> {
 }
 
 export function installOwnerTabListeners(): void {
+  chrome.runtime.onStartup?.addListener(() => {
+    void onBrowserStart();
+  });
   chrome.tabs.onUpdated.addListener((tabId, change) => {
     if (change.status === 'complete') void onTabLoaded(tabId);
   });
