@@ -4,11 +4,11 @@ All notable changes to MokuTab, called WorkatoMCP before 2.0. Versions refer to 
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions. Dates are the commit dates of the corresponding release.
 
-## Unreleased
+## bridge 2.6.1 · shared 2.6.1 (2026-12-04)
 
 ### Added
 
-- **Vault custom fields in browser functions.** A `vault` entry can now specify `field: custom` with a `name` template taking `{prev.<step>}` references (such as `{prev.question}`) or literal text (no `params`), letting login functions answer security questions from Bitwarden text or hidden custom fields via two-tier matching (exact normalized match first, else symmetric word-overlap `shared / max(field words, question words) >= 0.6` with runner-up strictly `< best / 2`, dropping stop words and 1-char tokens). The bridge types the value and redacts it from step values (including any double-quoted segment and any-length case-insensitive occurrence on the fill step, plus case-insensitive `scrubSecrets`), errors and the reply.
+- **Vault custom fields in browser functions.** A `vault` entry can be `{item, field: custom, name}`, so a login function can answer a security question from a Bitwarden text or hidden custom field. `name` takes `{prev.<step>}` refs (the question read from the page) or literal text, never params. The field is picked by an exact normalized match, else by word overlap with a clear winner; without one nothing is typed. The bridge types the value and redacts it from step values, errors and the reply, including the quoted echo of a fill.
 
 ## bridge 2.6.0 · shared 2.6.0 (2026-12-01)
 
