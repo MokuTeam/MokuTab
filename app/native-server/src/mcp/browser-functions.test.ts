@@ -15,7 +15,7 @@ import {
 } from './browser-functions';
 import { FnRegistry, execGit, toYaml } from './fn-registry';
 import { FnRunsLog } from './fn-runs-log';
-import type { FnVault } from './fn-vault';
+import { VaultError, type FnVault } from './fn-vault';
 import type { FnDefinition } from './fn-definition';
 import { FnRunner, newRunState, type FnDriver, type TabInfo } from './fn-runner';
 
@@ -751,6 +751,175 @@ describe('vault values', () => {
     }
     expect(customCalls).toBe(0);
     expect(browser.tabs.get(offSiteState.tabId!)?.page.filled).toBeUndefined();
+  });
+
+  test('fill step redacts short answers, case-variant echoes, and double-quoted segments', async () => {
+    const shortVault: FnVault = {
+      async uris() {
+        return [{ uri: 'https://example.com', match: null }];
+      },
+      async get() {
+        return 'Rex';
+      },
+      async getCustom() {
+        return 'Rex';
+      },
+      async hasTotp() {
+        return false;
+      },
+    };
+    const makeDriver = (mode: 'picked' | 'error' | 'optional_error'): FnDriver => ({
+      ...browser.driver,
+      async callTool(name, args) {
+        if (name === 'chrome_fill_or_select') {
+          const val = String(args.value);
+          if (mode === 'picked') {
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    ok: true,
+                    echoed: val.toUpperCase(),
+                    note: `picked "${val}" in read-only dropdown`,
+                    diff: `actual value differs: "${val.toUpperCase()}"`,
+                  }),
+                },
+              ],
+            };
+          }
+          return {
+            content: [{ type: 'text', text: `no single visible option matches "${val}"` }],
+            isError: true,
+          };
+        }
+        return browser.driver.callTool(name, args, 5000);
+      },
+    });
+    const shortFn = (optional = false): FnDefinition => ({
+      name: 'acme.login.short_answer',
+      description: 'Answer with short string',
+      kind: 'read',
+      params: {
+        type: 'object',
+        properties: { bw_item: { type: 'string' } },
+        required: ['bw_item'],
+      },
+      target: { url: 'https://acme.example.com/securityquestions' },
+      vault: { answer: { item: '{bw_item}', field: 'custom', name: '{prev.question}' } },
+      steps: [
+        { id: 'question', type: 'js', code: 'return "What was your first pet\'s name?";' },
+        {
+          id: 'fill_answer',
+          type: 'tool',
+          tool: 'chrome_fill_or_select',
+          ...(optional ? { optional: true } : {}),
+          args: { selector: '#answer', value: '{vault.answer}' },
+        },
+      ],
+    });
+
+    // 1. Success reply echoing upper-cased REX and double-quoted "Rex" / "REX".
+    const pickedDriver = makeDriver('picked');
+    const pickedRunner = new FnRunner(pickedDriver, undefined, shortVault);
+    const pickedState = newRunState('Rshort1', shortFn(false), [], { bw_item: 'item-1' });
+    await pickedRunner.open(pickedState);
+    const pickedOutcome = await pickedRunner.run(pickedState);
+    expect(pickedOutcome.status).toBe('done');
+    expect(pickedState.prev.fill_answer).toEqual({
+      ok: true,
+      echoed: '<vault value>',
+      note: 'picked "<vault value>" in read-only dropdown',
+      diff: 'actual value differs: "<vault value>"',
+    });
+    expect(JSON.stringify(pickedOutcome)).not.toMatch(/rex/i);
+    expect(JSON.stringify(pickedState.prev)).not.toMatch(/rex/i);
+    expect(JSON.stringify(pickedState.trace)).not.toMatch(/rex/i);
+
+    // 2. Hard failure from fill tool: error message and trace redact "Rex".
+    const errRunner = new FnRunner(makeDriver('error'), undefined, shortVault);
+    const errState = newRunState('Rshort2', shortFn(false), [], { bw_item: 'item-1' });
+    await errRunner.open(errState);
+    const errOutcome = await errRunner.run(errState);
+    expect(errOutcome.status).toBe('failed');
+    if (errOutcome.status === 'failed') {
+      expect(errOutcome.message).toMatch(/no single visible option matches "<vault value>"/);
+    }
+    expect(JSON.stringify(errOutcome)).not.toMatch(/rex/i);
+    expect(JSON.stringify(errState.trace)).not.toMatch(/rex/i);
+
+    // 3. Optional fill step failure: prev.fill_answer.error and reply redact "Rex".
+    const optRunner = new FnRunner(makeDriver('optional_error'), undefined, shortVault);
+    const optState = newRunState('Rshort3', shortFn(true), [], { bw_item: 'item-1' });
+    await optRunner.open(optState);
+    const optOutcome = await optRunner.run(optState);
+    expect(optOutcome.status).toBe('done');
+    expect((optState.prev.fill_answer as any).error).toMatch(
+      /no single visible option matches "<vault value>"/,
+    );
+    expect(JSON.stringify(optOutcome)).not.toMatch(/rex/i);
+    expect(JSON.stringify(optState.prev)).not.toMatch(/rex/i);
+    expect(JSON.stringify(optState.trace)).not.toMatch(/rex/i);
+
+    // 4. End-to-end through handleFnToolCall with picked driver.
+    deps.driverFor = () => pickedDriver;
+    await commitByHand(shortFn(false));
+    deps.vault = shortVault;
+    const out = body(
+      await call(FN_RUN_TOOL, { name: 'acme.login.short_answer', params: { bw_item: 'item-1' } }),
+    );
+    expect(out.status).toBe('ok');
+    expect(JSON.stringify(out)).not.toMatch(/rex/i);
+    expect(out.result.note).toBe('picked "<vault value>" in read-only dropdown');
+  });
+
+  test('custom field: getCustom throwing VaultError stops run with nothing typed and no secret in message', async () => {
+    deps.vault = {
+      async uris() {
+        return [{ uri: 'https://example.com', match: null }];
+      },
+      async get() {
+        throw new Error('must not be called');
+      },
+      async getCustom() {
+        throw new VaultError(
+          'no custom field clearly matches this question (2 text/hidden fields)',
+        );
+      },
+      async hasTotp() {
+        return false;
+      },
+    };
+    const customErrFn: FnDefinition = {
+      name: 'acme.login.vault_err',
+      description: 'Answer a security question',
+      kind: 'read',
+      params: {
+        type: 'object',
+        properties: { bw_item: { type: 'string' } },
+        required: ['bw_item'],
+      },
+      target: { url: 'https://acme.example.com/securityquestions' },
+      vault: { answer: { item: '{bw_item}', field: 'custom', name: '{prev.question}' } },
+      steps: [
+        { id: 'question', type: 'js', code: 'return "What was your first pet\'s name?";' },
+        {
+          id: 'fill_answer',
+          type: 'tool',
+          tool: 'chrome_fill_or_select',
+          args: { selector: '#answer', value: '{vault.answer}' },
+        },
+      ],
+    };
+    await commitByHand(customErrFn);
+    const out = body(
+      await call(FN_RUN_TOOL, { name: 'acme.login.vault_err', params: { bw_item: 'item-1' } }),
+    );
+    expect(out.status).toBe('failed');
+    expect(out.error.step).toBe('fill_answer');
+    expect(out.error.message).toMatch(/no custom field clearly matches this question/);
+    expect(out.error.message).not.toContain('rex-placeholder');
+    expect(browser.calls).toEqual(['chrome_javascript']);
   });
 });
 

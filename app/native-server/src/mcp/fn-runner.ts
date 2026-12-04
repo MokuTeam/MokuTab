@@ -191,6 +191,31 @@ function parseMaybeJson(text: string): unknown {
   }
 }
 
+/**
+ * Redact a fill step's result or error message when it typed a vault value:
+ * replace the typed value case-insensitively at any length (including short
+ * answers under 4 chars) and replace every double-quoted segment, since fill
+ * tools echo the value inside quotes.
+ */
+function redactVaultStepValue<T>(value: T, secret: string): T {
+  const re = secret ? new RegExp(secret.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi') : null;
+  const redact = (text: string): string => {
+    const step1 = re ? text.replace(re, '<vault value>') : text;
+    return step1.replace(/"[^"]*"/g, '"<vault value>"');
+  };
+  const walk = (v: unknown): unknown => {
+    if (typeof v === 'string') return redact(v);
+    if (Array.isArray(v)) return v.map(walk);
+    if (v && typeof v === 'object') {
+      const out: Record<string, unknown> = {};
+      for (const [key, item] of Object.entries(v)) out[redact(key)] = walk(item);
+      return out;
+    }
+    return v;
+  };
+  return walk(value) as T;
+}
+
 function hostOf(url: string | undefined): string {
   try {
     return new URL(url || '').host.toLowerCase();
@@ -447,10 +472,12 @@ export class FnRunner {
       case 'tool': {
         const fromVault = vaultRef(step.args?.value);
         let args: Record<string, unknown>;
+        let vaultTyped: string | undefined;
         if (fromVault !== null) {
           const { value: _ref, ...rest } = step.args ?? {};
           args = renderValue(rest, this.scope(state)) as Record<string, unknown>;
-          args.value = await this.vaultValue(state, fromVault);
+          vaultTyped = await this.vaultValue(state, fromVault);
+          args.value = vaultTyped;
         } else {
           args = (renderValue(step.args ?? {}, this.scope(state)) as Record<string, unknown>) ?? {};
         }
@@ -460,9 +487,20 @@ export class FnRunner {
             ? await this.callBridgeTool(step.tool as string, args, timeout || DEFAULT_TOOL_MS)
             : await this.callTool(state, step.tool as string, args, timeout || DEFAULT_TOOL_MS);
         } catch (err: any) {
-          if (!step.optional || !(err instanceof StepError)) throw err;
-          // An optional step that failed: its value says so and the run goes on.
-          result = { state: 'error', error: err.message };
+          if (vaultTyped !== undefined) {
+            const redactedMsg = redactVaultStepValue(err?.message || String(err), vaultTyped);
+            if (!step.optional || !(err instanceof StepError)) {
+              throw err instanceof StepError ? new StepError(redactedMsg) : new Error(redactedMsg);
+            }
+            result = { state: 'error', error: redactedMsg };
+          } else {
+            if (!step.optional || !(err instanceof StepError)) throw err;
+            // An optional step that failed: its value says so and the run goes on.
+            result = { state: 'error', error: err.message };
+          }
+        }
+        if (vaultTyped !== undefined) {
+          result = redactVaultStepValue(result, vaultTyped);
         }
         state.prev[step.id] = scrubSecrets(result, state.secrets);
         state.last_value_step = step.id;
@@ -508,7 +546,7 @@ export class FnRunner {
         if (typeof entry.name !== 'string' || !entry.name.trim()) {
           throw new StepError(`vault.${name}.name is missing. Nothing was typed.`);
         }
-        customName = renderTemplate(entry.name, this.scope(state), false);
+        customName = renderTemplate(entry.name, { args: {}, prev: state.prev }, false);
         if (!customName.trim()) {
           throw new StepError(`vault.${name}.name has no value for this run. Nothing was typed.`);
         }

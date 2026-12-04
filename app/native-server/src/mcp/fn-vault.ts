@@ -92,8 +92,8 @@ export function customFieldWords(text: string): Set<string> {
     .toLowerCase()
     .replace(/n't\b/g, ' not');
   const words = new Set<string>();
-  for (const token of cleaned.split(/[^\p{L}\p{N}]+/u)) {
-    if (token && !CUSTOM_FIELD_STOP_WORDS.has(token)) words.add(token);
+  for (const token of cleaned.split(/[^\p{L}\p{M}\p{N}]+/u)) {
+    if (token.length >= 2 && !CUSTOM_FIELD_STOP_WORDS.has(token)) words.add(token);
   }
   return words;
 }
@@ -351,15 +351,18 @@ export function bitwardenVault(exec: Exec = execBw, hostOverride?: Partial<Vault
         const scored = candidates
           .map((candidate) => {
             const fieldWords = customFieldWords(candidate.name);
-            if (fieldWords.size === 0) return { candidate, score: 0 };
+            const denom = Math.max(fieldWords.size, queryWords.size);
+            if (denom === 0 || fieldWords.size === 0 || queryWords.size === 0) {
+              return { candidate, score: 0 };
+            }
             let shared = 0;
             for (const w of fieldWords) if (queryWords.has(w)) shared += 1;
-            return { candidate, score: shared / fieldWords.size };
+            return { candidate, score: shared / denom };
           })
           .sort((a, b) => b.score - a.score);
         const best = scored[0];
         const second = scored[1]?.score ?? 0;
-        if (best && best.score >= 0.6 && second <= best.score / 2) {
+        if (best && best.score >= 0.6 && second < best.score / 2) {
           winner = best.candidate;
         }
       }
@@ -453,16 +456,23 @@ export function pageMatchesVaultUris(pageUrl: string, uris: VaultUri[]): boolean
   });
 }
 
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 /**
  * Replace every occurrence of the given secrets inside the strings (values and
- * keys) of a JSON-able value. Numbers are left alone: replacing in the JSON
- * text broke it when a secret was all digits ("ms":1234).
+ * keys) of a JSON-able value, case-insensitively. Numbers are left alone:
+ * replacing in the JSON text broke it when a secret was all digits ("ms":1234).
  */
 export function scrubSecrets<T>(value: T, secrets: Iterable<string>): T {
-  const list = [...secrets].filter((s) => s.length >= 4);
+  const list = [...new Set(Array.from(secrets, (s) => s).filter((s) => s.length >= 4))].sort(
+    (a, b) => b.length - a.length,
+  );
   if (!list.length) return value;
+  const patterns = list.map((s) => new RegExp(escapeRegExp(s), 'gi'));
   const scrub = (text: string) =>
-    list.reduce((out, secret) => out.split(secret).join('<vault value>'), text);
+    patterns.reduce((out, re) => out.replace(re, '<vault value>'), text);
   const walk = (v: unknown): unknown => {
     if (typeof v === 'string') return scrub(v);
     if (Array.isArray(v)) return v.map(walk);

@@ -8,7 +8,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) co
 
 ### Added
 
-- **Vault custom fields in browser functions.** A `vault` entry can now specify `field: custom` with a `name` template (referencing `params` or earlier steps such as `{prev.question}`), letting login functions answer security questions directly from Bitwarden text or hidden custom fields via two-tier matching (exact normalized match first, else word-overlap paraphrase fallback) without exposing answers to any model.
+- **Vault custom fields in browser functions.** A `vault` entry can now specify `field: custom` with a `name` template taking `{prev.<step>}` references (such as `{prev.question}`) or literal text (no `params`), letting login functions answer security questions from Bitwarden text or hidden custom fields via two-tier matching (exact normalized match first, else symmetric word-overlap `shared / max(field words, question words) >= 0.6` with runner-up strictly `< best / 2`, dropping stop words and 1-char tokens). The bridge types the value and redacts it from step values (including any double-quoted segment and any-length case-insensitive occurrence on the fill step, plus case-insensitive `scrubSecrets`), errors and the reply.
 
 ## bridge 2.6.0 · shared 2.6.0 (2026-12-01)
 

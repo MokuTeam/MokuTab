@@ -721,6 +721,32 @@ function checkRefs(
   }
 }
 
+/** Custom field names accept only {prev.<step>} references or literal text, never params. */
+function checkCustomNameRefs(
+  template: string,
+  at: string,
+  stepIds: ReadonlySet<string>,
+  errors: string[],
+): void {
+  for (const ref of templateRefs(template)) {
+    if (ref.filter && !FILTERS.has(ref.filter)) {
+      errors.push(`${at}: unknown filter |${ref.filter}`);
+    }
+    const head = ref.path.split('.');
+    if (head[0] === 'vault') {
+      errors.push(`${at}: {${ref.path}} can only be the whole value of a fill tool step`);
+    } else if (head[0] === 'prev') {
+      if (!head[1] || !stepIds.has(head[1])) {
+        errors.push(`${at}: {${ref.path}} does not name a step of this function`);
+      }
+    } else {
+      errors.push(
+        `${at}: {${ref.path}} is not allowed; custom field names may only use {prev.<step>} references or literal text`,
+      );
+    }
+  }
+}
+
 /**
  * Validate a definition before it is saved. Returns the problems found, each
  * naming the field, so an agent can fix them all in one pass.
@@ -1000,7 +1026,7 @@ export function validateDefinition(def: unknown): string[] {
               `vault.${key}.name: required when field is custom (a template string, e.g. "{prev.question}")`,
             );
           } else {
-            checkRefs(entry.name, `vault.${key}.name`, params, earlier, errors);
+            checkCustomNameRefs(entry.name, `vault.${key}.name`, earlier, errors);
           }
         } else if (entry.name !== undefined) {
           errors.push(`vault.${key}.name: only allowed when field is custom`);

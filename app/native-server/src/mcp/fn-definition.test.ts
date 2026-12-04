@@ -343,7 +343,7 @@ describe('vault custom fields', () => {
     ...overrides,
   });
 
-  test('accepts custom entries referencing params, earlier/any step ids, nested paths, and literals', () => {
+  test('accepts custom entries referencing any step id, nested paths, and literals, and refuses params', () => {
     expect(validateDefinition(vaultFn())).toEqual([]);
     expect(
       validateDefinition(
@@ -352,13 +352,12 @@ describe('vault custom fields', () => {
         }),
       ),
     ).toEqual([]);
-    expect(
-      validateDefinition(
-        vaultFn({
-          vault: { answer: { item: '{bw_item}', field: 'custom', name: '{q}' } },
-        }),
-      ),
-    ).toEqual([]);
+    const paramInName = validateDefinition(
+      vaultFn({
+        vault: { answer: { item: '{bw_item}', field: 'custom', name: '{q}' } },
+      }),
+    );
+    expect(paramInName.join('\n')).toMatch(/vault\.answer\.name: \{q\} is not allowed/);
     expect(
       validateDefinition(
         vaultFn({
@@ -407,7 +406,7 @@ describe('vault custom fields', () => {
     }
   });
 
-  test('rejects unknown param, unknown step id, and vault refs inside name', () => {
+  test('rejects param, unknown step id, and vault refs inside name', () => {
     const errors = validateDefinition(
       vaultFn({
         vault: {
@@ -445,12 +444,40 @@ describe('vault custom fields', () => {
         ],
       }),
     ).join('\n');
-    expect(errors).toMatch(/vault\.a\.name: \{nope\} is not a param/);
-    expect(errors).toMatch(/vault\.b\.name: \{prev\.missing\} does not name an earlier step/);
-    expect(errors).toMatch(/vault\.c\.name: \{prev\.missing\.text\} does not name an earlier step/);
+    expect(errors).toMatch(/vault\.a\.name: \{nope\} is not allowed/);
+    expect(errors).toMatch(
+      /vault\.b\.name: \{prev\.missing\} does not name a step of this function/,
+    );
+    expect(errors).toMatch(
+      /vault\.c\.name: \{prev\.missing\.text\} does not name a step of this function/,
+    );
     expect(errors).toMatch(
       /vault\.d\.name: \{vault\.a\} can only be the whole value of a fill tool step/,
     );
+  });
+
+  test('rejects non-string name and array vault entries cleanly', () => {
+    for (const badName of [123, null, ['{prev.question}']] as unknown[]) {
+      const customErrs = validateDefinition(
+        vaultFn({
+          vault: { answer: { item: '{bw_item}', field: 'custom', name: badName as any } },
+        }),
+      );
+      expect(customErrs.join('\n')).toMatch(/vault\.answer\.name: required when field is custom/);
+
+      const pwErrs = validateDefinition(
+        vaultFn({
+          vault: { answer: { item: '{bw_item}', field: 'password', name: badName as any } },
+        }),
+      );
+      expect(pwErrs.join('\n')).toMatch(/vault\.answer\.name: only allowed when field is custom/);
+    }
+
+    const arrayEntryErrs = validateDefinition(
+      vaultFn({ vault: { answer: ['{bw_item}', 'custom'] as any } }),
+    );
+    expect(arrayEntryErrs.join('\n')).toMatch(/vault\.answer\.item:/);
+    expect(arrayEntryErrs.join('\n')).toMatch(/vault\.answer\.field:/);
   });
 
   test('keeps existing vault rules for custom entries', () => {
