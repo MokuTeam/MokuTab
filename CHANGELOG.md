@@ -13,12 +13,13 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) co
 
 ### Changed
 
-- The `chrome_lease_tab` description points to `chrome_session_tabs`, so `schema_revision` changes.
 - The `chrome_switch_profile` description and schema gain `lock`, so `schema_revision` changes.
+- The `chrome_lease_tab` description points to `chrome_session_tabs` and `chrome_owner_tabs`, so `schema_revision` changes.
 
 ### Fixed
 
 - **`chrome_javascript` on another extension's page** ([#21](https://github.com/MokuTeam/MokuTab/issues/21)). A tab on a `chrome-extension://` page of another extension (a password manager prompt after a login step, say) ended in `cdp_error: Cannot access a chrome-extension:// URL of different extension`. The tool now runs nothing there and returns the error kind `foreign_extension_page`, so an agent can tell that a person has to finish the prompt, and a function step reports the kind in its error text. A function can also branch before the step with a `url` condition such as `^chrome-extension://`. The `netsuite.login` function itself lives in the user's function registry, not in this repository.
+- **`chrome_owner_tabs`** ([#24](https://github.com/MokuTeam/MokuTab/issues/24)). Named sets of tabs for the human owner that outlive the agent session: `open` and `add` (up to 20 tabs per call, one window, a tab group titled with the set), `note`, `list` and `close`. Each tab shows a banner with the set name and a plain-text note (up to 500 characters) and a Done button, and can outline elements matching a CSS selector (up to 20), again after a reload. Owner tabs belong to no session: tab hygiene, lease cleanup, session close and `chrome_session_tabs` never close them, and they are not reported as tabs the session opened. The registry is kept in the profile's `chrome.storage.local`. A tab where nothing can be injected (`chrome://`) still opens with `banner: false`.
 
 ## bridge 2.6.1 · shared 2.6.1 (2026-12-04)
 

@@ -1,5 +1,6 @@
 import { initNativeHostListener } from './native-host';
 import { removeLegacyData } from './legacy-cleanup';
+import { installOwnerTabListeners } from './owner-tabs';
 
 /**
  * Background script entry point
@@ -19,6 +20,9 @@ export default defineBackground(() => {
       void removeLegacyData();
     }
   });
+
+  // Owner tab sets: banners come back after a reload, closed tabs leave the registry.
+  installOwnerTabListeners();
 
   // Initialize core services
   initNativeHostListener();

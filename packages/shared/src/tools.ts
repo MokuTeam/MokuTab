@@ -52,6 +52,7 @@ export const CORE_TOOL_NAMES = {
     FIND_ELEMENTS: 'chrome_find_elements',
     RELEASE_TAB: 'chrome_release_tab',
     SESSION_TABS: 'chrome_session_tabs',
+    OWNER_TABS: 'chrome_owner_tabs',
     WATCH_START: 'chrome_watch_start',
     WATCH_STOP: 'chrome_watch_stop',
     WATCH_LIST: 'chrome_watch_list',
@@ -631,7 +632,7 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
   {
     name: CORE_TOOL_NAMES.BROWSER.LEASE_TAB,
     description:
-      "Get a tab of your own for parallel work: several agents sharing one Chrome profile (in one MCP session or in several) must each lease a tab and pass the returned `lease` on every browser call, instead of relying on the active tab. Opens the tab in a separate, unfocused agents window. Screenshots that need a visible tab move a hidden agents-window tab to a window of its own by themselves; own_window:true (that window up front) is still the choice for chrome_computer mouse/keyboard input, which a hidden tab drops. The bridge turns `lease` into the right profile and tabId, never activates or focuses the tab, and while this MCP session holds any lease it REFUSES tab-targeting calls that carry neither `lease` nor tabId. A leased tab is off limits to every other MCP session of this bridge: a call that names it without the lease is refused (TabLeased), and a Workato call that names no tab never picks it. Whoever passes the lease uses the tab. Calls that drive a page run one at a time per tab; read-only Workato calls overlap. Leases end with chrome_release_tab, when the tab is closed, after the profile's idle timeout (default 30 minutes, set in the extension popup), or shortly after the MCP session closes. Returns {lease, tabId, windowId, profile}. To name this session's tabs (a Chrome tab group) or close all of them at once, use chrome_session_tabs.",
+      "Get a tab of your own for parallel work: several agents sharing one Chrome profile (in one MCP session or in several) must each lease a tab and pass the returned `lease` on every browser call, instead of relying on the active tab. Opens the tab in a separate, unfocused agents window. Screenshots that need a visible tab move a hidden agents-window tab to a window of its own by themselves; own_window:true (that window up front) is still the choice for chrome_computer mouse/keyboard input, which a hidden tab drops. The bridge turns `lease` into the right profile and tabId, never activates or focuses the tab, and while this MCP session holds any lease it REFUSES tab-targeting calls that carry neither `lease` nor tabId. A leased tab is off limits to every other MCP session of this bridge: a call that names it without the lease is refused (TabLeased), and a Workato call that names no tab never picks it. Whoever passes the lease uses the tab. Calls that drive a page run one at a time per tab; read-only Workato calls overlap. Leases end with chrome_release_tab, when the tab is closed, after the profile's idle timeout (default 30 minutes, set in the extension popup), or shortly after the MCP session closes. Returns {lease, tabId, windowId, profile}. To name this session's tabs (a Chrome tab group) or close all of them at once, use chrome_session_tabs. For pages the human owner should look at, use chrome_owner_tabs instead: those tabs outlive the session.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -667,6 +668,60 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
         name: {
           type: 'string',
           description: 'For action:name: 1 to 40 characters, e.g. acme/invoice-check.',
+        },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: CORE_TOOL_NAMES.BROWSER.OWNER_TABS,
+    description:
+      "Prepare pages for the human owner to look at (\"check these three records\"). Use this, not chrome_lease_tab, when the tabs are for the owner rather than for your own work: owner tabs belong to no session, so tab hygiene, lease cleanup and the end of your session never close them. Only action:'close' or the user does. open {set, tabs:[{url, note?, highlight?}], focus?} opens up to 20 tabs in one new window (unfocused unless focus:true), in a Chrome tab group titled with the set name (1 to 40 chars, e.g. 'acme/invoice-check'); opening an existing set adds to it. add {set, tabs} adds to the set's window (a new one when it is gone). note {set, tab_id, note?, highlight?} changes a tab's banner. list {set?} returns the live sets with notes and whether the owner marked each tab done. close {set} closes the set's tabs that are still open. Each tab shows a small banner at the top with the set name and your note (plain text, up to 500 chars) and a Done button, again after a reload; highlight is a CSS selector whose matches (up to 20) get an outline. Where nothing can be injected (chrome://, the Web Store) the tab still opens and its entry says banner:false. The sets are kept in the profile and survive restarts; after a browser restart tab ids change and list shows only what is live. Returns {set, window_id, tabs:[{tab_id, url, banner}]}.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['open', 'add', 'note', 'list', 'close'],
+          description:
+            'open and add put tabs in a set; note edits a banner; list shows sets; close closes a set.',
+        },
+        set: {
+          type: 'string',
+          description: 'Set name, 1 to 40 characters. Required except for list.',
+        },
+        tabs: {
+          type: 'array',
+          maxItems: 20,
+          description: 'For open and add: the tabs to open, at most 20.',
+          items: {
+            type: 'object',
+            properties: {
+              url: { type: 'string', description: 'Full URL to open.' },
+              note: {
+                type: 'string',
+                description: 'What the owner should check. Plain text, up to 500 chars.',
+              },
+              highlight: {
+                type: 'string',
+                description: 'CSS selector: matching elements (up to 20) get an outline.',
+              },
+            },
+            required: ['url'],
+          },
+        },
+        tab_id: { type: 'number', description: 'For note: the tab id from open, add or list.' },
+        note: {
+          type: 'string',
+          description: 'For note: the new banner text; an empty string removes it.',
+        },
+        highlight: {
+          type: 'string',
+          description: 'For note: the new CSS selector; an empty string removes the outline.',
+        },
+        focus: {
+          type: 'boolean',
+          description: 'For open and add: bring the window to the front. Default false.',
         },
       },
       required: ['action'],

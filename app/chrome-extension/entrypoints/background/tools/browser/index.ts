@@ -8,6 +8,7 @@ export { networkRequestTool } from './network-request';
 export { networkCaptureTool } from './network-capture';
 export { keyboardTool } from './keyboard';
 export { historyTool } from './history';
+export { ownerTabsTool } from './owner-tabs';
 export { bookmarkSearchTool, bookmarkAddTool, bookmarkDeleteTool } from './bookmark';
 export { javascriptTool } from './javascript';
 export { consoleTool } from './console';
