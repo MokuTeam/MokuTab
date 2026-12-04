@@ -1,0 +1,41 @@
+import { createErrorResponse, type ToolResult } from '@/common/tool-handler';
+import { BaseBrowserToolExecutor } from '../base-browser';
+import { TOOL_NAMES } from '@mokuhub/mokutab-shared';
+import { closeOwnerSet, listOwnerTabs, noteOwnerTab, openOwnerTabs } from '../../owner-tabs';
+
+/**
+ * chrome_owner_tabs: tabs for the human owner, outside any agent session.
+ * The reply carries no opened_tab_ids, so the bridge neither tracks these tabs
+ * nor lets tab hygiene or a session close touch them.
+ */
+class OwnerTabsTool extends BaseBrowserToolExecutor {
+  name = TOOL_NAMES.BROWSER.OWNER_TABS;
+
+  async execute(args: any): Promise<ToolResult> {
+    try {
+      let body: unknown;
+      switch (args?.action) {
+        case 'open':
+        case 'add':
+          body = await openOwnerTabs(args, args.action);
+          break;
+        case 'note':
+          body = await noteOwnerTab(args);
+          break;
+        case 'list':
+          body = await listOwnerTabs(args);
+          break;
+        case 'close':
+          body = await closeOwnerSet(args);
+          break;
+        default:
+          return createErrorResponse("action must be 'open', 'add', 'note', 'list' or 'close'.");
+      }
+      return { content: [{ type: 'text', text: JSON.stringify(body) }], isError: false };
+    } catch (error) {
+      return createErrorResponse(error instanceof Error ? error.message : String(error));
+    }
+  }
+}
+
+export const ownerTabsTool = new OwnerTabsTool();

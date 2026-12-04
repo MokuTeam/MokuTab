@@ -10,11 +10,12 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) co
 
 - **`chrome_session_tabs`** ([#23](https://github.com/MokuTeam/MokuTab/issues/23)). `name` labels an MCP session (1 to 40 characters) and puts every tab it leases or opens into a Chrome tab group with that title, with a stable color per name; renaming retitles. `list` shows the session's tabs per profile. `close` releases every lease of the session and closes every tab it leased or opened, in all profiles, and reports closed and kept tabs with reasons. Another session's tabs, the user's tabs and adopted tabs (whose lease is only released) are never closed. A session without a name keeps today's behaviour. The extension gains the `tabGroups` permission: reload it after upgrading.
 - **Profile allowlist, session lock and session profile** ([#22](https://github.com/MokuTeam/MokuTab/issues/22)), all opt-in. `MOKUTAB_AGENT_PROFILES` (a comma list) refuses any call that would reach another Chrome profile with `ProfileNotAllowed`, before anything is sent: explicit `profile`, the session pin, the default, the stdio native-host fallback, `chrome_switch_profile`, `chrome_fn_run`, `chrome_watch_start`, Workato and NetSuite tools. `chrome_switch_profile` takes `lock: true`: a locked session refuses another profile with `ProfileLocked`. `MOKUTAB_SESSION_PROFILE` on a stdio server, or the `X-MokuTab-Session-Profile` header or `session_profile` query parameter on the HTTP endpoint, starts a session pinned and locked. With none of them set, behaviour is unchanged.
+- **`chrome_owner_tabs`** ([#24](https://github.com/MokuTeam/MokuTab/issues/24)). Named sets of tabs for the human owner that outlive the agent session: `open` and `add` (up to 20 tabs per call, one window, a tab group titled with the set), `note`, `list` and `close`. Each tab shows a banner with the set name and a plain-text note (up to 500 characters) and a Done button, and can outline elements matching a CSS selector (up to 20), again after a reload. Owner tabs belong to no session: tab hygiene, lease cleanup, session close and `chrome_session_tabs` never close them, and they are not reported as tabs the session opened. The registry is kept in the profile's `chrome.storage.local`. A tab where nothing can be injected (`chrome://`) still opens with `banner: false`.
 
 ### Changed
 
-- The `chrome_lease_tab` description points to `chrome_session_tabs`, so `schema_revision` changes.
 - The `chrome_switch_profile` description and schema gain `lock`, so `schema_revision` changes.
+- The `chrome_lease_tab` description points to `chrome_session_tabs` and `chrome_owner_tabs`, so `schema_revision` changes.
 
 ### Fixed
 
