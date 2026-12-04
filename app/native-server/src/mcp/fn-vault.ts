@@ -59,6 +59,45 @@ export function normalizeCustomFieldName(name: string): string {
     .replace(/[\s?:.]+$/, '');
 }
 
+const CUSTOM_FIELD_STOP_WORDS = new Set([
+  'a',
+  'an',
+  'the',
+  'what',
+  'which',
+  'who',
+  'was',
+  'is',
+  'were',
+  'your',
+  'you',
+  'did',
+  'do',
+  'in',
+  'of',
+  'to',
+  'at',
+  'for',
+  'or',
+  'and',
+  'name',
+  'my',
+]);
+
+/** Extract normalized non-stop words for paraphrase matching on custom fields. */
+export function customFieldWords(text: string): Set<string> {
+  const cleaned = text
+    .normalize('NFKC')
+    .replace(/[\u2018\u2019\u201A\u201B\u02BC\u2032]/g, "'")
+    .toLowerCase()
+    .replace(/n't\b/g, ' not');
+  const words = new Set<string>();
+  for (const token of cleaned.split(/[^\p{L}\p{N}]+/u)) {
+    if (token && !CUSTOM_FIELD_STOP_WORDS.has(token)) words.add(token);
+  }
+  return words;
+}
+
 /** A vault problem the caller can act on (locked, missing item); never carries a secret. */
 export class VaultError extends Error {}
 
@@ -285,32 +324,54 @@ export function bitwardenVault(exec: Exec = execBw, hostOverride?: Partial<Vault
       const parsed = await getItem(item);
       const fields = Array.isArray(parsed?.fields) ? parsed.fields : [];
       // Look only at text (0) and hidden (1) fields; drop the rest of the item here.
-      let count = 0;
-      const matches: string[] = [];
+      const candidates: Array<{ name: string; value: string }> = [];
       for (const field of fields) {
         if (!field || (field.type !== 0 && field.type !== 1) || typeof field.name !== 'string') {
           continue;
         }
-        count += 1;
-        if (normalizeCustomFieldName(field.name) === target) {
-          matches.push(typeof field.value === 'string' ? field.value : '');
+        candidates.push({
+          name: field.name,
+          value: typeof field.value === 'string' ? field.value : '',
+        });
+      }
+      if (candidates.length === 0) {
+        throw new VaultError(
+          'the vault item has no custom field for this question (0 text/hidden fields)',
+        );
+      }
+      const exact = candidates.filter((c) => normalizeCustomFieldName(c.name) === target);
+      if (exact.length > 1) {
+        throw new VaultError(
+          `several custom fields of the vault item match this question (${exact.length} of ${candidates.length} text/hidden fields matched)`,
+        );
+      }
+      let winner: { name: string; value: string } | undefined = exact[0];
+      if (!winner) {
+        const queryWords = customFieldWords(name);
+        const scored = candidates
+          .map((candidate) => {
+            const fieldWords = customFieldWords(candidate.name);
+            if (fieldWords.size === 0) return { candidate, score: 0 };
+            let shared = 0;
+            for (const w of fieldWords) if (queryWords.has(w)) shared += 1;
+            return { candidate, score: shared / fieldWords.size };
+          })
+          .sort((a, b) => b.score - a.score);
+        const best = scored[0];
+        const second = scored[1]?.score ?? 0;
+        if (best && best.score >= 0.6 && second <= best.score / 2) {
+          winner = best.candidate;
         }
       }
-      if (matches.length === 0) {
+      if (!winner) {
         throw new VaultError(
-          `the vault item has no custom field for this question (${count} text/hidden ${count === 1 ? 'field' : 'fields'})`,
+          `no custom field clearly matches this question (${candidates.length} text/hidden ${candidates.length === 1 ? 'field' : 'fields'})`,
         );
       }
-      if (matches.length > 1) {
-        throw new VaultError(
-          `several custom fields of the vault item match this question (${matches.length} of ${count} text/hidden fields matched)`,
-        );
-      }
-      const value = matches[0];
-      if (!value || value.trim() === '') {
+      if (!winner.value || winner.value.trim() === '') {
         throw new VaultError('the matching custom field of the vault item has no value');
       }
-      return value;
+      return winner.value;
     },
     async uris(item) {
       const parsed = await getItem(item);

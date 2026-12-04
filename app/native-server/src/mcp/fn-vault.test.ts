@@ -456,7 +456,8 @@ describe('getCustom', () => {
       .getCustom(ITEM, "What was your first pet's name?")
       .catch((e) => e);
     expect(errNone).toBeInstanceOf(VaultError);
-    expect(errNone.message).toMatch(/the vault item has no custom field for this question/);
+    expect(errNone.message).toMatch(/no custom field clearly matches this question/);
+    expect(errNone.message).not.toContain('Unrelated question?');
     expect(errNone.message).not.toContain(OTHER_SECRET);
     expect(errNone.message).not.toContain(LOGIN_PASSWORD);
 
@@ -489,5 +490,85 @@ describe('getCustom', () => {
   test('requires a UUID item id', async () => {
     const vault = makeVault([]);
     await expect(vault.getCustom('not-a-uuid', 'Question?')).rejects.toThrow(/by its id/);
+  });
+
+  test('word-overlap tier matches paraphrased fields and rejects ambiguous or weak matches', async () => {
+    const paraphrased = makeVault([
+      { name: 'City you met spouse or significant other', value: 'met-city-placeholder', type: 0 },
+      { name: 'Childhood best friend', value: 'friend-placeholder', type: 1 },
+      { name: 'First car make and model', value: 'car-placeholder', type: 0 },
+      { name: 'Street you grew up on', value: 'street-placeholder', type: 1 },
+    ]);
+
+    expect(
+      await paraphrased.getCustom(ITEM, 'In what city did you meet your spouse/significant other?'),
+    ).toBe('met-city-placeholder');
+    expect(await paraphrased.getCustom(ITEM, "Who was your childhood best friend's name?")).toBe(
+      'friend-placeholder',
+    );
+    expect(
+      await paraphrased.getCustom(ITEM, 'What was the make and model of your first car?'),
+    ).toBe('car-placeholder');
+    expect(await paraphrased.getCustom(ITEM, 'On which street did you grow up?')).toBe(
+      'street-placeholder',
+    );
+
+    // A single shared word across a multi-word field fails (score 1/5 = 0.2 < 0.6).
+    const weakErr = await paraphrased
+      .getCustom(ITEM, 'What city has the biggest park?')
+      .catch((e) => e);
+    expect(weakErr).toBeInstanceOf(VaultError);
+    expect(weakErr.message).toMatch(/no custom field clearly matches this question/);
+    expect(weakErr.message).not.toContain('City');
+    expect(weakErr.message).not.toContain('met-city-placeholder');
+    expect(weakErr.message).not.toContain(LOGIN_PASSWORD);
+
+    // Two fields matching equally fail, exposing neither field names nor values.
+    const tied = makeVault([
+      { name: 'Childhood nickname', value: 'nick-placeholder', type: 0 },
+      { name: 'Childhood friend', value: 'pal-placeholder', type: 1 },
+      { name: 'First school attended', value: 'school-placeholder', type: 0 },
+      { name: 'Birth hospital city', value: 'hospital-placeholder', type: 1 },
+    ]);
+    const tiedErr = await tied
+      .getCustom(ITEM, 'What was your childhood nickname or friend?')
+      .catch((e) => e);
+    expect(tiedErr).toBeInstanceOf(VaultError);
+    expect(tiedErr.message).toMatch(/no custom field clearly matches this question/);
+    expect(tiedErr.message).not.toContain('Childhood');
+    expect(tiedErr.message).not.toContain('nick-placeholder');
+    expect(tiedErr.message).not.toContain('pal-placeholder');
+    expect(tiedErr.message).not.toContain(LOGIN_PASSWORD);
+
+    // Runner-up above half of the best score also fails (best 1.0, second 0.67 > 0.5).
+    const close = makeVault([
+      { name: 'First pet breed', value: 'breed-placeholder', type: 0 },
+      { name: 'First pet favorite toy', value: 'toy-placeholder', type: 1 },
+      { name: 'Favorite childhood movie', value: 'movie-placeholder', type: 0 },
+      { name: 'Favorite vacation spot', value: 'spot-placeholder', type: 1 },
+    ]);
+    const closeErr = await close
+      .getCustom(ITEM, 'What was your first pet breed and favorite toy?')
+      .catch((e) => e);
+    expect(closeErr).toBeInstanceOf(VaultError);
+    expect(closeErr.message).toMatch(/no custom field clearly matches this question/);
+    expect(closeErr.message).not.toContain('breed');
+    expect(closeErr.message).not.toContain('breed-placeholder');
+    expect(closeErr.message).not.toContain('toy-placeholder');
+  });
+
+  test('word-overlap tier expands n\u2019t, prefers exact Tier 1 match, and ignores boolean/linked fields', async () => {
+    const vault = makeVault([
+      { name: 'Place you would not visit again', value: 'place-placeholder', type: 0 },
+      { name: 'City you grew up in', value: 'city-placeholder', type: 1 },
+      { name: 'City you grew up in', value: 'bool-ignored', type: 2 },
+      { name: 'City you grew up in', value: 'linked-ignored', type: 3 },
+      { name: 'City you grew up in extra', value: 'extra-placeholder', type: 0 },
+    ]);
+    expect(await vault.getCustom(ITEM, 'What place wouldn\u2019t you visit again?')).toBe(
+      'place-placeholder',
+    );
+    // Exact Tier 1 match wins even though another field shares all its words.
+    expect(await vault.getCustom(ITEM, 'City you grew up in?')).toBe('city-placeholder');
   });
 });
