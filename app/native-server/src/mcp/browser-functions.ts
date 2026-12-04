@@ -15,6 +15,7 @@
  * approval itself stays with the calling agent and its user.
  */
 
+import { assertProfileAllowed } from '../server/profile-policy';
 import * as fs from 'fs';
 import * as path from 'path';
 import { randomBytes } from 'crypto';
@@ -180,6 +181,8 @@ export interface FnCallContext {
   callProfile: string | null;
   /** Profile this MCP session is pinned to, if any. */
   sessionProfile: string | null;
+  /** The session is locked to sessionProfile (chrome_switch_profile lock). */
+  sessionLocked?: boolean;
   journal?: SessionJournal;
   signal?: AbortSignal;
 }
@@ -379,6 +382,13 @@ function pickProfile(def: FnDefinition, ctx: FnCallContext, deps: FnDeps): strin
   const profile =
     ctx.callProfile || def.target.profile || ctx.sessionProfile || deps.activeProfile();
   if (!profile) throw new Error('no Chrome profile is connected');
+  assertProfileAllowed(profile);
+  if (ctx.sessionLocked && ctx.sessionProfile && profile !== ctx.sessionProfile) {
+    throw new Error(
+      `ProfileLocked: this session is locked to profile "${ctx.sessionProfile}" and cannot ` +
+        `use profile "${profile}". Nothing was sent to the browser.`,
+    );
+  }
   if (!deps.connectedProfiles().includes(profile)) {
     throw new Error(
       `profile "${profile}" is not connected (connected: ${JSON.stringify(deps.connectedProfiles())})`,

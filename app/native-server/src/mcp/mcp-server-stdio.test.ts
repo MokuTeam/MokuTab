@@ -39,6 +39,7 @@ jest.mock('@modelcontextprotocol/sdk/client/streamableHttp.js', () => ({
   }),
 }));
 
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { closeUpstreamSession, ensureMcpClient } from './mcp-server-stdio';
 
 describe('stdio proxy upstream session lifecycle', () => {
@@ -47,6 +48,23 @@ describe('stdio proxy upstream session lifecycle', () => {
     jest.restoreAllMocks();
     mockClients.length = 0;
     mockTransports.length = 0;
+  });
+
+  test('MOKUTAB_SESSION_PROFILE becomes the session profile header, and is absent otherwise', async () => {
+    const ctor = StreamableHTTPClientTransport as unknown as jest.Mock;
+    await ensureMcpClient();
+    expect((ctor.mock.calls.at(-1) as any[])[1]).toEqual({});
+    await closeUpstreamSession();
+
+    process.env.MOKUTAB_SESSION_PROFILE = 'agent';
+    try {
+      await ensureMcpClient();
+    } finally {
+      delete process.env.MOKUTAB_SESSION_PROFILE;
+    }
+    expect((ctor.mock.calls.at(-1) as any[])[1]).toEqual({
+      requestInit: { headers: { 'x-mokutab-session-profile': 'agent' } },
+    });
   });
 
   test('closes old upstream session before building a replacement client when ping fails', async () => {

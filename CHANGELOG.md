@@ -4,6 +4,16 @@ All notable changes to MokuTab, called WorkatoMCP before 2.0. Versions refer to 
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions. Dates are the commit dates of the corresponding release.
 
+## Unreleased
+
+### Added
+
+- **Profile allowlist, session lock and session profile** ([#22](https://github.com/MokuTeam/MokuTab/issues/22)), all opt-in. `MOKUTAB_AGENT_PROFILES` (a comma list) refuses any call that would reach another Chrome profile with `ProfileNotAllowed`, before anything is sent: explicit `profile`, the session pin, the default, the stdio native-host fallback, `chrome_switch_profile`, `chrome_fn_run`, `chrome_watch_start`, Workato and NetSuite tools. `chrome_switch_profile` takes `lock: true`: a locked session refuses another profile with `ProfileLocked`. `MOKUTAB_SESSION_PROFILE` on a stdio server, or the `X-MokuTab-Session-Profile` header or `session_profile` query parameter on the HTTP endpoint, starts a session pinned and locked. With none of them set, behaviour is unchanged.
+
+### Changed
+
+- The `chrome_switch_profile` description and schema gain `lock`, so `schema_revision` changes.
+
 ## bridge 2.6.1 · shared 2.6.1 (2026-12-04)
 
 ### Added
