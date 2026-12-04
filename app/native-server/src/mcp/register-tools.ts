@@ -48,10 +48,12 @@ import {
 } from './auto-file';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { profileRegistry } from '../server/profile-registry';
+import { SessionTabs } from './session-tabs';
 import {
   LEASE_ARG,
   LEASE_TAB_TOOL,
   RELEASE_TAB_TOOL,
+  SESSION_TABS_TOOL,
   applyLease,
   bridgeLeases,
   bridgeTrackedTabs,
@@ -71,6 +73,7 @@ import {
 import {
   getProfileIdleMinutes,
   markSessionClosed,
+  safeAutoCloseTab,
   scheduleBridgeSweep,
   sweepBridgeTabs,
 } from './tab-hygiene';
@@ -545,6 +548,18 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
     }
   };
 
+  const sessionTabs = new SessionTabs({
+    owner: sessionKey,
+    leases,
+    tracked: bridgeTrackedTabs,
+    send: (profile, payload, type, timeoutMs) =>
+      profileRegistry.sendRequest(profile, payload, type, timeoutMs),
+    closeLeaseTab,
+    closeTrackedTab: (profile, tabId, lastUsed) =>
+      safeAutoCloseTab(profile, tabId, { kind: 'tracked', lastUsed }),
+    rescan: () => scheduleBridgeSweep(),
+  });
+
   /**
    * The window of `tabId` in `profile`, or null when the profile has no such
    * tab. Reads get_windows_and_tabs once: cheap, and it proves the tab exists
@@ -657,6 +672,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
     } else {
       scheduleBridgeSweep(now);
     }
+    await sessionTabs.group(target, [tabId]);
     const idleMinutes = getProfileIdleMinutes(target);
     const idleNote =
       idleMinutes === null
@@ -954,6 +970,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
         return await handleLeaseTab(routed.args, getRoutingProfile(routed.profile), signal);
       }
       if (name === RELEASE_TAB_TOOL) return await handleReleaseTab(routed.args);
+      if (name === SESSION_TABS_TOOL) return await sessionTabs.handle(routed.args);
 
       // A lease names both the profile and the tab of this call.
       let leaseProfile: string | null = null;
@@ -1141,12 +1158,15 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
         if (!effectiveProfile) return cleaned;
         const now = Date.now();
         let changed = false;
+        const newlyTracked: number[] = [];
         for (const id of openedIds) {
           if (!leases.findByTab(effectiveProfile, id)) {
             bridgeTrackedTabs.track(effectiveProfile, id, sessionKey, now);
+            newlyTracked.push(id);
             changed = true;
           }
         }
+        if (newlyTracked.length > 0) void sessionTabs.group(effectiveProfile, newlyTracked);
         if (typeof effectiveArgs?.tabId !== 'number' && toolTargetsTab(name) && !cleaned?.isError) {
           const reported = extractResultTabId(cleaned);
           if (reported !== null) {

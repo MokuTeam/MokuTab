@@ -23,7 +23,7 @@ import { CORE_TOOL_NAMES, CORE_TOOL_SCHEMAS } from '@mokuhub/mokutab-shared';
 import { CORE_AUTO_FILE_RULES, CORE_READ_TOOLS, SCREENSHOT_TOOL } from './auto-file';
 import { BRIDGE_INFO_TOOL } from './bridge-info';
 import { RELOAD_EXTENSION_TOOL } from './reload-extension';
-import { LEASE_TAB_TOOL, RELEASE_TAB_TOOL } from './tab-leases';
+import { LEASE_TAB_TOOL, RELEASE_TAB_TOOL, SESSION_TABS_TOOL } from './tab-leases';
 import {
   FN_DRAFT_TOOL,
   FN_GET_TOOL,
@@ -44,7 +44,13 @@ function knownCoreNames(): Set<string> {
 const NAME_SETS: Record<string, string[]> = {
   CORE_READ_TOOLS: [...CORE_READ_TOOLS],
   'CORE_AUTO_FILE_RULES.advertised': [...(CORE_AUTO_FILE_RULES.advertised ?? [])],
-  singletons: [BRIDGE_INFO_TOOL, RELOAD_EXTENSION_TOOL, LEASE_TAB_TOOL, RELEASE_TAB_TOOL],
+  singletons: [
+    BRIDGE_INFO_TOOL,
+    RELOAD_EXTENSION_TOOL,
+    LEASE_TAB_TOOL,
+    RELEASE_TAB_TOOL,
+    SESSION_TABS_TOOL,
+  ],
   screenshot: [SCREENSHOT_TOOL],
   'browser-functions': [
     FN_LIST_TOOL,

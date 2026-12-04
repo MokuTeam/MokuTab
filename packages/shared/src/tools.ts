@@ -51,6 +51,7 @@ export const CORE_TOOL_NAMES = {
     SEARCH_PAGE: 'chrome_search_page',
     FIND_ELEMENTS: 'chrome_find_elements',
     RELEASE_TAB: 'chrome_release_tab',
+    SESSION_TABS: 'chrome_session_tabs',
     WATCH_START: 'chrome_watch_start',
     WATCH_STOP: 'chrome_watch_stop',
     WATCH_LIST: 'chrome_watch_list',
@@ -630,7 +631,7 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
   {
     name: CORE_TOOL_NAMES.BROWSER.LEASE_TAB,
     description:
-      "Get a tab of your own for parallel work: several agents sharing one Chrome profile (in one MCP session or in several) must each lease a tab and pass the returned `lease` on every browser call, instead of relying on the active tab. Opens the tab in a separate, unfocused agents window. Screenshots that need a visible tab move a hidden agents-window tab to a window of its own by themselves; own_window:true (that window up front) is still the choice for chrome_computer mouse/keyboard input, which a hidden tab drops. The bridge turns `lease` into the right profile and tabId, never activates or focuses the tab, and while this MCP session holds any lease it REFUSES tab-targeting calls that carry neither `lease` nor tabId. A leased tab is off limits to every other MCP session of this bridge: a call that names it without the lease is refused (TabLeased), and a Workato call that names no tab never picks it. Whoever passes the lease uses the tab. Calls that drive a page run one at a time per tab; read-only Workato calls overlap. Leases end with chrome_release_tab, when the tab is closed, after the profile's idle timeout (default 30 minutes, set in the extension popup), or shortly after the MCP session closes. Returns {lease, tabId, windowId, profile}.",
+      "Get a tab of your own for parallel work: several agents sharing one Chrome profile (in one MCP session or in several) must each lease a tab and pass the returned `lease` on every browser call, instead of relying on the active tab. Opens the tab in a separate, unfocused agents window. Screenshots that need a visible tab move a hidden agents-window tab to a window of its own by themselves; own_window:true (that window up front) is still the choice for chrome_computer mouse/keyboard input, which a hidden tab drops. The bridge turns `lease` into the right profile and tabId, never activates or focuses the tab, and while this MCP session holds any lease it REFUSES tab-targeting calls that carry neither `lease` nor tabId. A leased tab is off limits to every other MCP session of this bridge: a call that names it without the lease is refused (TabLeased), and a Workato call that names no tab never picks it. Whoever passes the lease uses the tab. Calls that drive a page run one at a time per tab; read-only Workato calls overlap. Leases end with chrome_release_tab, when the tab is closed, after the profile's idle timeout (default 30 minutes, set in the extension popup), or shortly after the MCP session closes. Returns {lease, tabId, windowId, profile}. To name this session's tabs (a Chrome tab group) or close all of them at once, use chrome_session_tabs.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -648,6 +649,27 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
         },
       },
       required: [],
+    },
+  },
+  {
+    name: CORE_TOOL_NAMES.BROWSER.SESSION_TABS,
+    description:
+      "Name this MCP session's tabs and close them all in one call. action:'name' (name: 1 to 40 chars, e.g. 'acme/invoice-check') puts every tab this session leases or opens, now and later, into a Chrome tab group with that title in the tab's window; renaming retitles them. A session without a name gets no group. action:'list' shows this session's tabs per profile (tabId, url, title, lease, group_title). action:'close' releases every lease of this session and closes every tab it leased or opened, in all profiles: never another session's tab, never a tab the user opened, and an adopted tab (chrome_lease_tab adopt_tab_id) stays open once its lease is released. Returns {closed, kept} with a reason for each kept tab.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['name', 'list', 'close'],
+          description:
+            'name: label the session and group its tabs. list: show them. close: release and close them all.',
+        },
+        name: {
+          type: 'string',
+          description: 'For action:name: 1 to 40 characters, e.g. acme/invoice-check.',
+        },
+      },
+      required: ['action'],
     },
   },
   {

@@ -36,6 +36,7 @@ import { firstText, readContextBlock } from './tool-result';
 
 export const LEASE_TAB_TOOL = CORE_TOOL_NAMES.BROWSER.LEASE_TAB;
 export const RELEASE_TAB_TOOL = CORE_TOOL_NAMES.BROWSER.RELEASE_TAB;
+export const SESSION_TABS_TOOL = CORE_TOOL_NAMES.BROWSER.SESSION_TABS;
 export const LEASE_ARG = 'lease';
 export {
   DEFAULT_IDLE_CLOSE_MINUTES,
@@ -280,6 +281,11 @@ export class LeaseTable {
     return ids;
   }
 
+  /** The leases `owner` holds. */
+  ownedLeases(owner: string): TabLease[] {
+    return [...this.leases.values()].filter((l) => l.owner === owner);
+  }
+
   /** The lease tokens of `owner`. */
   ids(owner: string): string[] {
     return [...this.leases.values()].filter((l) => l.owner === owner).map((l) => l.lease);
@@ -412,6 +418,11 @@ export class TrackedTabTable {
       if (due !== null && (earliest === null || due < earliest)) earliest = due;
     }
     return earliest;
+  }
+
+  /** The tabs `owner` opened without a lease. */
+  ownedTabs(owner: string): TrackedTab[] {
+    return [...this.entries.values()].filter((entry) => entry.owner === owner);
   }
 
   summary(now: number, owner: string) {

@@ -4,6 +4,16 @@ All notable changes to MokuTab, called WorkatoMCP before 2.0. Versions refer to 
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions. Dates are the commit dates of the corresponding release.
 
+## Unreleased
+
+### Added
+
+- **`chrome_session_tabs`** ([#23](https://github.com/MokuTeam/MokuTab/issues/23)). `name` labels an MCP session (1 to 40 characters) and puts every tab it leases or opens into a Chrome tab group with that title, with a stable color per name; renaming retitles. `list` shows the session's tabs per profile. `close` releases every lease of the session and closes every tab it leased or opened, in all profiles, and reports closed and kept tabs with reasons. Another session's tabs, the user's tabs and adopted tabs (whose lease is only released) are never closed. A session without a name keeps today's behaviour. The extension gains the `tabGroups` permission: reload it after upgrading.
+
+### Changed
+
+- The `chrome_lease_tab` description points to `chrome_session_tabs`, so `schema_revision` changes.
+
 ## bridge 2.6.1 · shared 2.6.1 (2026-12-04)
 
 ### Added
