@@ -49,6 +49,12 @@ import {
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { profileRegistry } from '../server/profile-registry';
 import {
+  allowedProfiles,
+  assertProfileAllowed,
+  assertUnnamedRouteAllowed,
+  profileNotAllowedMessage,
+} from '../server/profile-policy';
+import {
   LEASE_ARG,
   LEASE_TAB_TOOL,
   RELEASE_TAB_TOOL,
@@ -202,6 +208,8 @@ export interface SessionContext {
    * re-checked before the next call is routed.
    */
   generation: number;
+  /** Set by chrome_switch_profile lock:true or the session profile env: no other profile for this session. */
+  locked?: boolean;
 }
 
 interface ToolRouter {
@@ -215,6 +223,11 @@ export interface ToolRouterOptions {
   modules?: readonly BridgeModule[];
   /** Which modules are on; defaults to the bridge config file. */
   switch?: ModuleSwitchView;
+  /**
+   * Start the session pinned and locked to this profile (MOKUTAB_SESSION_PROFILE
+   * on the stdio proxy, a header or query parameter on the HTTP endpoint).
+   */
+  sessionProfile?: string;
 }
 
 const CANCELLED_TEXT =
@@ -366,6 +379,7 @@ async function sendRequestToExtension(
   profile: string | null = null,
 ): Promise<any> {
   if (profile) {
+    assertProfileAllowed(profile);
     requireConnectedProfile(profile);
     try {
       return await profileRegistry.sendRequest(
@@ -386,6 +400,7 @@ async function sendRequestToExtension(
 
   const activeProfile = profileRegistry.getActiveProfile();
   if (activeProfile) {
+    assertProfileAllowed(activeProfile);
     try {
       return await profileRegistry.sendRequest(
         activeProfile,
@@ -406,7 +421,9 @@ async function sendRequestToExtension(
   }
 
   // No Chrome profile is connected at all: the legacy stdio host is the only
-  // transport left, and the caller is told that is what happened.
+  // transport left, and the caller is told that is what happened. It cannot
+  // name its profile, so an agent profile allowlist refuses it.
+  assertUnnamedRouteAllowed('the legacy native-messaging host (it cannot name its profile)');
   try {
     return await nativeMessagingHostInstance.sendRequestToExtensionAndWait(
       messagePayload,
@@ -486,6 +503,40 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
 
   // One pinned tuple per MCP session (one createToolRouter per transport).
   let session: SessionContext | null = null;
+
+  // A session profile from the environment or the endpoint: pinned and locked
+  // before the first call. Outside the allowlist it is refused at that call.
+  const sessionProfileOption = options.sessionProfile?.trim() || null;
+  let sessionProfileChecked = false;
+  const startSessionProfile = (): CallToolResult | null => {
+    if (!sessionProfileOption || sessionProfileChecked) return null;
+    const allowed = allowedProfiles();
+    if (allowed !== null && !allowed.includes(sessionProfileOption)) {
+      // Stays unchecked: every call of this session is refused the same way.
+      return routeError(
+        profileNotAllowedMessage(`the session profile "${sessionProfileOption}"`, allowed),
+      );
+    }
+    sessionProfileChecked = true;
+    session = {
+      profile: sessionProfileOption,
+      tabId: null,
+      modules: {},
+      pinned_at: new Date().toISOString(),
+      generation: profileRegistry.getGeneration(),
+      locked: true,
+    };
+    return null;
+  };
+
+  /** ProfileLocked: a locked session names no other profile. */
+  const lockRefusal = (named: string | null): string | null => {
+    if (!session?.locked || named === null || named === session.profile) return null;
+    return (
+      `ProfileLocked: this session is locked to profile "${session.profile}" and cannot ` +
+      `use profile "${named}". Nothing was sent to the browser.`
+    );
+  };
 
   const getRoutingProfile = (callProfile: string | null): string | null =>
     callProfile || session?.profile || null;
@@ -579,6 +630,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
   ): Promise<CallToolResult> => {
     const target = profile ?? profileRegistry.getActiveProfile();
     if (!target) return routeError('Error: no Chrome profile is connected to lease a tab in.');
+    assertProfileAllowed(target);
     requireConnectedProfile(target);
 
     let tabId: number;
@@ -765,6 +817,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
         Object.assign(summary, module.session.summary(session.modules[module.id]));
     }
     summary.pinned_at = session.pinned_at;
+    if (session.locked) summary.locked = true;
     return summary;
   };
 
@@ -813,6 +866,9 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
     signal?: AbortSignal,
   ): Promise<CallToolResult> => {
     try {
+      const sessionRefusal = startSessionProfile();
+      if (sessionRefusal) return sessionRefusal;
+
       // 0. An alias runs the tool it names, while the module keeping it is on.
       // Everything below sees the real name, so routing, the pin, strict mode
       // and auto-file treat the two names alike.
@@ -835,6 +891,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
         void sweepBridgeTabs(now);
         const defaultProfile = profileRegistry.getActiveProfile();
         const connected = profileRegistry.getConnectedProfiles();
+        const agentProfiles = allowedProfiles();
         return {
           content: [
             {
@@ -847,6 +904,8 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
                   session_context: sessionSummary(),
                   server_default_profile: defaultProfile,
                   connected_profiles: connected,
+                  ...(agentProfiles ? { agent_profiles: agentProfiles } : {}),
+                  ...(session?.locked ? { session_locked: true } : {}),
                   leases: leases.summary(now, sessionKey),
                   opened_tabs: bridgeTrackedTabs.summary(now, sessionKey),
                   routing_note: session
@@ -873,6 +932,9 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
         if (!targetProfile) {
           return routeError('Error: target profile parameter is required.');
         }
+        assertProfileAllowed(targetProfile);
+        const switchLocked = lockRefusal(targetProfile);
+        if (switchLocked) return routeError(switchLocked);
         if (!isConnectedProfile(targetProfile)) {
           return routeError(
             `Error: profile "${targetProfile}" is not connected. Connected profiles: ${JSON.stringify(
@@ -899,6 +961,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
           modules: {},
           pinned_at: new Date().toISOString(),
           generation: profileRegistry.getGeneration(),
+          ...(session?.locked || args?.lock === true ? { locked: true } : {}),
         };
 
         // Each module that pins more than the tab reads it off the tab now.
@@ -923,6 +986,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
               type: 'text',
               text:
                 `Successfully switched this MCP session to profile context: "${targetProfile}"` +
+                (pinned.locked ? ' (locked: this session cannot use another profile)' : '') +
                 (pinned.tabId !== null ? ` and ${tabLabel}: ${pinned.tabId}` : '') +
                 pinning
                   .map((module) => module.session!.describe(pinned.modules[module.id]))
@@ -937,9 +1001,17 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       // Runs across every connected profile, so it bypasses profile routing.
       if (isReloadExtensionTool(name)) {
         return handleReloadExtensionCall(args, {
-          connectedProfiles: () => profileRegistry.getConnectedProfiles(),
+          connectedProfiles: () => {
+            const allowed = allowedProfiles();
+            const connected = profileRegistry.getConnectedProfiles();
+            return allowed ? connected.filter((p) => allowed.includes(p)) : connected;
+          },
           connectionSerial: (profile) => profileRegistry.getConnectionSerial(profile),
-          defaultProfile: () => profileRegistry.getActiveProfile(),
+          defaultProfile: () => {
+            const active = profileRegistry.getActiveProfile();
+            const allowed = allowedProfiles();
+            return active && allowed && !allowed.includes(active) ? null : active;
+          },
           request: (profile, type, payload, timeoutMs) =>
             profileRegistry.sendRequest(profile, payload, type, timeoutMs),
           sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -949,6 +1021,11 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
 
       void sweepBridgeTabs();
       const routed = extractRoutedArgs(args);
+      if (routed.profile !== null && !isBridgeInfoTool(name)) {
+        assertProfileAllowed(routed.profile);
+        const locked = lockRefusal(routed.profile);
+        if (locked) return routeError(locked);
+      }
       if (name === LEASE_TAB_TOOL) {
         // Awaited here so a rejection becomes a tool error, not a protocol error.
         return await handleLeaseTab(routed.args, getRoutingProfile(routed.profile), signal);
@@ -966,6 +1043,8 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
               `but the call passed profile "${routed.profile}".`,
           );
         }
+        const leaseLocked = lockRefusal(applied.lease.profile);
+        if (leaseLocked) return routeError(leaseLocked);
         routed.args = applied.args;
         leaseProfile = applied.lease.profile;
       }
@@ -975,6 +1054,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       // Watches live in the bridge, outside any one session; start reads its tabs
       // in the routed profile.
       if (isWatchTool(name)) {
+        if (name === WATCH_START_TOOL && effectiveProfile) assertProfileAllowed(effectiveProfile);
         // A watch runs its script in the tabs it names: not in a tab another
         // session leased. (A url pattern still reads every tab it matches.)
         if (name === WATCH_START_TOOL && Array.isArray(routed.args.tabIds)) {
@@ -1003,6 +1083,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
           {
             callProfile: routed.profile,
             sessionProfile: session?.profile ?? null,
+            sessionLocked: session?.locked === true,
             journal: bridgeJournals.get(sessionKey),
             signal,
           },
@@ -1131,6 +1212,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
             connected_profiles: profileRegistry.getConnectedProfiles(),
             session_context: sessionSummary(),
             default_profile: profileRegistry.getActiveProfile(),
+            agent_profiles: allowedProfiles(),
           },
           servedCatalogue(),
         );

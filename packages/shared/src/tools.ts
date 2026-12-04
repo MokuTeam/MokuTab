@@ -2144,7 +2144,8 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
       'specific Workato tab id so browser focus changes do not retarget the session. ' +
       'With a tabId the bridge also pins that tab workspace/environment and returns it: later ' +
       'writes are refused when the tab moved to another workspace, and a pinned session never ' +
-      'falls back to another profile or transport.',
+      'falls back to another profile or transport. lock:true also refuses any later call naming ' +
+      'another profile for the rest of the MCP session.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2157,6 +2158,12 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
           type: 'number',
           description:
             'Optional Workato tab id to pin for this MCP session. Get it from get_windows_and_tabs.',
+        },
+        lock: {
+          type: 'boolean',
+          description:
+            'Lock the session to this profile: a call naming another profile (ProfileLocked) and a ' +
+            'later switch to another profile are refused. Lasts as long as the MCP session.',
         },
       },
       required: ['profile'],

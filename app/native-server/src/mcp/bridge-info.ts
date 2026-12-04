@@ -125,6 +125,8 @@ export interface BridgeInfoContext {
   session_context: unknown;
   /** The bridge's default profile when this session pinned nothing. */
   default_profile?: string | null;
+  /** MOKUTAB_AGENT_PROFILES, when set. */
+  agent_profiles?: string[] | null;
 }
 
 export interface BridgeInfo {
@@ -135,6 +137,8 @@ export interface BridgeInfo {
   connected_profiles: string[];
   session_context: unknown;
   default_profile: string | null;
+  /** Present only while the agent profile allowlist is on. */
+  agent_profiles?: string[];
   node_version: string;
   platform: string;
   versions_read: { bridge: string | null; shared: string | null };
@@ -177,6 +181,7 @@ export function buildBridgeInfo(
     connected_profiles: context.connected_profiles,
     session_context: context.session_context ?? null,
     default_profile: context.default_profile ?? null,
+    ...(context.agent_profiles ? { agent_profiles: context.agent_profiles } : {}),
     node_version: options.nodeVersion ?? process.version,
     platform: options.platform ?? `${process.platform}-${process.arch}`,
     versions_read: { bridge: bridge.source, shared: shared.source },

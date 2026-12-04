@@ -13,6 +13,8 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { INSTALLED_MODULES } from '../modules';
 import { moduleSwitch } from './module-switch';
+import { SESSION_PROFILE_ENV, SESSION_PROFILE_HEADER } from '../server/profile-policy';
+import { readEnv } from '../env';
 import { listedToolSchemas, withAliasToolSchemas } from './catalogue';
 import { withProfileRoutingToolSchemas } from './register-tools';
 import { buildServerInstructions, SERVER_NAME, serverVersion } from './server-identity';
@@ -127,7 +129,14 @@ export const ensureMcpClient = async () => {
 
     const config = loadConfig();
     mcpClient = new Client({ name: 'Mcp Chrome Proxy', version: '1.0.0' }, { capabilities: {} });
-    const transport = new StreamableHTTPClientTransport(new URL(config.url), {});
+    // MOKUTAB_SESSION_PROFILE pins and locks the upstream session to a profile
+    // from its first call; the bridge refuses one outside MOKUTAB_AGENT_PROFILES.
+    const sessionProfile = readEnv(SESSION_PROFILE_ENV)?.trim();
+    const transport = new StreamableHTTPClientTransport(new URL(config.url), {
+      ...(sessionProfile
+        ? { requestInit: { headers: { [SESSION_PROFILE_HEADER]: sessionProfile } } }
+        : {}),
+    });
     mcpTransport = transport;
     await mcpClient.connect(transport);
     return mcpClient;
