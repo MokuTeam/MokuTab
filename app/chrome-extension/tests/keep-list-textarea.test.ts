@@ -85,6 +85,8 @@ describe('the keep list textarea', () => {
     const { textarea, saved, patterns } = mountSettings();
     textarea.dispatchEvent(new Event('focus'));
     await type(textarea, '# inbox\n\n  mail.example.com/*  \n');
+    // Still the user's own text while the field has focus.
+    expect(textarea.value).toBe('# inbox\n\n  mail.example.com/*  \n');
     textarea.dispatchEvent(new Event('blur'));
     await nextTick();
     expect(textarea.value).toBe('mail.example.com/*');
