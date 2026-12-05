@@ -97,8 +97,9 @@ export class SessionTabs {
   }
 
   /**
-   * `profile` is the profile the call was routed to: when it names one, `name`,
-   * `list` and `close` work on this session's tabs in that profile only.
+   * `profile` is the profile the call was routed to: when it names one, `list`
+   * and `close` work on this session's tabs in that profile only. `name` is
+   * session-wide (one title for every profile), so it ignores it.
    */
   async handle(
     args: Record<string, unknown>,
@@ -106,7 +107,7 @@ export class SessionTabs {
   ): Promise<CallToolResult> {
     switch (args?.action) {
       case 'name':
-        return this.rename(args.name, profile);
+        return this.rename(args.name);
       case 'list':
         return this.list(profile);
       case 'close':
@@ -116,7 +117,7 @@ export class SessionTabs {
     }
   }
 
-  private async rename(raw: unknown, only: string | null): Promise<CallToolResult> {
+  private async rename(raw: unknown): Promise<CallToolResult> {
     const name = typeof raw === 'string' ? raw.trim() : '';
     if (name.length < 1 || name.length > MAX_SESSION_NAME_CHARS) {
       return refusal(`name must be 1 to ${MAX_SESSION_NAME_CHARS} characters.`);
@@ -125,7 +126,7 @@ export class SessionTabs {
     this.title = name;
     const grouped: Array<{ profile: string; tab_ids: number[] }> = [];
     const failed: Array<{ profile: string; tab_ids: number[] }> = [];
-    for (const [profile, entries] of this.byProfile(only)) {
+    for (const [profile, entries] of this.byProfile()) {
       // An adopted tab may be the user's: it is never moved into a group.
       const tabIds = entries.filter((e) => !e.lease?.adopted).map((e) => e.tabId);
       if (tabIds.length === 0) continue;
