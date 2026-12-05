@@ -114,7 +114,7 @@
           spellcheck="false"
           :placeholder="getMessage('tabKeepPlaceholder')"
           :value="keepDraft"
-          @focus="keepFocused = true"
+          @focus="onKeepPatternsFocus()"
           @input="onKeepPatternsInput($event)"
           @blur="onKeepPatternsBlur()"
         ></textarea>
@@ -221,6 +221,8 @@ const toggleIdleClose = () => {
 // a `# comment` or a trailing space is not removed under the caret.
 const keepDraft = ref(props.tabKeepPatterns.join('\n'));
 const keepFocused = ref(false);
+// Set by typing, cleared on focus: a focus and blur alone must not save.
+const keepTyped = ref(false);
 
 watch(
   () => props.tabKeepPatterns.join('\n'),
@@ -230,13 +232,27 @@ watch(
 );
 
 // Saved as the user types, so closing the popup mid-edit loses nothing.
+const onKeepPatternsFocus = () => {
+  keepFocused.value = true;
+  keepTyped.value = false;
+};
+
 const onKeepPatternsInput = (event: Event) => {
+  keepTyped.value = true;
   keepDraft.value = (event.target as HTMLTextAreaElement).value;
   emit('update-tab-keep', normalizeKeepPatterns(keepDraft.value));
 };
 
 const onKeepPatternsBlur = () => {
   keepFocused.value = false;
+  if (!keepTyped.value) {
+    // Nothing was typed: save nothing (the popup may have failed to read the
+    // list, and writing its empty fallback back would erase the stored one),
+    // and show the saved list, which may have changed while the field had focus.
+    keepDraft.value = props.tabKeepPatterns.join('\n');
+    return;
+  }
+  keepTyped.value = false;
   const normalized = normalizeKeepPatterns(keepDraft.value);
   // Show what was kept: comments, blanks and over-limit lines are dropped on save.
   keepDraft.value = normalized.join('\n');

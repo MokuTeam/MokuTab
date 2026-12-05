@@ -109,6 +109,47 @@ describe('the keep list textarea', () => {
     expect(textarea.value).toBe('draft in progress\n');
   });
 
+  it('focus and blur without typing save nothing', async () => {
+    const { textarea, saved } = mountSettings(['a.example.com/*']);
+    textarea.dispatchEvent(new Event('focus'));
+    textarea.dispatchEvent(new Event('blur'));
+    await nextTick();
+    expect(saved).toEqual([]);
+    expect(textarea.value).toBe('a.example.com/*');
+  });
+
+  it('a list the popup could not read is not overwritten by a click into the field and out', async () => {
+    // readTabKeepPatterns answers [] on a storage error: the prop is empty.
+    const { textarea, saved } = mountSettings([]);
+    textarea.dispatchEvent(new Event('focus'));
+    textarea.dispatchEvent(new Event('blur'));
+    await nextTick();
+    expect(saved).toEqual([]);
+  });
+
+  it('after blur a new saved list shows in the field again', async () => {
+    const { textarea, patterns } = mountSettings(['a.example.com/*']);
+    textarea.dispatchEvent(new Event('focus'));
+    await type(textarea, 'draft');
+    textarea.dispatchEvent(new Event('blur'));
+    await nextTick();
+    patterns.value = ['b.example.com/*'];
+    await nextTick();
+    expect(textarea.value).toBe('b.example.com/*');
+  });
+
+  it('a change that arrived while focused shows after a blur without typing', async () => {
+    const { textarea, patterns, saved } = mountSettings(['a.example.com/*']);
+    textarea.dispatchEvent(new Event('focus'));
+    patterns.value = ['b.example.com/*'];
+    await nextTick();
+    expect(textarea.value).toBe('a.example.com/*');
+    textarea.dispatchEvent(new Event('blur'));
+    await nextTick();
+    expect(textarea.value).toBe('b.example.com/*');
+    expect(saved).toEqual([]);
+  });
+
   it('starts with the stored patterns, one per line', () => {
     const { textarea } = mountSettings(['a.example.com/*', 'b.example.com/*']);
     expect(textarea.value).toBe('a.example.com/*\nb.example.com/*');
