@@ -72,6 +72,8 @@ function writeRawJsonRpcError(
 // Server Class
 // ============================================================
 
+export const TRANSPORT_CLOSE_TIMEOUT_MS = 1_000;
+
 export class Server {
   private fastify: FastifyInstance;
   public isRunning = false;
@@ -79,8 +81,10 @@ export class Server {
   private transportsMap: Map<string, StreamableHTTPServerTransport | SSEServerTransport> =
     new Map();
   private stopPromise: Promise<void> | null = null;
+  private transportCloseTimeoutMs: number;
 
-  constructor() {
+  constructor(options?: { transportCloseTimeoutMs?: number }) {
+    this.transportCloseTimeoutMs = options?.transportCloseTimeoutMs ?? TRANSPORT_CLOSE_TIMEOUT_MS;
     this.fastify = Fastify({
       logger: SERVER_CONFIG.LOGGER_ENABLED,
       forceCloseConnections: true,
@@ -483,31 +487,48 @@ export class Server {
     }
   }
 
-  public async stop(): Promise<void> {
+  public stop(): Promise<void> {
     if (this.stopPromise) {
       return this.stopPromise;
     }
     if (!this.isRunning) {
-      return;
+      return Promise.resolve();
     }
 
-    this.stopPromise = (async () => {
-      try {
-        // Held long polls would keep close() waiting for minutes.
-        watchManager.releaseWaiters();
-        watchManager.flush();
-        // Close tracked MCP transports so session onclose hooks run before sockets tear down.
-        const transports = [...this.transportsMap.values()];
-        this.transportsMap.clear();
-        await Promise.allSettled(transports.map((transport) => transport.close()));
-        await this.fastify.close();
-      } finally {
-        this.isRunning = false;
-        this.stopPromise = null;
-      }
-    })();
+    this.stopPromise = this.shutdown().finally(() => {
+      this.stopPromise = null;
+    });
 
     return this.stopPromise;
+  }
+
+  private async shutdown(): Promise<void> {
+    try {
+      // Held long polls would keep close() waiting for minutes.
+      watchManager.releaseWaiters();
+      watchManager.flush();
+      // Close tracked MCP transports so session onclose hooks run before sockets tear down.
+      // Cap how long we wait so a wedged transport cannot hold the listener open.
+      const transports = [...this.transportsMap.values()];
+      this.transportsMap.clear();
+      if (transports.length > 0) {
+        let timer: NodeJS.Timeout | undefined;
+        const deadline = new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, this.transportCloseTimeoutMs);
+          timer.unref?.();
+        });
+        await Promise.race([
+          Promise.allSettled(
+            transports.map((transport) => Promise.resolve().then(() => transport.close())),
+          ),
+          deadline,
+        ]);
+        clearTimeout(timer);
+      }
+      await this.fastify.close();
+    } finally {
+      this.isRunning = false;
+    }
   }
 
   public getInstance(): FastifyInstance {

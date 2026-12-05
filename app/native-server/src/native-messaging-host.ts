@@ -6,7 +6,7 @@ import { TIMEOUTS } from './constant';
 import fileHandler from './file-handler';
 
 /** Hard stop after Chrome disconnects, however long the server takes to close. */
-const CLEANUP_EXIT_DEADLINE_MS = 2000;
+export const CLEANUP_EXIT_DEADLINE_MS = 2000;
 
 interface PendingRequest {
   resolve: (value: any) => void;
@@ -334,7 +334,6 @@ export class NativeMessagingHost {
         clearTimeout(timer);
         process.exit(code);
       };
-      timer.unref?.();
       this.associatedServer
         .stop()
         .then(() => exitOnce(0))

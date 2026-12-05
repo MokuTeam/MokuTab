@@ -16,6 +16,8 @@ import * as path from 'path';
 import supertest from 'supertest';
 import Server, { Server as ServerClass } from './index';
 import { watchManager } from '../mcp/watch-instance';
+import { liveMcpServerCount } from '../mcp/mcp-server';
+import { bridgeLeases } from '../mcp/tab-leases';
 import { profileRegistry } from './profile-registry';
 import { SERVER_NAME } from '../mcp/server-identity';
 import { EXTENSION_IDS } from '../scripts/constant';
@@ -426,6 +428,205 @@ describe('server tests', () => {
       if (srv.isRunning) {
         await srv.stop();
       }
+      initSpy.mockRestore();
+      flushSpy.mockRestore();
+      if (prevChromePort === undefined) {
+        delete process.env.CHROME_MCP_PORT;
+      } else {
+        process.env.CHROME_MCP_PORT = prevChromePort;
+      }
+      if (prevMcpPort === undefined) {
+        delete process.env.MCP_HTTP_PORT;
+      } else {
+        process.env.MCP_HTTP_PORT = prevMcpPort;
+      }
+    }
+  });
+
+  test('stop() closes open MCP transports, fires router onclose, and ends the client stream cleanly', async () => {
+    const prevChromePort = process.env.CHROME_MCP_PORT;
+    const prevMcpPort = process.env.MCP_HTTP_PORT;
+    const initSpy = jest.spyOn(watchManager, 'init').mockImplementation(() => undefined);
+    const flushSpy = jest.spyOn(watchManager, 'flush').mockImplementation(() => undefined);
+    const markClosedSpy = jest.spyOn(bridgeLeases, 'markSessionClosed');
+
+    const srv = new ServerClass();
+    const baselineServers = liveMcpServerCount();
+    let sseReq: http.ClientRequest | undefined;
+    let sseRes: http.IncomingMessage | undefined;
+
+    try {
+      await srv.start(0, {} as any);
+      const { port } = srv.getInstance().server.address() as { port: number };
+
+      let sseEnded = false;
+      const sseErrors: Error[] = [];
+      let resolveEndpoint!: (endpoint: string) => void;
+      const endpointPromise = new Promise<string>((resolve) => {
+        resolveEndpoint = resolve;
+      });
+
+      sseRes = await new Promise<http.IncomingMessage>((resolve, reject) => {
+        sseReq = http.request({ host: '127.0.0.1', port, path: '/sse', method: 'GET' }, (res) => {
+          let buf = '';
+          res.on('data', (chunk: Buffer) => {
+            buf += chunk.toString('utf8');
+            const match = buf.match(/data:\s*(\/messages\?sessionId=[^\r\n]+)/);
+            if (match) resolveEndpoint(match[1]);
+          });
+          res.on('end', () => {
+            sseEnded = true;
+          });
+          res.on('error', (err) => sseErrors.push(err));
+          resolve(res);
+        });
+        sseReq.on('error', reject);
+        sseReq.end();
+      });
+      sseReq.removeAllListeners('error');
+      sseReq.on('error', (err) => sseErrors.push(err));
+      expect(sseRes.statusCode).toBe(200);
+
+      const messagesPath = await endpointPromise;
+
+      const postMessage = (body: object): Promise<number> =>
+        new Promise((resolve, reject) => {
+          const payload = JSON.stringify(body);
+          const req = http.request(
+            {
+              host: '127.0.0.1',
+              port,
+              path: messagesPath,
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'Content-Length': Buffer.byteLength(payload),
+              },
+            },
+            (res) => {
+              res.resume();
+              res.on('end', () => resolve(res.statusCode ?? 0));
+            },
+          );
+          req.on('error', reject);
+          req.write(payload);
+          req.end();
+        });
+
+      const initStatus = await postMessage({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2024-11-05',
+          capabilities: {},
+          clientInfo: { name: 'transport-close-test', version: '0.0.0' },
+        },
+      });
+      expect(initStatus).toBe(202);
+
+      const initializedStatus = await postMessage({
+        jsonrpc: '2.0',
+        method: 'notifications/initialized',
+      });
+      expect(initializedStatus).toBe(202);
+
+      // Wait briefly for the async SSE message handler to complete initialization.
+      for (let i = 0; i < 20 && liveMcpServerCount() === baselineServers; i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(liveMcpServerCount()).toBe(baselineServers + 1);
+
+      await srv.stop();
+      // Give the client socket a tick to deliver the final chunk/FIN if already written.
+      await new Promise((r) => setTimeout(r, 20));
+
+      expect(markClosedSpy).toHaveBeenCalledTimes(1);
+      expect(liveMcpServerCount()).toBe(baselineServers);
+      expect(sseEnded).toBe(true);
+      expect(sseRes.complete).toBe(true);
+      expect(sseErrors).toEqual([]);
+    } finally {
+      sseReq?.destroy();
+      sseRes?.destroy();
+      if (srv.isRunning) {
+        await srv.stop();
+      }
+      markClosedSpy.mockRestore();
+      initSpy.mockRestore();
+      flushSpy.mockRestore();
+      if (prevChromePort === undefined) {
+        delete process.env.CHROME_MCP_PORT;
+      } else {
+        process.env.CHROME_MCP_PORT = prevChromePort;
+      }
+      if (prevMcpPort === undefined) {
+        delete process.env.MCP_HTTP_PORT;
+      } else {
+        process.env.MCP_HTTP_PORT = prevMcpPort;
+      }
+    }
+  });
+
+  test('stop() caps a hanging transport.close() and still closes the listener', async () => {
+    const prevChromePort = process.env.CHROME_MCP_PORT;
+    const prevMcpPort = process.env.MCP_HTTP_PORT;
+    const initSpy = jest.spyOn(watchManager, 'init').mockImplementation(() => undefined);
+    const flushSpy = jest.spyOn(watchManager, 'flush').mockImplementation(() => undefined);
+
+    const srv = new ServerClass({ transportCloseTimeoutMs: 50 });
+    try {
+      await srv.start(0, {} as any);
+      (srv as any).transportsMap.set('wedged', {
+        close: () => new Promise<void>(() => {}),
+      });
+
+      const started = Date.now();
+      await srv.stop();
+      const elapsedMs = Date.now() - started;
+
+      expect(srv.isRunning).toBe(false);
+      expect(elapsedMs).toBeLessThan(1000);
+      expect(srv.getInstance().server.listening).toBe(false);
+    } finally {
+      if (srv.isRunning) {
+        await srv.stop();
+      }
+      initSpy.mockRestore();
+      flushSpy.mockRestore();
+      if (prevChromePort === undefined) {
+        delete process.env.CHROME_MCP_PORT;
+      } else {
+        process.env.CHROME_MCP_PORT = prevChromePort;
+      }
+      if (prevMcpPort === undefined) {
+        delete process.env.MCP_HTTP_PORT;
+      } else {
+        process.env.MCP_HTTP_PORT = prevMcpPort;
+      }
+    }
+  });
+
+  test('stop() clears stopPromise after a sync throw before the first await', async () => {
+    const prevChromePort = process.env.CHROME_MCP_PORT;
+    const prevMcpPort = process.env.MCP_HTTP_PORT;
+    const initSpy = jest.spyOn(watchManager, 'init').mockImplementation(() => undefined);
+    const flushSpy = jest.spyOn(watchManager, 'flush').mockImplementation(() => undefined);
+    const releaseSpy = jest.spyOn(watchManager, 'releaseWaiters').mockImplementationOnce(() => {
+      throw new Error('release failed');
+    });
+
+    const srv = new ServerClass();
+    try {
+      await srv.start(0, {} as any);
+      await expect(srv.stop()).rejects.toThrow('release failed');
+      expect(srv.isRunning).toBe(false);
+      await expect(srv.stop()).resolves.toBeUndefined();
+    } finally {
+      if (srv.getInstance().server.listening) {
+        await srv.getInstance().close();
+      }
+      releaseSpy.mockRestore();
       initSpy.mockRestore();
       flushSpy.mockRestore();
       if (prevChromePort === undefined) {

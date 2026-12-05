@@ -156,6 +156,23 @@ describe('createRestartHandler', () => {
     jest.advanceTimersByTime(RESTART_EXIT_DEADLINE_MS);
     expect(exitSpy).toHaveBeenCalledTimes(1);
   });
+
+  it('exits with 0 immediately when stop() throws synchronously', () => {
+    jest.useFakeTimers();
+    const exitSpy = jest.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    const stop = jest.fn(() => {
+      throw new Error('sync boom');
+    });
+    const requestRestart = createRestartHandler({ stop });
+
+    requestRestart();
+
+    expect(exitSpy).toHaveBeenCalledTimes(1);
+    expect(exitSpy).toHaveBeenCalledWith(0);
+
+    jest.advanceTimersByTime(RESTART_EXIT_DEADLINE_MS);
+    expect(exitSpy).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('createIdleRestartPoller', () => {
