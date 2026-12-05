@@ -113,9 +113,10 @@
           rows="3"
           spellcheck="false"
           :placeholder="getMessage('tabKeepPlaceholder')"
-          :value="keepPatternsText"
+          :value="keepDraft"
+          @focus="keepFocused = true"
           @input="onKeepPatternsInput($event)"
-          @change="onKeepPatternsChange($event)"
+          @blur="onKeepPatternsBlur()"
         ></textarea>
         <p class="hygiene-hint">{{ getMessage('tabKeepHint') }}</p>
       </div>
@@ -164,7 +165,7 @@
  * Author: Roman Chikalenko
  * Version: 1.0.0
  */
-import { computed, ref, watch } from 'vue';
+import { ref, watch } from 'vue';
 import { getMessage } from '@/utils/i18n';
 import {
   DEFAULT_TAB_IDLE_CLOSE_MINUTES,
@@ -215,18 +216,30 @@ const toggleIdleClose = () => {
   }
 };
 
-const keepPatternsText = computed(() => props.tabKeepPatterns.join('\n'));
+// What the textarea shows. While it has focus it is the user's own text: the
+// normalized list is saved as they type but never written back, so a new line,
+// a `# comment` or a trailing space is not removed under the caret.
+const keepDraft = ref(props.tabKeepPatterns.join('\n'));
+const keepFocused = ref(false);
+
+watch(
+  () => props.tabKeepPatterns.join('\n'),
+  (text) => {
+    if (!keepFocused.value) keepDraft.value = text;
+  },
+);
 
 // Saved as the user types, so closing the popup mid-edit loses nothing.
 const onKeepPatternsInput = (event: Event) => {
-  emit('update-tab-keep', normalizeKeepPatterns((event.target as HTMLTextAreaElement).value));
+  keepDraft.value = (event.target as HTMLTextAreaElement).value;
+  emit('update-tab-keep', normalizeKeepPatterns(keepDraft.value));
 };
 
-const onKeepPatternsChange = (event: Event) => {
-  const target = event.target as HTMLTextAreaElement;
-  const normalized = normalizeKeepPatterns(target.value);
+const onKeepPatternsBlur = () => {
+  keepFocused.value = false;
+  const normalized = normalizeKeepPatterns(keepDraft.value);
   // Show what was kept: comments, blanks and over-limit lines are dropped on save.
-  target.value = normalized.join('\n');
+  keepDraft.value = normalized.join('\n');
   emit('update-tab-keep', normalized);
 };
 
