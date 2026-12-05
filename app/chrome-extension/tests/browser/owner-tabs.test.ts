@@ -375,6 +375,52 @@ describe('robustness', () => {
   });
 });
 
+describe('set names that are also Object.prototype keys', () => {
+  const NAMES = ['__proto__', 'constructor', 'toString', 'hasOwnProperty', 'valueOf'];
+
+  for (const name of NAMES) {
+    it(`"${name}" is an ordinary set: opened, listed, noted and closed, and nothing leaks onto objects`, async () => {
+      const opened = await openOwnerTabs({ set: name, tabs: [{ url: url('a'), note: 'look' }] });
+      expect(opened.set).toBe(name);
+      expect(opened.tabs).toHaveLength(1);
+      // The window and tab are registered, not orphaned.
+      const listed = (await listOwnerTabs({})).sets as any[];
+      expect(listed.map((s) => s.set)).toEqual([name]);
+      expect(listed[0].tabs.map((t: any) => t.tab_id)).toEqual([opened.tabs[0].tab_id]);
+      // No plain object gained the set's fields.
+      expect(({} as any).windowId).toBeUndefined();
+      expect(({} as any).tabs).toBeUndefined();
+      expect(Object.prototype.hasOwnProperty.call(Object.prototype, 'windowId')).toBe(false);
+
+      await noteOwnerTab({ set: name, tab_id: opened.tabs[0].tab_id, note: 'again' });
+      const added = await openOwnerTabs({ set: name, tabs: [{ url: url('b') }] }, 'add');
+      expect(added.window_id).toBe(opened.window_id);
+
+      const closed = await closeOwnerSet({ set: name });
+      expect(closed.closed.sort()).toEqual([opened.tabs[0].tab_id, added.tabs[0].tab_id].sort());
+      expect((await listOwnerTabs({})).sets).toEqual([]);
+    });
+  }
+
+  it('add, note and close on such a name that was never opened do not find a set', async () => {
+    await expect(
+      openOwnerTabs({ set: 'constructor', tabs: [{ url: url('a') }] }, 'add'),
+    ).rejects.toThrow(/Unknown set/);
+    await expect(noteOwnerTab({ set: '__proto__', tab_id: 100, note: 'x' })).rejects.toThrow(
+      /not in set/,
+    );
+    expect((await closeOwnerSet({ set: 'toString' })).closed).toEqual([]);
+    expect(tabs.size).toBe(0);
+  });
+
+  it('a set stored under such a name survives the storage round trip', async () => {
+    await openOwnerTabs({ set: '__proto__', tabs: [{ url: url('a') }] });
+    await openOwnerTabs({ set: 'plain', tabs: [{ url: url('b') }] });
+    const names = ((await listOwnerTabs({})).sets as any[]).map((s) => s.set).sort();
+    expect(names).toEqual(['__proto__', 'plain']);
+  });
+});
+
 describe('the tool', () => {
   it('replies with JSON and never reports opened_tab_ids', async () => {
     const result = await ownerTabsTool.execute({
