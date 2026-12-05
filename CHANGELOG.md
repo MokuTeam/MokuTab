@@ -9,6 +9,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) co
 ### Fixed
 
 - **Self-update restart no longer hangs while MCP clients hold HTTP connections open** ([#34](https://github.com/MokuTeam/MokuTab/issues/34)). `Server` now configures Fastify with `forceCloseConnections: true` and closes tracked MCP transports before `fastify.close()`, the update restart callback enforces a 5 s unref'd exit deadline (and exits 0 even if `stop()` rejects), and the idle poller triggers only one restart instead of repeating on every poll. Note: a host already running an older bridge version will still hang on its own restart; the fix takes effect starting from the version that includes it.
+- **`chrome_session_tabs close` keeps a leased tab the user took over, and honours `profile`** ([#37](https://github.com/MokuTeam/MokuTab/issues/37)). Leased tabs were closed unconditionally; they now go through the same checks as opened tabs (the extension re-checks right before closing): a pinned tab, one on the keep list, one active in a focused window and one held open by a leave-page prompt are kept, with a reason, and keep their lease. `profile` was advertised but ignored: `list` and `close` now work on that profile only (`name` stays session-wide). The tool description changes, so `schema_revision` changes.
 
 ## bridge 2.7.0 · shared 2.7.0 (2026-12-04)
 
