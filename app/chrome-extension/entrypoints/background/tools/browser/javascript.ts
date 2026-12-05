@@ -194,6 +194,14 @@ const FOREIGN_EXTENSION_HINT =
   'and Chrome does not let this extension run code there. Nothing was run. A person has to ' +
   'finish that prompt; poll the tab URL and retry once it is back on the site.';
 
+// A poll reaches a foreign page only after the tab left the document that held
+// the job, so what the code did is unknown: never say "Nothing was run" here.
+const FOREIGN_EXTENSION_POLL_HINT =
+  'The tab is now on a page of another browser extension (for example a password manager ' +
+  'prompt), and Chrome does not let this extension look at it. The job was in the page the tab ' +
+  'left, so its outcome is unknown. Check the resulting state before running the code again; a ' +
+  'person has to finish that prompt first.';
+
 /** True for a chrome-extension:// URL that is not this extension's own. */
 export function isForeignExtensionUrl(url: string | undefined): boolean {
   if (typeof url !== 'string' || !url.startsWith('chrome-extension://')) return false;
@@ -889,13 +897,24 @@ async function pollJob(
   }
   // One debugger session for the whole wait: the probes inside only add a
   // reference to it, so a long wait_ms does not attach and detach per probe.
+  let outcome: JobOutcome;
   try {
-    return await cdpSessionManager.withSession(tabId, CDP_SESSION_KEY, () =>
+    outcome = await cdpSessionManager.withSession(tabId, CDP_SESSION_KEY, () =>
       pollJobLoop(tabId, jobId, waitMs, options, record),
     );
   } catch (error) {
-    return { ok: false, error: jobCdpError(error) };
+    outcome = { ok: false, error: jobCdpError(error) };
   }
+  if (!outcome.ok && outcome.error.kind === 'foreign_extension_page') {
+    // The start-path error says "Nothing was run": wrong for a job that may have run.
+    if (record) startedJobs.delete(jobId);
+    return {
+      ok: false,
+      ...(record ? { state: 'lost' as const } : {}),
+      error: { ...outcome.error, message: FOREIGN_EXTENSION_POLL_HINT },
+    };
+  }
+  return outcome;
 }
 
 async function pollJobLoop(
@@ -1021,7 +1040,8 @@ class JavaScriptTool extends BaseBrowserToolExecutor {
 
       // Another extension's page cannot be debugged from here: answer with a
       // named state instead of the CDP error the attach would end in.
-      // A job poll is left alone: pollJob reports a job it lost track of.
+      // A job poll is left alone: pollJob answers a foreign page with state
+      // "lost" (the job's outcome is unknown), not with the start-path hint.
       if (!jobId && isForeignExtensionUrl(tab.url || tab.pendingUrl)) {
         return this.buildErrorResponse(
           tabId,
