@@ -11,6 +11,7 @@ const mockClients: Array<{
   ping: jest.Mock<() => Promise<boolean>>;
   connect: jest.Mock<() => Promise<void>>;
   close: jest.Mock<() => Promise<void>>;
+  callTool: jest.Mock<(...args: any[]) => Promise<any>>;
 }> = [];
 
 const mockTransports: Array<{
@@ -23,6 +24,9 @@ jest.mock('@modelcontextprotocol/sdk/client/index.js', () => ({
       ping: jest.fn<() => Promise<boolean>>().mockResolvedValue(true),
       connect: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
       close: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
+      callTool: jest
+        .fn<(...args: any[]) => Promise<any>>()
+        .mockResolvedValue({ content: [{ type: 'text', text: 'ok' }] }),
     };
     mockClients.push(instance);
     return instance;
@@ -30,7 +34,10 @@ jest.mock('@modelcontextprotocol/sdk/client/index.js', () => ({
 }));
 
 jest.mock('@modelcontextprotocol/sdk/client/streamableHttp.js', () => ({
-  StreamableHTTPClientTransport: jest.fn(() => {
+  StreamableHTTPClientTransport: jest.fn((_url: URL, options?: any) => {
+    // The real transport builds `new Headers()` from the request headers, which
+    // throws for a value outside Latin-1.
+    if (options?.requestInit?.headers) new Headers(options.requestInit.headers);
     const instance = {
       terminateSession: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
     };
@@ -40,20 +47,32 @@ jest.mock('@modelcontextprotocol/sdk/client/streamableHttp.js', () => ({
 }));
 
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { closeUpstreamSession, ensureMcpClient } from './mcp-server-stdio';
+import { INSTALLED_MODULES } from '../modules';
+import {
+  closeUpstreamSession,
+  ensureMcpClient,
+  forgetLockedSessionProfile,
+  handleToolCall,
+} from './mcp-server-stdio';
 
 describe('stdio proxy upstream session lifecycle', () => {
   afterEach(async () => {
     await closeUpstreamSession();
+    forgetLockedSessionProfile();
     jest.restoreAllMocks();
     mockClients.length = 0;
     mockTransports.length = 0;
   });
 
-  test('MOKUTAB_SESSION_PROFILE becomes the session profile header, and is absent otherwise', async () => {
-    const ctor = StreamableHTTPClientTransport as unknown as jest.Mock;
+  // The session profile travels as a query parameter: a header cannot carry a
+  // name outside Latin-1.
+  const lastUrl = (): URL =>
+    ((StreamableHTTPClientTransport as unknown as jest.Mock).mock.calls.at(-1) as any[])[0];
+  const lastSessionProfile = () => lastUrl().searchParams.get('session_profile');
+
+  test('MOKUTAB_SESSION_PROFILE becomes the session_profile query parameter, and is absent otherwise', async () => {
     await ensureMcpClient();
-    expect((ctor.mock.calls.at(-1) as any[])[1]).toEqual({});
+    expect(lastUrl().search).toBe('');
     await closeUpstreamSession();
 
     process.env.MOKUTAB_SESSION_PROFILE = 'agent';
@@ -62,9 +81,25 @@ describe('stdio proxy upstream session lifecycle', () => {
     } finally {
       delete process.env.MOKUTAB_SESSION_PROFILE;
     }
-    expect((ctor.mock.calls.at(-1) as any[])[1]).toEqual({
-      requestInit: { headers: { 'x-mokutab-session-profile': 'agent' } },
-    });
+    expect(lastSessionProfile()).toBe('agent');
+    expect(lastUrl().pathname).toBe('/mcp');
+  });
+
+  test('a profile name outside Latin-1 connects: it is a query parameter, not a header', async () => {
+    process.env.MOKUTAB_SESSION_PROFILE = 'Работа 日本';
+    try {
+      expect(await ensureMcpClient()).toBe(mockClients[0]);
+    } finally {
+      delete process.env.MOKUTAB_SESSION_PROFILE;
+    }
+    expect(lastSessionProfile()).toBe('Работа 日本');
+    expect(lastUrl().search).toContain(encodeURIComponent('Работа'));
+    // No header at all: `new Headers()` would throw for these characters.
+    const transportOptions = (
+      (StreamableHTTPClientTransport as unknown as jest.Mock).mock.calls.at(-1) as any[]
+    )[1];
+    expect(transportOptions).toBeUndefined();
+    expect(() => new Headers({ 'x-mokutab-session-profile': 'Работа' })).toThrow();
   });
 
   test('closes old upstream session before building a replacement client when ping fails', async () => {
@@ -80,5 +115,65 @@ describe('stdio proxy upstream session lifecycle', () => {
     expect(mockTransports[0].terminateSession).toHaveBeenCalledTimes(1);
     expect(mockClients[0].close).toHaveBeenCalledTimes(1);
     expect(mockTransports[1].terminateSession).not.toHaveBeenCalled();
+  });
+
+  describe('a locked switch survives a rebuilt upstream session', () => {
+    test('the rebuilt session starts pinned and locked to the profile that was locked', async () => {
+      await handleToolCall('chrome_switch_profile', { profile: 'agent', lock: true });
+      expect(mockClients[0].callTool).toHaveBeenCalledTimes(1);
+
+      // The bridge restarted: the old upstream session fails its ping.
+      mockClients[0].ping.mockRejectedValueOnce(new Error('session gone'));
+      await handleToolCall('get_windows_and_tabs', {});
+
+      expect(mockClients).toHaveLength(2);
+      expect(lastSessionProfile()).toBe('agent');
+    });
+
+    test('a locked switch made through the Workato alias is remembered too', async () => {
+      // The 1.x name of the switch tool, served by the Workato module while it is on.
+      const alias = Object.entries(INSTALLED_MODULES.find((m) => m.aliases)?.aliases ?? {}).find(
+        ([, target]) => target === 'chrome_switch_profile',
+      )?.[0];
+      expect(alias).toBeTruthy();
+      await handleToolCall(alias!, { profile: 'agent', lock: true });
+      mockClients[0].ping.mockRejectedValueOnce(new Error('session gone'));
+      await handleToolCall('get_windows_and_tabs', {});
+      expect(lastSessionProfile()).toBe('agent');
+    });
+
+    test('across two upstream generations the pin is kept each time', async () => {
+      await handleToolCall('chrome_switch_profile', { profile: 'agent', lock: true });
+      for (let generation = 1; generation <= 2; generation++) {
+        mockClients[generation - 1].ping.mockRejectedValueOnce(new Error('session gone'));
+        await handleToolCall('get_windows_and_tabs', {});
+        expect(lastSessionProfile()).toBe('agent');
+      }
+    });
+
+    test('an unlocked switch, or a refused one, pins nothing on rebuild', async () => {
+      await handleToolCall('chrome_switch_profile', { profile: 'agent' });
+      mockClients[0].callTool.mockResolvedValueOnce({
+        isError: true,
+        content: [{ type: 'text', text: 'ProfileNotAllowed' }],
+      });
+      await handleToolCall('chrome_switch_profile', { profile: 'work', lock: true });
+
+      mockClients[0].ping.mockRejectedValueOnce(new Error('session gone'));
+      await handleToolCall('get_windows_and_tabs', {});
+      expect(lastSessionProfile()).toBeNull();
+    });
+
+    test('MOKUTAB_SESSION_PROFILE still wins over a remembered switch', async () => {
+      await handleToolCall('chrome_switch_profile', { profile: 'agent', lock: true });
+      mockClients[0].ping.mockRejectedValueOnce(new Error('session gone'));
+      process.env.MOKUTAB_SESSION_PROFILE = 'bot';
+      try {
+        await handleToolCall('get_windows_and_tabs', {});
+      } finally {
+        delete process.env.MOKUTAB_SESSION_PROFILE;
+      }
+      expect(lastSessionProfile()).toBe('bot');
+    });
   });
 });

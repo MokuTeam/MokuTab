@@ -2166,14 +2166,15 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
       "profile's running build against the dist/ on disk (stale:true means a reload is due). " +
       'The default profile for unpinned calls is kept across the reload. A profile that does ' +
       'not answer the build-info request runs a build older than this tool and needs one ' +
-      'manual reload. Changes no Workato data.',
+      'manual reload. A session locked to a profile (chrome_switch_profile with lock:true) ' +
+      'reloads only that profile, and naming another is refused with ProfileLocked. Changes no Workato data.',
     inputSchema: {
       type: 'object',
       properties: {
         profile: {
           type: 'string',
           description:
-            'Reload only this connected profile. Omit to reload every connected profile.',
+            'Reload only this connected profile. Omit to reload every connected profile (a locked session: its own).',
         },
         check_only: {
           type: 'boolean',

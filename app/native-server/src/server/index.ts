@@ -22,7 +22,7 @@ import { randomUUID } from 'node:crypto';
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import { createMcpServer } from '../mcp/mcp-server';
 import { profileRegistry } from './profile-registry';
-import { requestedSessionProfile } from './profile-policy';
+import { describeAllowlist, requestedSessionProfile } from './profile-policy';
 import { markMcpActivity } from '../update-checker';
 import { watchManager } from '../mcp/watch-instance';
 import { parseWaitQuery } from '../mcp/browser-watch';
@@ -478,6 +478,13 @@ export class Server {
       process.env.MCP_HTTP_PORT = String(port);
 
       this.isRunning = true;
+      // The allowlist is read from this process's environment (inherited from
+      // Chrome or the host wrapper): say what it came out as, so a variable set
+      // in an MCP client's env block, which this process never sees, shows up.
+      const allowlist = describeAllowlist();
+      console.error(
+        `[bridge] ${allowlist.warn ? 'WARNING: ' : 'agent profile allowlist: '}${allowlist.text}`,
+      );
       // Watches (chrome_watch_start) are persisted and resume with the process
       // that owns the port; a host that lost the port race never runs them.
       watchManager.init();

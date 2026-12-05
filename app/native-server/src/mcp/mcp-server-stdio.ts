@@ -11,9 +11,10 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { CORE_TOOL_NAMES } from '@mokuhub/mokutab-shared';
 import { INSTALLED_MODULES } from '../modules';
 import { moduleSwitch } from './module-switch';
-import { SESSION_PROFILE_ENV, SESSION_PROFILE_HEADER } from '../server/profile-policy';
+import { SESSION_PROFILE_ENV, SESSION_PROFILE_QUERY } from '../server/profile-policy';
 import { readEnv } from '../env';
 import { listedToolSchemas, withAliasToolSchemas } from './catalogue';
 import { withProfileRoutingToolSchemas } from './register-tools';
@@ -32,6 +33,26 @@ let stdioMcpServer: Server | null = null;
 let mcpClient: Client | null = null;
 let mcpTransport: StreamableHTTPClientTransport | null = null;
 let closingUpstream: Promise<void> | null = null;
+/**
+ * The profile of a successful chrome_switch_profile with lock:true. A rebuilt
+ * upstream session (the bridge restarted, the old one failed a ping) starts
+ * with it as its session profile, so the lock outlives the bridge session it
+ * was made in.
+ */
+let lockedSessionProfile: string | null = null;
+/** The tool an alias names (the proxy serves the modules' aliases too), else the name itself. */
+const resolveAlias = (name: string): string => {
+  for (const module of INSTALLED_MODULES) {
+    const target = module.aliases?.[name];
+    if (target) return target;
+  }
+  return name;
+};
+
+/** Forget a remembered locked switch (tests; a process serves one MCP client). */
+export const forgetLockedSessionProfile = (): void => {
+  lockedSessionProfile = null;
+};
 
 // Read configuration from stdio-config.json
 const loadConfig = () => {
@@ -131,12 +152,12 @@ export const ensureMcpClient = async () => {
     mcpClient = new Client({ name: 'Mcp Chrome Proxy', version: '1.0.0' }, { capabilities: {} });
     // MOKUTAB_SESSION_PROFILE pins and locks the upstream session to a profile
     // from its first call; the bridge refuses one outside MOKUTAB_AGENT_PROFILES.
-    const sessionProfile = readEnv(SESSION_PROFILE_ENV)?.trim();
-    const transport = new StreamableHTTPClientTransport(new URL(config.url), {
-      ...(sessionProfile
-        ? { requestInit: { headers: { [SESSION_PROFILE_HEADER]: sessionProfile } } }
-        : {}),
-    });
+    const sessionProfile = readEnv(SESSION_PROFILE_ENV)?.trim() || lockedSessionProfile;
+    // A query parameter, not a header: profile names are free text, and a name
+    // outside Latin-1 makes `new Headers()` throw, so no call would connect.
+    const url = new URL(config.url);
+    if (sessionProfile) url.searchParams.set(SESSION_PROFILE_QUERY, sessionProfile);
+    const transport = new StreamableHTTPClientTransport(url);
     mcpTransport = transport;
     await mcpClient.connect(transport);
     return mcpClient;
@@ -173,7 +194,7 @@ export const setupTools = (server: Server) => {
   server.setRequestHandler(ListPromptsRequestSchema, async () => ({ prompts: [] }));
 };
 
-const handleToolCall = async (name: string, args: any): Promise<CallToolResult> => {
+export const handleToolCall = async (name: string, args: any): Promise<CallToolResult> => {
   try {
     const client = await ensureMcpClient();
     if (!client) {
@@ -184,7 +205,17 @@ const handleToolCall = async (name: string, args: any): Promise<CallToolResult> 
     const result = await client.callTool({ name, arguments: args }, undefined, {
       timeout: DEFAULT_CALL_TIMEOUT_MS,
     });
-    return result as CallToolResult;
+    const outcome = result as CallToolResult;
+    if (
+      resolveAlias(name) === CORE_TOOL_NAMES.BRIDGE.SWITCH_PROFILE &&
+      args?.lock === true &&
+      outcome.isError !== true &&
+      typeof args?.profile === 'string' &&
+      args.profile.trim() !== ''
+    ) {
+      lockedSessionProfile = args.profile.trim();
+    }
+    return outcome;
   } catch (error: any) {
     // Same shape as a failure the bridge reports itself.
     return foldToolResult({
