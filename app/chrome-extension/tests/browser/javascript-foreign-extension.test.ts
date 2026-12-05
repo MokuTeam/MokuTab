@@ -137,6 +137,7 @@ describe('chrome_javascript on another extension page', () => {
       cdp.failWith = '';
       const again = payloadOf(await javascriptTool.execute({ tabId: 7, job_id: jobId }));
       expect(again.state).not.toBe('lost');
+      expect(again.error.message).toMatch(/Unknown job_id/);
     });
 
     it('without a job record the error stays foreign_extension_page but never claims nothing ran', async () => {
