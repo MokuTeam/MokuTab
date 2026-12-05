@@ -26,6 +26,35 @@ export function allowedProfiles(env: NodeJS.ProcessEnv = process.env): string[] 
   return names.length > 0 ? [...new Set(names)] : null;
 }
 
+/**
+ * One line for the bridge log and `doctor`: the effective allowlist, off, or
+ * set but naming no profile (which also means off, so `warn` is set).
+ * `MOKUTAB_AGENT_PROFILES` is read by the bridge process, not by the MCP client
+ * or the stdio proxy.
+ */
+export function describeAllowlist(env: NodeJS.ProcessEnv = process.env): {
+  text: string;
+  warn: boolean;
+} {
+  // Set to an empty or blank value counts as set here (readEnv treats it as
+  // unset): an empty variable in a compose file or env block is a mistake worth a warning.
+  const raw =
+    env[AGENT_PROFILES_ENV] ?? env[`WORKATOMCP_${AGENT_PROFILES_ENV.slice('MOKUTAB_'.length)}`];
+  if (raw === undefined) {
+    return { text: `agent profile allowlist: off (${AGENT_PROFILES_ENV} is not set)`, warn: false };
+  }
+  const allowed = allowedProfiles(env);
+  if (allowed === null) {
+    return {
+      text:
+        `${AGENT_PROFILES_ENV} is set (${JSON.stringify(raw.slice(0, 80))}) but names no profile, ` +
+        'so the agent profile allowlist is OFF',
+      warn: true,
+    };
+  }
+  return { text: `agent profile allowlist: ${JSON.stringify(allowed)}`, warn: false };
+}
+
 export function isProfileAllowed(profile: string, env: NodeJS.ProcessEnv = process.env): boolean {
   const allowed = allowedProfiles(env);
   return allowed === null || allowed.includes(profile);

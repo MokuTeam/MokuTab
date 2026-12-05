@@ -5,12 +5,22 @@
  * Version: 1.4.0
  */
 import * as fs from 'fs';
+import { AsyncLocalStorage } from 'async_hooks';
 import * as path from 'path';
 import { v4 as uuidv4 } from 'uuid';
 import { readEnv } from '../env';
 import { assertProfileAllowed } from './profile-policy';
 
 /** Pins the default profile; beats default-profile.json and chrome_switch_profile. */
+/**
+ * The profile whose request the code running now is answering. The extension's
+ * own flows (the NetSuite popup, transparent publish) ask the bridge, and the
+ * bridge asks the same extension back on the same connection: that is the
+ * extension working on its own profile, not an agent reaching it, so the agent
+ * profile allowlist (which governs tools) lets it through.
+ */
+const answeringProfile = new AsyncLocalStorage<string>();
+
 export const DEFAULT_PROFILE_ENV = 'MOKUTAB_DEFAULT_PROFILE';
 /**
  * A remembered default that has been away for this much bridge running time
@@ -427,10 +437,12 @@ export class ProfileRegistry {
     return new Promise((resolve, reject) => {
       // The last line of the agent profile allowlist: nothing reaches a
       // profile outside it, whichever path asked.
-      try {
-        assertProfileAllowed(profileName);
-      } catch (err) {
-        return reject(err);
+      if (answeringProfile.getStore() !== profileName) {
+        try {
+          assertProfileAllowed(profileName);
+        } catch (err) {
+          return reject(err);
+        }
       }
       const socket = this.connections.get(profileName);
       if (!socket) {
@@ -469,7 +481,10 @@ export class ProfileRegistry {
   ): Promise<void> {
     let payload: Record<string, unknown>;
     try {
-      payload = { status: 'success', data: await handler(message.payload, profileName) };
+      payload = {
+        status: 'success',
+        data: await answeringProfile.run(profileName, () => handler(message.payload, profileName)),
+      };
     } catch (err: any) {
       payload = { status: 'error', error: err?.message || String(err) };
     }
