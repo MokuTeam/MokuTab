@@ -27,7 +27,8 @@ export function allowedProfiles(env: NodeJS.ProcessEnv = process.env): string[] 
 }
 
 /**
- * One line for the bridge log and `doctor`: the effective allowlist, off, or
+ * What the bridge log and `doctor` say about the allowlist (they add the
+ * label): the effective list, off, or
  * set but naming no profile (which also means off, so `warn` is set).
  * `MOKUTAB_AGENT_PROFILES` is read by the bridge process, not by the MCP client
  * or the stdio proxy.
@@ -41,7 +42,7 @@ export function describeAllowlist(env: NodeJS.ProcessEnv = process.env): {
   const raw =
     env[AGENT_PROFILES_ENV] ?? env[`WORKATOMCP_${AGENT_PROFILES_ENV.slice('MOKUTAB_'.length)}`];
   if (raw === undefined) {
-    return { text: `agent profile allowlist: off (${AGENT_PROFILES_ENV} is not set)`, warn: false };
+    return { text: `off (${AGENT_PROFILES_ENV} is not set)`, warn: false };
   }
   const allowed = allowedProfiles(env);
   if (allowed === null) {
@@ -52,7 +53,7 @@ export function describeAllowlist(env: NodeJS.ProcessEnv = process.env): {
       warn: true,
     };
   }
-  return { text: `agent profile allowlist: ${JSON.stringify(allowed)}`, warn: false };
+  return { text: JSON.stringify(allowed), warn: false };
 }
 
 export function isProfileAllowed(profile: string, env: NodeJS.ProcessEnv = process.env): boolean {

@@ -10,7 +10,7 @@ import { NativeMessageType } from '@mokuhub/mokutab-shared';
 import { createToolRouter } from './register-tools';
 import { ProfileRegistry, profileRegistry } from '../server/profile-registry';
 import { describeAllowlist } from '../server/profile-policy';
-import { collectDoctorReport } from '../scripts/doctor';
+import { agentProfilesCheck } from '../scripts/doctor';
 
 const text = (result: any): string => (result.content[0] as any).text;
 const ENV_KEYS = ['MOKUTAB_AGENT_PROFILES', 'WORKATOMCP_AGENT_PROFILES'];
@@ -112,7 +112,10 @@ describe('requests the extension itself starts, with the allowlist on', () => {
     const { registry, sockets } = registryWith(['work', 'agent']);
     const seen: string[] = [];
     registry.setRequestHandler('ns_popup_probe', async (_payload, profile) => {
-      // What NetSuite's popup flow does: ask the same profile's extension.
+      // What NetSuite's popup flow does: fetch from a store first (an await,
+      // and a timer), then ask the same profile's extension.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      await Promise.resolve();
       const pending = registry.sendRequest(
         profile,
         { host: 'example.com' },
@@ -127,7 +130,7 @@ describe('requests the extension itself starts, with the allowlist on', () => {
       'message',
       Buffer.from(JSON.stringify({ type: 'ns_popup_probe', requestId: 'r1', payload: {} })),
     );
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await new Promise((resolve) => setTimeout(resolve, 60));
     expect(seen).toEqual(['work']);
     // The ask went out on work's own socket, not refused with ProfileNotAllowed.
     const sent = sockets.work.send.mock.calls.map((c: any[]) => JSON.parse(c[0]));
@@ -172,7 +175,7 @@ describe('the allowlist is reported where the bridge reads it', () => {
       warn: false,
     });
     expect(describeAllowlist({ MOKUTAB_AGENT_PROFILES: 'agent, work' } as any)).toEqual({
-      text: 'agent profile allowlist: ["agent","work"]',
+      text: '["agent","work"]',
       warn: false,
     });
     for (const blank of ['', ' , ', ',']) {
@@ -183,21 +186,20 @@ describe('the allowlist is reported where the bridge reads it', () => {
     }
   });
 
-  test('doctor has an allowlist line that warns when the variable names no profile', async () => {
-    const find = async () =>
-      (await collectDoctorReport({} as any)).checks.find((c) => c.id === 'agent.profiles');
-    const off = await find();
-    expect(off?.status).toBe('ok');
-    expect(off?.message).toMatch(/off/);
+  test('the doctor line is a pure function of the environment, without a doubled label', () => {
+    const off = agentProfilesCheck({});
+    expect(off.check).toMatchObject({ id: 'agent.profiles', status: 'ok' });
+    expect(off.check.message).toBe('off (MOKUTAB_AGENT_PROFILES is not set)');
+    expect(off.nextSteps).toEqual([]);
 
-    process.env.MOKUTAB_AGENT_PROFILES = 'agent';
-    const listed = await find();
-    expect(listed?.status).toBe('ok');
-    expect(listed?.message).toContain('["agent"]');
+    const listed = agentProfilesCheck({ MOKUTAB_AGENT_PROFILES: 'agent' } as any);
+    expect(listed.check.status).toBe('ok');
+    expect(listed.check.message).toBe('["agent"]');
+    expect(listed.check.message).not.toMatch(/allowlist: /);
 
-    process.env.MOKUTAB_AGENT_PROFILES = ',';
-    const blank = await find();
-    expect(blank?.status).toBe('warn');
-    expect(JSON.stringify(blank?.details)).toMatch(/bridge process/);
+    const blank = agentProfilesCheck({ MOKUTAB_AGENT_PROFILES: ',' } as any);
+    expect(blank.check.status).toBe('warn');
+    expect(JSON.stringify(blank.check.details)).toMatch(/bridge process/);
+    expect(blank.nextSteps).toHaveLength(1);
   });
 });

@@ -482,7 +482,9 @@ export class Server {
       // Chrome or the host wrapper): say what it came out as, so a variable set
       // in an MCP client's env block, which this process never sees, shows up.
       const allowlist = describeAllowlist();
-      console.error(`[bridge] ${allowlist.warn ? 'WARNING: ' : ''}${allowlist.text}`);
+      console.error(
+        `[bridge] ${allowlist.warn ? 'WARNING: ' : 'agent profile allowlist: '}${allowlist.text}`,
+      );
       // Watches (chrome_watch_start) are persisted and resume with the process
       // that owns the port; a host that lost the port race never runs them.
       watchManager.init();

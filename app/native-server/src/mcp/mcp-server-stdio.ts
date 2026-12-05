@@ -14,7 +14,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { CORE_TOOL_NAMES } from '@mokuhub/mokutab-shared';
 import { INSTALLED_MODULES } from '../modules';
 import { moduleSwitch } from './module-switch';
-import { SESSION_PROFILE_ENV, SESSION_PROFILE_HEADER } from '../server/profile-policy';
+import { SESSION_PROFILE_ENV, SESSION_PROFILE_QUERY } from '../server/profile-policy';
 import { readEnv } from '../env';
 import { listedToolSchemas, withAliasToolSchemas } from './catalogue';
 import { withProfileRoutingToolSchemas } from './register-tools';
@@ -153,11 +153,11 @@ export const ensureMcpClient = async () => {
     // MOKUTAB_SESSION_PROFILE pins and locks the upstream session to a profile
     // from its first call; the bridge refuses one outside MOKUTAB_AGENT_PROFILES.
     const sessionProfile = readEnv(SESSION_PROFILE_ENV)?.trim() || lockedSessionProfile;
-    const transport = new StreamableHTTPClientTransport(new URL(config.url), {
-      ...(sessionProfile
-        ? { requestInit: { headers: { [SESSION_PROFILE_HEADER]: sessionProfile } } }
-        : {}),
-    });
+    // A query parameter, not a header: profile names are free text, and a name
+    // outside Latin-1 makes `new Headers()` throw, so no call would connect.
+    const url = new URL(config.url);
+    if (sessionProfile) url.searchParams.set(SESSION_PROFILE_QUERY, sessionProfile);
+    const transport = new StreamableHTTPClientTransport(url);
     mcpTransport = transport;
     await mcpClient.connect(transport);
     return mcpClient;

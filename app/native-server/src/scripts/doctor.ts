@@ -642,6 +642,35 @@ function statusBadge(status: DoctorStatus): string {
 // ============================================================================
 
 /**
+ * The agent profile allowlist line of the report: what a bridge started from
+ * this environment would use. A pure function of `env`.
+ */
+export function agentProfilesCheck(env: NodeJS.ProcessEnv = process.env): {
+  check: DoctorCheckResult;
+  nextSteps: string[];
+} {
+  const allowlist = describeAllowlist(env);
+  return {
+    check: {
+      id: 'agent.profiles',
+      title: 'Agent profile allowlist',
+      status: allowlist.warn ? 'warn' : 'ok',
+      message: allowlist.text,
+      details: {
+        hint:
+          'MOKUTAB_AGENT_PROFILES is read by the bridge process (the environment Chrome or the ' +
+          'host wrapper gives it), not by the MCP client; MOKUTAB_SESSION_PROFILE is read by the ' +
+          'stdio proxy. A variable set only in an MCP client env block does not reach the bridge. ' +
+          'This line shows the environment doctor runs in.',
+      },
+    },
+    nextSteps: allowlist.warn
+      ? ['Set MOKUTAB_AGENT_PROFILES to a comma list of profiles, or unset it']
+      : [],
+  };
+}
+
+/**
  * Collect doctor report without outputting to console.
  * Used by both runDoctor and report command.
  */
@@ -1072,23 +1101,9 @@ export async function collectDoctorReport(options: DoctorOptions): Promise<Docto
 
   // Check 10: the agent profile allowlist. Read by the bridge process, so this
   // is what a bridge started from THIS environment would use.
-  const allowlist = describeAllowlist();
-  checks.push({
-    id: 'agent.profiles',
-    title: 'Agent profile allowlist',
-    status: allowlist.warn ? 'warn' : 'ok',
-    message: allowlist.text,
-    details: {
-      hint:
-        'MOKUTAB_AGENT_PROFILES is read by the bridge process (the environment Chrome or the ' +
-        'host wrapper gives it), not by the MCP client; MOKUTAB_SESSION_PROFILE is read by the ' +
-        'stdio proxy. A variable set only in an MCP client env block does not reach the bridge. ' +
-        'This line shows the environment doctor runs in.',
-    },
-  });
-  if (allowlist.warn) {
-    nextSteps.push('Set MOKUTAB_AGENT_PROFILES to a comma list of profiles, or unset it');
-  }
+  const allowlist = agentProfilesCheck();
+  checks.push(allowlist.check);
+  nextSteps.push(...allowlist.nextSteps);
 
   // Compute summary
   const summary = computeSummary(checks);
