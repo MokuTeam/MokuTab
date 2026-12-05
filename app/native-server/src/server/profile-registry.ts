@@ -11,7 +11,6 @@ import { v4 as uuidv4 } from 'uuid';
 import { readEnv } from '../env';
 import { assertProfileAllowed } from './profile-policy';
 
-/** Pins the default profile; beats default-profile.json and chrome_switch_profile. */
 /**
  * The profile whose request the code running now is answering. The extension's
  * own flows (the NetSuite popup, transparent publish) ask the bridge, and the
@@ -21,6 +20,7 @@ import { assertProfileAllowed } from './profile-policy';
  */
 const answeringProfile = new AsyncLocalStorage<string>();
 
+/** Pins the default profile; beats default-profile.json and chrome_switch_profile. */
 export const DEFAULT_PROFILE_ENV = 'MOKUTAB_DEFAULT_PROFILE';
 /**
  * A remembered default that has been away for this much bridge running time

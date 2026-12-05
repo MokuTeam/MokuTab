@@ -40,6 +40,14 @@ let closingUpstream: Promise<void> | null = null;
  * was made in.
  */
 let lockedSessionProfile: string | null = null;
+/** The tool an alias names (the proxy serves the modules' aliases too), else the name itself. */
+const resolveAlias = (name: string): string => {
+  for (const module of INSTALLED_MODULES) {
+    const target = module.aliases?.[name];
+    if (target) return target;
+  }
+  return name;
+};
 
 /** Forget a remembered locked switch (tests; a process serves one MCP client). */
 export const forgetLockedSessionProfile = (): void => {
@@ -199,7 +207,7 @@ export const handleToolCall = async (name: string, args: any): Promise<CallToolR
     });
     const outcome = result as CallToolResult;
     if (
-      name === CORE_TOOL_NAMES.BRIDGE.SWITCH_PROFILE &&
+      resolveAlias(name) === CORE_TOOL_NAMES.BRIDGE.SWITCH_PROFILE &&
       args?.lock === true &&
       outcome.isError !== true &&
       typeof args?.profile === 'string' &&

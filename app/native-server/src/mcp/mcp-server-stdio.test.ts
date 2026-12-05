@@ -44,6 +44,7 @@ jest.mock('@modelcontextprotocol/sdk/client/streamableHttp.js', () => ({
 }));
 
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { INSTALLED_MODULES } from '../modules';
 import {
   closeUpstreamSession,
   ensureMcpClient,
@@ -105,6 +106,20 @@ describe('stdio proxy upstream session lifecycle', () => {
       await handleToolCall('get_windows_and_tabs', {});
 
       expect(mockClients).toHaveLength(2);
+      expect(lastHeaders()).toEqual({
+        requestInit: { headers: { 'x-mokutab-session-profile': 'agent' } },
+      });
+    });
+
+    test('a locked switch made through the Workato alias is remembered too', async () => {
+      // The 1.x name of the switch tool, served by the Workato module while it is on.
+      const alias = Object.entries(INSTALLED_MODULES.find((m) => m.aliases)?.aliases ?? {}).find(
+        ([, target]) => target === 'chrome_switch_profile',
+      )?.[0];
+      expect(alias).toBeTruthy();
+      await handleToolCall(alias!, { profile: 'agent', lock: true });
+      mockClients[0].ping.mockRejectedValueOnce(new Error('session gone'));
+      await handleToolCall('get_windows_and_tabs', {});
       expect(lastHeaders()).toEqual({
         requestInit: { headers: { 'x-mokutab-session-profile': 'agent' } },
       });
