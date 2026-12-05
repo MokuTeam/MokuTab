@@ -5,8 +5,9 @@
  * them, so tab hygiene and session close leave them alone. Only close(set), or
  * the user, closes them. The registry lives in chrome.storage.local of this
  * profile, so sets survive bridge restarts, agent restarts and extension
- * reloads. Tab ids change when Chrome restarts: nothing is re-attached, a tab
- * that no longer exists drops out of its set, and an empty set disappears.
+ * reloads, but every set is forgotten when the browser starts (tab ids start
+ * over, so nothing is re-attached). A tab that no longer exists drops out of
+ * its set, and an empty set disappears.
  *
  * Each tab in a set shows a banner (set name and note, plain text, in a shadow
  * root, with a Done button) and optionally an outline on elements matching a
