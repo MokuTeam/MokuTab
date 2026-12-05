@@ -26,6 +26,7 @@ import {
 } from './utils';
 import { NATIVE_SERVER_PORT } from '../constant';
 import { readDataDirMoveFailure } from '../data-dir';
+import { describeAllowlist } from '../server/profile-policy';
 import {
   claudeConfigPath,
   claudeRegistrationCheck,
@@ -1067,6 +1068,26 @@ export async function collectDoctorReport(options: DoctorOptions): Promise<Docto
   ]) {
     checks.push(outcome.check);
     nextSteps.push(...outcome.nextSteps);
+  }
+
+  // Check 10: the agent profile allowlist. Read by the bridge process, so this
+  // is what a bridge started from THIS environment would use.
+  const allowlist = describeAllowlist();
+  checks.push({
+    id: 'agent.profiles',
+    title: 'Agent profile allowlist',
+    status: allowlist.warn ? 'warn' : 'ok',
+    message: allowlist.text,
+    details: {
+      hint:
+        'MOKUTAB_AGENT_PROFILES is read by the bridge process (the environment Chrome or the ' +
+        'host wrapper gives it), not by the MCP client; MOKUTAB_SESSION_PROFILE is read by the ' +
+        'stdio proxy. A variable set only in an MCP client env block does not reach the bridge. ' +
+        'This line shows the environment doctor runs in.',
+    },
+  });
+  if (allowlist.warn) {
+    nextSteps.push('Set MOKUTAB_AGENT_PROFILES to a comma list of profiles, or unset it');
   }
 
   // Compute summary
