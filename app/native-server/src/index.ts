@@ -2,7 +2,7 @@
 import serverInstance from './server';
 import nativeMessagingHostInstance from './native-messaging-host';
 import * as path from 'path';
-import { startUpdateChecker, updateStateDir } from './update-checker';
+import { createRestartHandler, startUpdateChecker, updateStateDir } from './update-checker';
 import { profileRegistry } from './server/profile-registry';
 import { watchManager } from './mcp/watch-instance';
 import { installModuleSync } from './server/module-sync';
@@ -35,12 +35,11 @@ try {
   nativeMessagingHostInstance.start();
   // Self-update: exiting cleanly makes the extension respawn the host via the
   // wrapper, which installs the pending version before the next launch.
-  startUpdateChecker(() => {
-    serverInstance
-      .stop()
-      .catch(() => {})
-      .finally(() => process.exit(0));
-  });
+  startUpdateChecker(
+    createRestartHandler({
+      stop: () => serverInstance.stop(),
+    }),
+  );
 } catch (error) {
   process.exit(1);
 }

@@ -6,7 +6,7 @@ import { TIMEOUTS } from './constant';
 import fileHandler from './file-handler';
 
 /** Hard stop after Chrome disconnects, however long the server takes to close. */
-const CLEANUP_EXIT_DEADLINE_MS = 2000;
+export const CLEANUP_EXIT_DEADLINE_MS = 2000;
 
 interface PendingRequest {
   resolve: (value: any) => void;
@@ -17,6 +17,7 @@ interface PendingRequest {
 export class NativeMessagingHost {
   private associatedServer: Server | null = null;
   private pendingRequests: Map<string, PendingRequest> = new Map();
+  private cleaningUp = false;
 
   public setServer(serverInstance: Server): void {
     this.associatedServer = serverInstance;
@@ -311,6 +312,9 @@ export class NativeMessagingHost {
    * Clean up resources
    */
   private cleanup(): void {
+    if (this.cleaningUp) return;
+    this.cleaningUp = true;
+
     // Reject all pending requests
     this.pendingRequests.forEach((pending) => {
       clearTimeout(pending.timeoutId);
@@ -322,15 +326,18 @@ export class NativeMessagingHost {
       // Chrome closed the port (browser exit, or an extension reload in the
       // profile that started this host). Exit even if the server is slow to
       // close open MCP streams: a lingering process holds sockets forever.
-      setTimeout(() => process.exit(0), CLEANUP_EXIT_DEADLINE_MS);
+      let exited = false;
+      const timer = setTimeout(() => exitOnce(0), CLEANUP_EXIT_DEADLINE_MS);
+      const exitOnce = (code: number) => {
+        if (exited) return;
+        exited = true;
+        clearTimeout(timer);
+        process.exit(code);
+      };
       this.associatedServer
         .stop()
-        .then(() => {
-          process.exit(0);
-        })
-        .catch(() => {
-          process.exit(1);
-        });
+        .then(() => exitOnce(0))
+        .catch(() => exitOnce(1));
     } else {
       process.exit(0);
     }
