@@ -34,6 +34,7 @@ const IDLE_POLL_INTERVAL_MS = 60_000;
 const IDLE_RESTART_AFTER_MS = 10 * 60_000;
 const MIN_UPTIME_BEFORE_RESTART_MS = 5 * 60_000;
 export const MAX_APPLY_ATTEMPTS = 3;
+export const RESTART_EXIT_DEADLINE_MS = 5_000;
 
 export interface UpdateFlag {
   version: string;
@@ -45,7 +46,6 @@ export interface UpdateFlag {
 
 const startedAt = Date.now();
 let lastActivityAt = Date.now();
-let restartLoopWarned = false;
 
 /** Stamp MCP/HTTP activity; the idle restart only fires when this goes quiet. */
 export function markMcpActivity(): void {
@@ -153,32 +153,105 @@ async function checkOnce(currentVersion: string): Promise<void> {
   );
 }
 
-function maybeRestartToApply(currentVersion: string, requestRestart: () => void): void {
-  const flag = readFlag();
-  if (!flag) return;
-  if (!isNewerSameMajor(flag.version, currentVersion)) {
-    deleteFlag(); // applied already, or stale/foreign flag
-    return;
-  }
-  if ((flag.attempts ?? 0) >= MAX_APPLY_ATTEMPTS) {
-    if (!restartLoopWarned) {
-      restartLoopWarned = true;
-      console.error(
-        `${LOG_PREFIX} update to ${flag.version} failed ${flag.attempts} times; ` +
-          `giving up on auto-apply. See update.log in ${updateStateDir()}. ` +
-          `Manual fix: npm i -g ${PACKAGE_NAME}@latest`,
-      );
+export interface RestartHandlerOptions {
+  stop: () => Promise<void>;
+  exit?: (code: number) => void;
+  deadlineMs?: number;
+}
+
+/**
+ * Build the requestRestart callback for startUpdateChecker: stop the server
+ * and exit(0) when it settles, or at the deadline if stop() hangs or fails.
+ * A second call while the first is in flight does nothing.
+ */
+export function createRestartHandler({
+  stop,
+  exit = (code) => process.exit(code),
+  deadlineMs = RESTART_EXIT_DEADLINE_MS,
+}: RestartHandlerOptions): () => void {
+  let inFlight = false;
+  let exited = false;
+  const finish = () => {
+    if (exited) return;
+    exited = true;
+    exit(0);
+  };
+
+  return () => {
+    if (inFlight) return;
+    inFlight = true;
+    const timer = setTimeout(finish, deadlineMs);
+    timer.unref?.();
+
+    let stopPromise: Promise<void>;
+    try {
+      stopPromise = Promise.resolve(stop());
+    } catch {
+      clearTimeout(timer);
+      finish();
+      return;
     }
-    return;
-  }
-  const now = Date.now();
-  if (now - startedAt < MIN_UPTIME_BEFORE_RESTART_MS) return;
-  if (now - lastActivityAt < IDLE_RESTART_AFTER_MS) return;
-  console.error(
-    `${LOG_PREFIX} idle with ${flag.version} pending; restarting host to apply ` +
-      `(running ${currentVersion})`,
-  );
-  requestRestart();
+
+    stopPromise
+      .catch(() => {})
+      .finally(() => {
+        clearTimeout(timer);
+        finish();
+      });
+  };
+}
+
+export interface IdleRestartPollerOptions {
+  now?: () => number;
+  startedAt?: number;
+  getLastActivityAt?: () => number;
+}
+
+/**
+ * Build the idle-poll callback that triggers at most one restart once an
+ * update is pending, uptime exceeds MIN_UPTIME_BEFORE_RESTART_MS, and MCP
+ * activity has been quiet for IDLE_RESTART_AFTER_MS.
+ */
+export function createIdleRestartPoller(
+  currentVersion: string,
+  requestRestart: () => void,
+  opts: IdleRestartPollerOptions = {},
+): () => void {
+  const nowFn = opts.now ?? Date.now;
+  const bootAt = opts.startedAt ?? startedAt;
+  const getLastActivity = opts.getLastActivityAt ?? (() => lastActivityAt);
+  let loopWarned = false;
+  let restartRequested = false;
+
+  return () => {
+    if (restartRequested) return;
+    const flag = readFlag();
+    if (!flag) return;
+    if (!isNewerSameMajor(flag.version, currentVersion)) {
+      deleteFlag(); // applied already, or stale/foreign flag
+      return;
+    }
+    if ((flag.attempts ?? 0) >= MAX_APPLY_ATTEMPTS) {
+      if (!loopWarned) {
+        loopWarned = true;
+        console.error(
+          `${LOG_PREFIX} update to ${flag.version} failed ${flag.attempts} times; ` +
+            `giving up on auto-apply. See update.log in ${updateStateDir()}. ` +
+            `Manual fix: npm i -g ${PACKAGE_NAME}@latest`,
+        );
+      }
+      return;
+    }
+    const now = nowFn();
+    if (now - bootAt < MIN_UPTIME_BEFORE_RESTART_MS) return;
+    if (now - getLastActivity() < IDLE_RESTART_AFTER_MS) return;
+    restartRequested = true;
+    console.error(
+      `${LOG_PREFIX} idle with ${flag.version} pending; restarting host to apply ` +
+        `(running ${currentVersion})`,
+    );
+    requestRestart();
+  };
 }
 
 /**
@@ -192,10 +265,8 @@ export function startUpdateChecker(requestRestart: () => void): void {
     console.error(`${LOG_PREFIX} could not read own version; self-update disabled`);
     return;
   }
+  const poll = createIdleRestartPoller(currentVersion, requestRestart);
   setTimeout(() => void checkOnce(currentVersion), INITIAL_CHECK_DELAY_MS).unref();
   setInterval(() => void checkOnce(currentVersion), CHECK_INTERVAL_MS).unref();
-  setInterval(
-    () => maybeRestartToApply(currentVersion, requestRestart),
-    IDLE_POLL_INTERVAL_MS,
-  ).unref();
+  setInterval(poll, IDLE_POLL_INTERVAL_MS).unref();
 }

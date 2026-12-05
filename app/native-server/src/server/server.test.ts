@@ -9,10 +9,13 @@ import {
   jest,
 } from '@jest/globals';
 import * as fs from 'fs';
+import * as http from 'node:http';
+import * as net from 'node:net';
 import * as os from 'os';
 import * as path from 'path';
 import supertest from 'supertest';
-import Server from './index';
+import Server, { Server as ServerClass } from './index';
+import { watchManager } from '../mcp/watch-instance';
 import { profileRegistry } from './profile-registry';
 import { SERVER_NAME } from '../mcp/server-identity';
 import { EXTENSION_IDS } from '../scripts/constant';
@@ -348,6 +351,93 @@ describe('server tests', () => {
     ]) {
       const refused = await preflight(origin);
       expect(refused.headers['access-control-allow-origin']).toBeUndefined();
+    }
+  });
+
+  test('stop() resolves quickly while clients hold open SSE, keep-alive, and raw connections', async () => {
+    const prevChromePort = process.env.CHROME_MCP_PORT;
+    const prevMcpPort = process.env.MCP_HTTP_PORT;
+    const initSpy = jest.spyOn(watchManager, 'init').mockImplementation(() => undefined);
+    const flushSpy = jest.spyOn(watchManager, 'flush').mockImplementation(() => undefined);
+
+    const srv = new ServerClass();
+    const agent = new http.Agent({ keepAlive: true });
+    let sseReq: http.ClientRequest | undefined;
+    let sseRes: http.IncomingMessage | undefined;
+    let keepAliveReq: http.ClientRequest | undefined;
+    let rawSocket: net.Socket | undefined;
+
+    try {
+      await srv.start(0, {} as any);
+      const addr = srv.getInstance().server.address() as { port: number };
+      const port = addr.port;
+
+      // 1. Open SSE stream that stays open indefinitely.
+      sseRes = await new Promise<http.IncomingMessage>((resolve, reject) => {
+        sseReq = http.request({ host: '127.0.0.1', port, path: '/sse', method: 'GET' }, (res) => {
+          res.on('error', () => {});
+          resolve(res);
+        });
+        sseReq.on('error', reject);
+        sseReq.end();
+      });
+      // Replace reject handler with no-op once connected so forced close does not surface.
+      sseReq.removeAllListeners('error');
+      sseReq.on('error', () => {});
+      expect(sseRes.statusCode).toBe(200);
+
+      // 2. Idle HTTP keep-alive connection held open in the agent pool.
+      await new Promise<void>((resolve, reject) => {
+        keepAliveReq = http.request(
+          { host: '127.0.0.1', port, path: '/ping', method: 'GET', agent },
+          (res) => {
+            res.on('error', () => {});
+            res.resume();
+            res.on('end', () => resolve());
+          },
+        );
+        keepAliveReq.on('socket', (sock) => {
+          sock.on('error', () => {});
+        });
+        keepAliveReq.on('error', reject);
+        keepAliveReq.end();
+      });
+
+      // 3. Raw TCP socket that stays open without sending an HTTP request.
+      rawSocket = await new Promise<net.Socket>((resolve, reject) => {
+        const sock = net.connect(port, '127.0.0.1', () => resolve(sock));
+        sock.on('error', reject);
+      });
+      rawSocket.removeAllListeners('error');
+      rawSocket.on('error', () => {});
+
+      const started = Date.now();
+      await srv.stop();
+      const elapsedMs = Date.now() - started;
+
+      expect(srv.isRunning).toBe(false);
+      expect(elapsedMs).toBeLessThan(2000);
+    } finally {
+      sseReq?.destroy();
+      sseRes?.destroy();
+      keepAliveReq?.destroy();
+      rawSocket?.destroy();
+      agent.destroy();
+      if (srv.isRunning) {
+        await srv.stop();
+      }
+      initSpy.mockRestore();
+      flushSpy.mockRestore();
+      if (prevChromePort === undefined) {
+        delete process.env.CHROME_MCP_PORT;
+      } else {
+        process.env.CHROME_MCP_PORT = prevChromePort;
+      }
+      if (prevMcpPort === undefined) {
+        delete process.env.MCP_HTTP_PORT;
+      } else {
+        process.env.MCP_HTTP_PORT = prevMcpPort;
+      }
     }
   });
 });

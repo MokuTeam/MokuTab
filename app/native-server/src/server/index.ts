@@ -78,9 +78,13 @@ export class Server {
   private nativeHost: NativeMessagingHost | null = null;
   private transportsMap: Map<string, StreamableHTTPServerTransport | SSEServerTransport> =
     new Map();
+  private stopPromise: Promise<void> | null = null;
 
   constructor() {
-    this.fastify = Fastify({ logger: SERVER_CONFIG.LOGGER_ENABLED });
+    this.fastify = Fastify({
+      logger: SERVER_CONFIG.LOGGER_ENABLED,
+      forceCloseConnections: true,
+    });
     this.setupPlugins();
     this.fastify.after((error) => {
       if (error) {
@@ -480,20 +484,30 @@ export class Server {
   }
 
   public async stop(): Promise<void> {
+    if (this.stopPromise) {
+      return this.stopPromise;
+    }
     if (!this.isRunning) {
       return;
     }
 
-    try {
-      // Held long polls would keep close() waiting for minutes.
-      watchManager.releaseWaiters();
-      watchManager.flush();
-      await this.fastify.close();
-      this.isRunning = false;
-    } catch (err) {
-      this.isRunning = false;
-      throw err;
-    }
+    this.stopPromise = (async () => {
+      try {
+        // Held long polls would keep close() waiting for minutes.
+        watchManager.releaseWaiters();
+        watchManager.flush();
+        // Close tracked MCP transports so session onclose hooks run before sockets tear down.
+        const transports = [...this.transportsMap.values()];
+        this.transportsMap.clear();
+        await Promise.allSettled(transports.map((transport) => transport.close()));
+        await this.fastify.close();
+      } finally {
+        this.isRunning = false;
+        this.stopPromise = null;
+      }
+    })();
+
+    return this.stopPromise;
   }
 
   public getInstance(): FastifyInstance {
