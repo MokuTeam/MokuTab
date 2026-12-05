@@ -19,7 +19,7 @@ type Outcome = 'closed' | 'forget' | 'retry';
 /** What closing a leased tab came to: closed, deliberately left open, or failed. */
 export type LeaseCloseOutcome =
   | { status: 'closed' }
-  | { status: 'kept'; reason: string }
+  | { status: 'kept'; reason: string; release?: boolean }
   | { status: 'error'; error: string };
 
 export interface SessionTabsDeps {
@@ -204,9 +204,12 @@ export class SessionTabs {
             closed.push({ profile, tabId, reason: 'leased by this session' });
             return;
           }
-          // Still the session's: the lease goes back, so the sweep retries
-          // (and tab hygiene forgets it for good if it is pinned or listed).
-          this.deps.leases.add(lease);
+          // A tab the user took over (pinned or listed) is no longer the
+          // session's: the lease stays released, or a profile with idle close
+          // off would hold it, and refuse calls without a lease, for good.
+          // Any other tab is still the session's: the lease goes back, so the
+          // sweep retries.
+          if (!(outcome.status === 'kept' && outcome.release)) this.deps.leases.add(lease);
           kept.push({
             profile,
             tabId,

@@ -618,7 +618,11 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       }
       const data = reply?.data;
       if (data?.skipped === 'kept') {
-        return { status: 'kept', reason: 'pinned or on the keep list: left open' };
+        return {
+          status: 'kept',
+          reason: 'pinned or on the keep list: left open, lease released',
+          release: true,
+        };
       }
       if (data?.skipped === 'active_focused') {
         return { status: 'kept', reason: 'in use (active in a focused window): left open' };

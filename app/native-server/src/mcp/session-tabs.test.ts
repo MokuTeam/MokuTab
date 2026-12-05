@@ -337,7 +337,7 @@ describe('chrome_session_tabs', () => {
     expect(closedTabs(sendRequest)).toEqual([]);
   });
   for (const [why, owned, reason] of [
-    ['pinned or on the keep list', 'kept', 'pinned or on the keep list'],
+    ['pinned or on the keep list', 'kept', 'pinned or on the keep list: left open, lease released'],
     ['active in a focused window', 'active_focused', 'in use'],
     ['kept alive by a leave-page prompt', 'prompt', 'still open'],
   ] as const) {
@@ -352,8 +352,11 @@ describe('chrome_session_tabs', () => {
       expect(result.kept).toEqual([
         { profile: 'work', tabId: 100, reason: expect.stringContaining(reason) },
       ]);
-      // Still the session's: the lease is back, so the sweep decides later.
-      expect(bridgeLeases.get(leased.lease)).toBeDefined();
+      // A pinned or listed tab is the user's now: its lease stays released
+      // (it would never expire with idle close off). Any other kept tab is
+      // still the session's, so the lease is back and the sweep retries.
+      if (owned === 'kept') expect(bridgeLeases.get(leased.lease)).toBeUndefined();
+      else expect(bridgeLeases.get(leased.lease)).toBeDefined();
       const sent = sendRequest.mock.calls.find(
         (c: any[]) => c[2] === NativeMessageType.AGENT_TAB_CLOSE,
       );
@@ -386,6 +389,17 @@ describe('chrome_session_tabs', () => {
   test('a profile argument limits list and close to that profile', async () => {
     const sendRequest = mockExtension();
     const router = createToolRouter();
+    // One tab the session opened (tracked) in each profile as well.
+    await router.handleToolCall('chrome_navigate', {
+      url: 'https://example.com/w',
+      newWindow: true,
+      profile: 'work',
+    });
+    await router.handleToolCall('chrome_navigate', {
+      url: 'https://example.com/g',
+      newWindow: true,
+      profile: 'agent',
+    });
     const inWork = parse(await router.handleToolCall('chrome_lease_tab', { profile: 'work' }));
     const inAgent = parse(await router.handleToolCall('chrome_lease_tab', { profile: 'agent' }));
     await router.handleToolCall('chrome_navigate', {
@@ -395,23 +409,48 @@ describe('chrome_session_tabs', () => {
       tabId: inAgent.tabId,
     });
 
+    const all = parse(await router.handleToolCall('chrome_session_tabs', { action: 'list' }));
+    const trackedIn = (profile: string): number[] =>
+      all.profiles[profile].filter((t: any) => t.lease === undefined).map((t: any) => t.tabId);
+    const trackedWork = trackedIn('work');
+    const trackedAgent = trackedIn('agent');
+    expect(trackedWork).toHaveLength(1);
+    expect(trackedAgent.length).toBeGreaterThan(0);
+
+    const listedAgent = parse(
+      await router.handleToolCall('chrome_session_tabs', { action: 'list', profile: 'agent' }),
+    );
+    expect(Object.keys(listedAgent.profiles)).toEqual(['agent']);
+    expect(listedAgent.profiles.agent.map((t: any) => t.tabId).sort()).toEqual(
+      [inAgent.tabId, ...trackedAgent].sort(),
+    );
     const listed = parse(
       await router.handleToolCall('chrome_session_tabs', { action: 'list', profile: 'work' }),
     );
     expect(Object.keys(listed.profiles)).toEqual(['work']);
+    expect(listed.profiles.work.map((t: any) => t.tabId).sort()).toEqual(
+      [inWork.tabId, ...trackedWork].sort(),
+    );
 
     const result = parse(
       await router.handleToolCall('chrome_session_tabs', { action: 'close', profile: 'agent' }),
     );
     expect(result.closed.every((t: any) => t.profile === 'agent')).toBe(true);
     expect(result.closed.map((t: any) => t.tabId)).toContain(inAgent.tabId);
+    expect(result.closed.map((t: any) => t.tabId)).toEqual(expect.arrayContaining(trackedAgent));
     expect(closedTabs(sendRequest)).not.toContain(inWork.tabId);
+    expect(closedTabs(sendRequest)).not.toContain(trackedWork[0]);
+    // The work profile's opened tab is still tracked, the agent profile's are gone.
+    expect(bridgeTrackedTabs.has('work', trackedWork[0])).toBe(true);
+    for (const id of trackedAgent) expect(bridgeTrackedTabs.has('agent', id)).toBe(false);
     // The work profile's lease is untouched and still the session's.
     expect(bridgeLeases.get(inWork.lease)).toBeDefined();
     expect(bridgeLeases.get(inAgent.lease)).toBeUndefined();
 
     // Without a profile, everything of the session goes, as before.
     const rest = parse(await router.handleToolCall('chrome_session_tabs', { action: 'close' }));
-    expect(rest.closed.map((t: any) => t.tabId)).toEqual([inWork.tabId]);
+    expect(rest.closed.map((t: any) => t.tabId).sort()).toEqual(
+      [inWork.tabId, ...trackedWork].sort(),
+    );
   });
 });

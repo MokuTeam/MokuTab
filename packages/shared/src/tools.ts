@@ -669,6 +669,11 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
           type: 'string',
           description: 'For action:name: 1 to 40 characters, e.g. acme/invoice-check.',
         },
+        profile: {
+          type: 'string',
+          description:
+            "For action:list and close: only this session's tabs in that Chrome profile (default: every profile). action:name ignores it.",
+        },
       },
       required: ['action'],
     },
