@@ -413,16 +413,31 @@ describe('set names that are also Object.prototype keys', () => {
     expect(tabs.size).toBe(0);
   });
 
-  it('a tab that closes leaves its set, and the listeners work for such a name', async () => {
+  it('the removed listener drops a tab of such a set from the stored registry', async () => {
     installOwnerTabListeners();
     const opened = await openOwnerTabs({ set: '__proto__', tabs: [{ url: url('a') }] });
-    tabs.delete(opened.tabs[0].tab_id);
-    removed.forEach((fn) => fn(opened.tabs[0].tab_id));
-    await new Promise((r) => setTimeout(r, 30));
-    expect((await listOwnerTabs({})).sets).toEqual([]);
+    const tabId = opened.tabs[0].tab_id;
+    // The tab stays in the mock, so list's own pruning cannot hide a listener that does nothing.
+    expect(Object.keys(store[OWNER_TABS_KEY] as object)).toEqual(['__proto__']);
+    removed.forEach((fn) => fn(tabId));
+    await vi.waitFor(() => expect(store[OWNER_TABS_KEY] as object).toEqual({}));
+    expect(tabs.has(tabId)).toBe(true);
     expect(({} as any).windowId).toBeUndefined();
   });
 
+  it('the done message marks a tab of such a set done in the stored registry', async () => {
+    installOwnerTabListeners();
+    const opened = await openOwnerTabs({ set: '__proto__', tabs: [{ url: url('a') }] });
+    const tabId = opened.tabs[0].tab_id;
+    const stored = () => Object.entries(store[OWNER_TABS_KEY] as any)[0][1] as any;
+    expect(stored().tabs[tabId].done).toBeFalsy();
+    messages.forEach((fn) =>
+      fn({ type: OWNER_TAB_DONE_MESSAGE }, { id: 'ownextension', tab: { id: tabId } }),
+    );
+    await vi.waitFor(() => expect(stored().tabs[tabId].done).toBe(true));
+  });
+
+  // A guard: JSON.parse makes an own key, so this passes on master as well.
   it('reads a store that already holds a literal __proto__ key as an ordinary set', async () => {
     store[OWNER_TABS_KEY] = JSON.parse(
       '{"__proto__":{"windowId":10,"tabs":{"100":{"url":"https://example.com/a"}}}}',
