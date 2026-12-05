@@ -375,6 +375,88 @@ describe('robustness', () => {
   });
 });
 
+describe('set names that are also Object.prototype keys', () => {
+  const NAMES = ['__proto__', 'constructor', 'toString', 'hasOwnProperty', 'valueOf'];
+
+  for (const name of NAMES) {
+    it(`"${name}" is an ordinary set: opened, listed, noted and closed, and nothing leaks onto objects`, async () => {
+      const opened = await openOwnerTabs({ set: name, tabs: [{ url: url('a'), note: 'look' }] });
+      expect(opened.set).toBe(name);
+      expect(opened.tabs).toHaveLength(1);
+      // The window and tab are registered, not orphaned.
+      const listed = (await listOwnerTabs({})).sets as any[];
+      expect(listed.map((s) => s.set)).toEqual([name]);
+      expect(listed[0].tabs.map((t: any) => t.tab_id)).toEqual([opened.tabs[0].tab_id]);
+      // No plain object gained the set's fields.
+      expect(({} as any).windowId).toBeUndefined();
+      expect(({} as any).tabs).toBeUndefined();
+      expect(Object.prototype.hasOwnProperty.call(Object.prototype, 'windowId')).toBe(false);
+
+      await noteOwnerTab({ set: name, tab_id: opened.tabs[0].tab_id, note: 'again' });
+      const added = await openOwnerTabs({ set: name, tabs: [{ url: url('b') }] }, 'add');
+      expect(added.window_id).toBe(opened.window_id);
+
+      const closed = await closeOwnerSet({ set: name });
+      expect(closed.closed.sort()).toEqual([opened.tabs[0].tab_id, added.tabs[0].tab_id].sort());
+      expect((await listOwnerTabs({})).sets).toEqual([]);
+    });
+  }
+
+  it('add, note and close on such a name that was never opened do not find a set', async () => {
+    await expect(
+      openOwnerTabs({ set: 'constructor', tabs: [{ url: url('a') }] }, 'add'),
+    ).rejects.toThrow(/Unknown set/);
+    await expect(noteOwnerTab({ set: '__proto__', tab_id: 100, note: 'x' })).rejects.toThrow(
+      /not in set/,
+    );
+    expect((await closeOwnerSet({ set: 'toString' })).closed).toEqual([]);
+    expect(tabs.size).toBe(0);
+  });
+
+  it('the removed listener drops a tab of such a set from the stored registry', async () => {
+    installOwnerTabListeners();
+    const opened = await openOwnerTabs({ set: '__proto__', tabs: [{ url: url('a') }] });
+    const tabId = opened.tabs[0].tab_id;
+    // The tab stays in the mock, so list's own pruning cannot hide a listener that does nothing.
+    expect(Object.keys(store[OWNER_TABS_KEY] as object)).toEqual(['__proto__']);
+    removed.forEach((fn) => fn(tabId));
+    await vi.waitFor(() => expect(store[OWNER_TABS_KEY] as object).toEqual({}));
+    expect(tabs.has(tabId)).toBe(true);
+    expect(({} as any).windowId).toBeUndefined();
+  });
+
+  it('the done message marks a tab of such a set done in the stored registry', async () => {
+    installOwnerTabListeners();
+    const opened = await openOwnerTabs({ set: '__proto__', tabs: [{ url: url('a') }] });
+    const tabId = opened.tabs[0].tab_id;
+    const stored = () => Object.entries(store[OWNER_TABS_KEY] as any)[0][1] as any;
+    expect(stored().tabs[tabId].done).toBeFalsy();
+    messages.forEach((fn) =>
+      fn({ type: OWNER_TAB_DONE_MESSAGE }, { id: 'ownextension', tab: { id: tabId } }),
+    );
+    await vi.waitFor(() => expect(stored().tabs[tabId].done).toBe(true));
+  });
+
+  // A guard: JSON.parse makes an own key, so this passes on master as well.
+  it('reads a store that already holds a literal __proto__ key as an ordinary set', async () => {
+    store[OWNER_TABS_KEY] = JSON.parse(
+      '{"__proto__":{"windowId":10,"tabs":{"100":{"url":"https://example.com/a"}}}}',
+    );
+    windows.add(10);
+    tabs.set(100, { windowId: 10, url: 'https://example.com/a' });
+    const listed = (await listOwnerTabs({})).sets as any[];
+    expect(listed.map((s) => s.set)).toEqual(['__proto__']);
+    expect((await closeOwnerSet({ set: '__proto__' })).closed).toEqual([100]);
+  });
+
+  it('a set stored under such a name survives the storage round trip', async () => {
+    await openOwnerTabs({ set: '__proto__', tabs: [{ url: url('a') }] });
+    await openOwnerTabs({ set: 'plain', tabs: [{ url: url('b') }] });
+    const names = ((await listOwnerTabs({})).sets as any[]).map((s) => s.set).sort();
+    expect(names).toEqual(['__proto__', 'plain']);
+  });
+});
+
 describe('the tool', () => {
   it('replies with JSON and never reports opened_tab_ids', async () => {
     const result = await ownerTabsTool.execute({
