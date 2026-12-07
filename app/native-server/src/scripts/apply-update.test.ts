@@ -3,6 +3,7 @@ import { spawnSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { compareGlobalPackageDir as checkerCompareGlobalPackageDir } from '../update-checker';
 
 const applyUpdate = require('./apply-update.cjs');
 
@@ -95,6 +96,79 @@ describe('apply-update.cjs global install guard', () => {
         expect(applyUpdate.defaultRealpathSync('win32')).toBe(fs.realpathSync.native);
       }
       expect(applyUpdate.defaultRealpathSync('linux')).toBe(fs.realpathSync);
+    });
+
+    it('matches update-checker compareGlobalPackageDir across all layouts', () => {
+      const globalRoot = path.join(tempDir, 'global', 'node_modules');
+      const repoDir = path.join(tempDir, 'repo', 'app', 'native-server');
+      const localPkg = path.join(tempDir, 'project', 'node_modules', '@mokuhub', 'mokutab-bridge');
+      const linkedScope = path.join(globalRoot, '@mokuhub');
+      const linkedPkg = path.join(linkedScope, 'mokutab-bridge');
+      fs.mkdirSync(repoDir, { recursive: true });
+      fs.mkdirSync(localPkg, { recursive: true });
+      fs.mkdirSync(linkedScope, { recursive: true });
+      fs.symlinkSync(repoDir, linkedPkg, 'dir');
+
+      const symlinkRoot = path.join(tempDir, 'symlink-root');
+      const realRoot = path.join(tempDir, 'real-root', 'node_modules');
+      const realGlobalPkg = path.join(realRoot, '@mokuhub', 'mokutab-bridge');
+      fs.mkdirSync(realGlobalPkg, { recursive: true });
+      fs.symlinkSync(realRoot, symlinkRoot, 'dir');
+
+      const fixtures: Array<{
+        name: string;
+        packageDir: string;
+        globalRoot: string;
+        opts?: { platform?: NodeJS.Platform; realpathSync?: (p: string) => string };
+        expectedOk: boolean;
+      }> = [
+        { name: 'global', packageDir: realGlobalPkg, globalRoot: realRoot, expectedOk: true },
+        {
+          name: 'global with symlink root',
+          packageDir: realGlobalPkg,
+          globalRoot: symlinkRoot,
+          expectedOk: true,
+        },
+        { name: 'repo', packageDir: repoDir, globalRoot, expectedOk: false },
+        { name: 'local node_modules', packageDir: localPkg, globalRoot, expectedOk: false },
+        { name: 'npm link', packageDir: linkedPkg, globalRoot, expectedOk: false },
+        {
+          name: 'win32 case match',
+          packageDir:
+            'C:\\Users\\User\\AppData\\Roaming\\npm\\node_modules\\@mokuhub\\mokutab-bridge',
+          globalRoot: 'c:\\users\\user\\appdata\\roaming\\npm\\NODE_MODULES',
+          opts: { platform: 'win32', realpathSync: (p) => p },
+          expectedOk: true,
+        },
+        {
+          name: 'win32 mismatch',
+          packageDir: 'C:\\Work\\MokuTab\\app\\native-server',
+          globalRoot: 'C:\\Users\\User\\AppData\\Roaming\\npm\\node_modules',
+          opts: { platform: 'win32', realpathSync: (p) => p },
+          expectedOk: false,
+        },
+      ];
+
+      for (const fixture of fixtures) {
+        const applyRes = applyUpdate.compareGlobalPackageDir(
+          fixture.packageDir,
+          fixture.globalRoot,
+          fixture.opts,
+        );
+        const checkerRes = checkerCompareGlobalPackageDir(
+          fixture.packageDir,
+          fixture.globalRoot,
+          fixture.opts,
+        );
+        expect({ fixture: fixture.name, ok: applyRes.ok }).toEqual({
+          fixture: fixture.name,
+          ok: fixture.expectedOk,
+        });
+        expect({ fixture: fixture.name, ok: checkerRes.ok }).toEqual({
+          fixture: fixture.name,
+          ok: applyRes.ok,
+        });
+      }
     });
   });
 
@@ -215,7 +289,7 @@ describe('apply-update.cjs global install guard', () => {
 
       const initialFlag = {
         version: '2.7.1',
-        detected_at: '2026-12-06T00:00:00.000Z',
+        detected_at: new Date().toISOString(),
       };
       const flagPath = writeFlag(initialFlag);
       const spawnCalls: Array<{ command: string; args: string[] }> = [];
@@ -332,6 +406,32 @@ describe('apply-update.cjs global install guard', () => {
 
       expect(res).toEqual({ action: 'skipped', reason: 'max_attempts' });
       expect(spawnCalls).toEqual([]);
+    });
+
+    it('clears a stale global flag even when attempts >= MAX_APPLY_ATTEMPTS', () => {
+      const pkgDir = path.join(tempDir, 'global', 'node_modules', '@mokuhub', 'mokutab-bridge');
+      fs.mkdirSync(pkgDir, { recursive: true });
+      fs.writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({ version: '2.7.0' }));
+      const flagPath = writeFlag({
+        version: '2.7.1',
+        detected_at: new Date(Date.now() - 8 * 24 * 60 * 60_000).toISOString(),
+        attempts: 3,
+      });
+      const spawnCalls: string[][] = [];
+
+      const res = applyUpdate.main({
+        env: { MOKUTAB_UPDATE_STATE_DIR: stateDir },
+        packageDir: pkgDir,
+        log: () => undefined,
+        spawnSync: (_command: string, args: string[]) => {
+          spawnCalls.push(args);
+          return { status: 0, stdout: '', stderr: '' };
+        },
+      });
+
+      expect(res).toEqual({ action: 'cleared', reason: 'stale' });
+      expect(spawnCalls).toEqual([]);
+      expect(readFlag(flagPath)).toBeNull();
     });
 
     it('installs and clears the flag when packageDir is the global npm install', () => {

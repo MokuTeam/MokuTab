@@ -271,6 +271,11 @@ function main(opts = {}) {
     return { action: 'skipped', reason: 'not_global' };
   }
 
+  if (flag.detected_at && Date.now() - Date.parse(flag.detected_at) > FLAG_MAX_AGE_MS) {
+    log(`flag for ${target} is stale (detected ${flag.detected_at}), clearing`);
+    deleteFlag(flagPath);
+    return { action: 'cleared', reason: 'stale' };
+  }
   if ((flag.attempts || 0) >= MAX_APPLY_ATTEMPTS) {
     log(`update to ${target} already failed ${flag.attempts} times, skipping (manual fix needed)`);
     return { action: 'skipped', reason: 'max_attempts' };
@@ -319,11 +324,6 @@ function main(opts = {}) {
     log(`flag version ${target} vs current ${currentVersion}: nothing to do, clearing flag`);
     deleteFlag(flagPath);
     return { action: 'cleared', reason: 'not_newer' };
-  }
-  if (flag.detected_at && Date.now() - Date.parse(flag.detected_at) > FLAG_MAX_AGE_MS) {
-    log(`flag for ${target} is stale (detected ${flag.detected_at}), clearing`);
-    deleteFlag(flagPath);
-    return { action: 'cleared', reason: 'stale' };
   }
   if (!acquireLock(lockPath)) {
     log('another update is in progress, skipping');
