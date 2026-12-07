@@ -16,14 +16,20 @@ export const MAX_SESSION_NAME_CHARS = 40;
 
 type Outcome = 'closed' | 'forget' | 'retry';
 
+/** What closing a leased tab came to: closed, deliberately left open, or failed. */
+export type LeaseCloseOutcome =
+  | { status: 'closed' }
+  | { status: 'kept'; reason: string; release?: boolean }
+  | { status: 'error'; error: string };
+
 export interface SessionTabsDeps {
   owner: string;
   leases: LeaseTable;
   tracked: TrackedTabTable;
   /** A request to one profile's extension. */
   send: (profile: string, payload: any, type: string, timeoutMs?: number) => Promise<any>;
-  /** Close a leased tab; null when it closed, else why not. */
-  closeLeaseTab: (lease: TabLease) => Promise<string | null>;
+  /** Close a leased tab unless the user took it over (pinned, on the keep list, in use). */
+  closeLeaseTab: (lease: TabLease) => Promise<LeaseCloseOutcome>;
   /** Close a tracked tab by the tab hygiene rules (never a tab the user visited or is on). */
   closeTrackedTab: (profile: string, tabId: number, lastUsed: number) => Promise<Outcome>;
   /** Re-arm the idle sweep after entries were removed. */
@@ -66,10 +72,9 @@ export class SessionTabs {
     }
   }
 
-  private byProfile(): Map<
-    string,
-    Array<{ tabId: number; lease?: TabLease; tracked?: TrackedTab }>
-  > {
+  private byProfile(
+    only: string | null = null,
+  ): Map<string, Array<{ tabId: number; lease?: TabLease; tracked?: TrackedTab }>> {
     const out = new Map<string, Array<{ tabId: number; lease?: TabLease; tracked?: TrackedTab }>>();
     const add = (
       profile: string,
@@ -80,22 +85,33 @@ export class SessionTabs {
       out.set(profile, list);
     };
     for (const lease of this.deps.leases.ownedLeases(this.deps.owner)) {
-      add(lease.profile, { tabId: lease.tabId, lease });
+      if (only === null || lease.profile === only)
+        add(lease.profile, { tabId: lease.tabId, lease });
     }
     for (const tracked of this.deps.tracked.ownedTabs(this.deps.owner)) {
-      add(tracked.profile, { tabId: tracked.tabId, tracked });
+      if (only === null || tracked.profile === only) {
+        add(tracked.profile, { tabId: tracked.tabId, tracked });
+      }
     }
     return out;
   }
 
-  async handle(args: Record<string, unknown>): Promise<CallToolResult> {
+  /**
+   * `profile` is the profile the call was routed to: when it names one, `list`
+   * and `close` work on this session's tabs in that profile only. `name` is
+   * session-wide (one title for every profile), so it ignores it.
+   */
+  async handle(
+    args: Record<string, unknown>,
+    profile: string | null = null,
+  ): Promise<CallToolResult> {
     switch (args?.action) {
       case 'name':
         return this.rename(args.name);
       case 'list':
-        return this.list();
+        return this.list(profile);
       case 'close':
-        return this.closeAll();
+        return this.closeAll(profile);
       default:
         return refusal("action must be 'name', 'list' or 'close'.");
     }
@@ -129,9 +145,9 @@ export class SessionTabs {
     });
   }
 
-  private async list(): Promise<CallToolResult> {
+  private async list(only: string | null): Promise<CallToolResult> {
     const profiles: Record<string, unknown[]> = {};
-    for (const [profile, entries] of this.byProfile()) {
+    for (const [profile, entries] of this.byProfile(only)) {
       const info = await this.tabInfo(profile);
       profiles[profile] = entries.map(({ tabId, lease }) => ({
         tabId,
@@ -169,12 +185,13 @@ export class SessionTabs {
     return info;
   }
 
-  private async closeAll(): Promise<CallToolResult> {
+  private async closeAll(only: string | null): Promise<CallToolResult> {
     const closed: Array<{ profile: string; tabId: number; reason: string }> = [];
     const kept: Array<{ profile: string; tabId: number; reason: string }> = [];
     const tasks: Array<Promise<void>> = [];
 
     for (const lease of this.deps.leases.ownedLeases(this.deps.owner)) {
+      if (only !== null && lease.profile !== only) continue;
       this.deps.leases.delete(lease.lease);
       const { profile, tabId } = lease;
       if (lease.adopted) {
@@ -182,18 +199,28 @@ export class SessionTabs {
         continue;
       }
       tasks.push(
-        this.deps.closeLeaseTab(lease).then((error) => {
-          if (error === null) {
+        this.deps.closeLeaseTab(lease).then((outcome) => {
+          if (outcome.status === 'closed') {
             closed.push({ profile, tabId, reason: 'leased by this session' });
             return;
           }
-          // Still the session's: the lease goes back, so the sweep retries.
-          this.deps.leases.add(lease);
-          kept.push({ profile, tabId, reason: `could not close: ${error}` });
+          // A tab the user took over (pinned or listed) is no longer the
+          // session's: the lease stays released, or a profile with idle close
+          // off would hold it, and refuse calls without a lease, for good.
+          // Any other tab is still the session's: the lease goes back, so the
+          // sweep retries.
+          if (!(outcome.status === 'kept' && outcome.release)) this.deps.leases.add(lease);
+          kept.push({
+            profile,
+            tabId,
+            reason:
+              outcome.status === 'kept' ? outcome.reason : `could not close: ${outcome.error}`,
+          });
         }),
       );
     }
     for (const tab of this.deps.tracked.ownedTabs(this.deps.owner)) {
+      if (only !== null && tab.profile !== only) continue;
       this.deps.tracked.untrack(tab.profile, tab.tabId);
       const { profile, tabId } = tab;
       tasks.push(
@@ -201,7 +228,11 @@ export class SessionTabs {
           if (outcome === 'closed')
             closed.push({ profile, tabId, reason: 'opened by this session' });
           else if (outcome === 'forget') {
-            kept.push({ profile, tabId, reason: 'already closed, or the user visited it' });
+            kept.push({
+              profile,
+              tabId,
+              reason: 'left open: already closed, visited by the user, pinned or on the keep list',
+            });
           } else {
             // Back in the table with fresh use, as the idle sweep does on a retry.
             this.deps.tracked.restore(tab, Date.now());

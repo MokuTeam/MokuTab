@@ -655,7 +655,7 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
   {
     name: CORE_TOOL_NAMES.BROWSER.SESSION_TABS,
     description:
-      "Name this MCP session's tabs and close them all in one call. action:'name' (name: 1 to 40 chars, e.g. 'acme/invoice-check') puts every tab this session leases or opens, now and later, into a Chrome tab group with that title in the tab's window; renaming retitles them. A session without a name gets no group. action:'list' shows this session's tabs per profile (tabId, url, title, lease, group_title). action:'close' releases every lease of this session and closes every tab it leased or opened, in all profiles: never another session's tab, never a tab the user opened, and an adopted tab (chrome_lease_tab adopt_tab_id) stays open once its lease is released. Returns {closed, kept} with a reason for each kept tab.",
+      "Name this MCP session's tabs and close them all in one call. action:'name' (name: 1 to 40 chars, e.g. 'acme/invoice-check') puts every tab this session leases or opens, now and later, into a Chrome tab group with that title in the tab's window; renaming retitles them. A session without a name gets no group. action:'list' shows this session's tabs per profile (tabId, url, title, lease, group_title). action:'close' releases every lease of this session and closes every tab it leased or opened (in every profile, or in one with `profile`): never another session's tab, never a tab the user opened, and an adopted tab (chrome_lease_tab adopt_tab_id) stays open once its lease is released. A tab the user took over is kept too: pinned, on the profile's keep list, or active in a focused window (and, for a tab the session opened, one the user visited since). `profile` limits list and close to this session's tabs in that profile; name is session-wide. Returns {closed, kept} with a reason for each kept tab.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -669,6 +669,11 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
           type: 'string',
           description: 'For action:name: 1 to 40 characters, e.g. acme/invoice-check.',
         },
+        profile: {
+          type: 'string',
+          description:
+            "For action:list and close: only this session's tabs in that Chrome profile (default: every profile). action:name ignores it.",
+        },
       },
       required: ['action'],
     },
@@ -676,7 +681,7 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
   {
     name: CORE_TOOL_NAMES.BROWSER.OWNER_TABS,
     description:
-      "Prepare pages for the human owner to look at (\"check these three records\"). Use this, not chrome_lease_tab, when the tabs are for the owner rather than for your own work: owner tabs belong to no session, so tab hygiene, lease cleanup and the end of your session never close them. Only action:'close' or the user does. open {set, tabs:[{url, note?, highlight?}], focus?} opens up to 20 tabs in one new window (unfocused unless focus:true), in a Chrome tab group titled with the set name (1 to 40 chars, e.g. 'acme/invoice-check'); opening an existing set adds to it. add {set, tabs} adds to the set's window (a new one when it is gone). note {set, tab_id, note?, highlight?} changes a tab's banner. list {set?} returns the live sets with notes and whether the owner marked each tab done. close {set} closes the set's tabs that are still open. Each tab shows a small banner at the top with the set name and your note (plain text, up to 500 chars) and a Done button, again after a reload; highlight is a CSS selector whose matches (up to 20) get an outline. Where nothing can be injected (chrome://, the Web Store) the tab still opens and its entry says banner:false. The sets are kept in the profile and survive restarts; after a browser restart tab ids change and list shows only what is live. Returns {set, window_id, tabs:[{tab_id, url, banner}]}.",
+      "Prepare pages for the human owner to look at (\"check these three records\"). Use this, not chrome_lease_tab, when the tabs are for the owner rather than for your own work: owner tabs belong to no session, so tab hygiene, lease cleanup and the end of your session never close them. Only action:'close' or the user does. open {set, tabs:[{url, note?, highlight?}], focus?} opens up to 20 tabs in one new window (unfocused unless focus:true), in a Chrome tab group titled with the set name (1 to 40 chars, e.g. 'acme/invoice-check'); opening an existing set adds to it. add {set, tabs} adds to the set's window (a new one when it is gone). note {set, tab_id, note?, highlight?} changes a tab's banner. list {set?} returns the live sets with notes and whether the owner marked each tab done. close {set} closes the set's tabs that are still open. Each tab shows a small banner at the top with the set name and your note (plain text, up to 500 chars) and a Done button, again after a reload; highlight is a CSS selector whose matches (up to 20) get an outline. Where nothing can be injected (chrome://, the Web Store) the tab still opens and its entry says banner:false. The sets are kept in the profile and survive bridge restarts, agent restarts and extension reloads, but every set is forgotten when the browser starts (tab ids start over, so an old id could name one of the user's own tabs): after a browser restart list is empty even if Chrome restored the tabs, and opening the set again opens new tabs. Returns {set, window_id, tabs:[{tab_id, url, banner}]}.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -2166,14 +2171,15 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
       "profile's running build against the dist/ on disk (stale:true means a reload is due). " +
       'The default profile for unpinned calls is kept across the reload. A profile that does ' +
       'not answer the build-info request runs a build older than this tool and needs one ' +
-      'manual reload. Changes no Workato data.',
+      'manual reload. A session locked to a profile (chrome_switch_profile with lock:true) ' +
+      'reloads only that profile, and naming another is refused with ProfileLocked. Changes no Workato data.',
     inputSchema: {
       type: 'object',
       properties: {
         profile: {
           type: 'string',
           description:
-            'Reload only this connected profile. Omit to reload every connected profile.',
+            'Reload only this connected profile. Omit to reload every connected profile (a locked session: its own).',
         },
         check_only: {
           type: 'boolean',

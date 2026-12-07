@@ -135,4 +135,12 @@ describe('chrome_owner_tabs in the bridge', () => {
     expect(props.tab_id).toBeDefined();
     expect(props.tabId).toBeUndefined();
   });
+
+  test('the description says every set is forgotten when the browser starts', () => {
+    const tool = CORE_TOOL_SCHEMAS.find((t) => t.name === 'chrome_owner_tabs')!;
+    const text = tool.description ?? '';
+    expect(text).toMatch(/forgotten when the browser starts/);
+    expect(text).toMatch(/after a browser restart list is empty/);
+    expect(text).not.toMatch(/list shows only what is live/);
+  });
 });

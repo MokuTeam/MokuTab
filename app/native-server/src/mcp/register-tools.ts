@@ -48,7 +48,7 @@ import {
 } from './auto-file';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { profileRegistry } from '../server/profile-registry';
-import { SessionTabs } from './session-tabs';
+import { SessionTabs, type LeaseCloseOutcome } from './session-tabs';
 import {
   allowedProfiles,
   assertProfileAllowed,
@@ -599,13 +599,50 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
     }
   };
 
+  /**
+   * Close a leased tab on behalf of chrome_session_tabs. Unlike an explicit
+   * release, it never closes a tab the user took over: the extension re-checks
+   * right before closing and keeps a pinned tab, one on the keep list and one
+   * that is active in a focused window.
+   */
+  const closeLeaseTabForSession = async (lease: TabLease): Promise<LeaseCloseOutcome> => {
+    try {
+      const reply = await profileRegistry.sendRequest(
+        lease.profile,
+        { tabId: lease.tabId, skip_if_focused: true, skip_if_kept: true },
+        NativeMessageType.AGENT_TAB_CLOSE,
+        15000,
+      );
+      if (reply?.status !== 'success') {
+        return { status: 'error', error: reply?.error || 'the extension refused' };
+      }
+      const data = reply?.data;
+      if (data?.skipped === 'kept') {
+        return {
+          status: 'kept',
+          reason: 'pinned or on the keep list: left open, lease released',
+          release: true,
+        };
+      }
+      if (data?.skipped === 'active_focused') {
+        return { status: 'kept', reason: 'in use (active in a focused window): left open' };
+      }
+      if (data?.gone === false) {
+        return { status: 'kept', reason: 'still open (the page asked to stay): left open' };
+      }
+      return { status: 'closed' };
+    } catch (err: any) {
+      return { status: 'error', error: err?.message || String(err) };
+    }
+  };
+
   const sessionTabs = new SessionTabs({
     owner: sessionKey,
     leases,
     tracked: bridgeTrackedTabs,
     send: (profile, payload, type, timeoutMs) =>
       profileRegistry.sendRequest(profile, payload, type, timeoutMs),
-    closeLeaseTab,
+    closeLeaseTab: closeLeaseTabForSession,
     closeTrackedTab: (profile, tabId, lastUsed) =>
       safeAutoCloseTab(profile, tabId, { kind: 'tracked', lastUsed }),
     rescan: () => scheduleBridgeSweep(),
@@ -1017,14 +1054,24 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
 
       // Runs across every connected profile, so it bypasses profile routing.
       if (isReloadExtensionTool(name)) {
+        // A locked session reloads its own profile only: naming another is
+        // refused, and without a name the reload does not fan out.
+        const reloadNamed =
+          typeof args?.profile === 'string' && args.profile.trim() !== ''
+            ? args.profile.trim()
+            : null;
+        const reloadLocked = lockRefusal(reloadNamed);
+        if (reloadLocked) return routeError(reloadLocked);
         return handleReloadExtensionCall(args, {
           connectedProfiles: () => {
             const allowed = allowedProfiles();
             const connected = profileRegistry.getConnectedProfiles();
-            return allowed ? connected.filter((p) => allowed.includes(p)) : connected;
+            const listed = allowed ? connected.filter((p) => allowed.includes(p)) : connected;
+            return session?.locked ? listed.filter((p) => p === session!.profile) : listed;
           },
           connectionSerial: (profile) => profileRegistry.getConnectionSerial(profile),
           defaultProfile: () => {
+            if (session?.locked) return session.profile;
             const active = profileRegistry.getActiveProfile();
             const allowed = allowedProfiles();
             return active && allowed && !allowed.includes(active) ? null : active;
@@ -1048,7 +1095,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
         return await handleLeaseTab(routed.args, getRoutingProfile(routed.profile), signal);
       }
       if (name === RELEASE_TAB_TOOL) return await handleReleaseTab(routed.args);
-      if (name === SESSION_TABS_TOOL) return await sessionTabs.handle(routed.args);
+      if (name === SESSION_TABS_TOOL) return await sessionTabs.handle(routed.args, routed.profile);
 
       // A lease names both the profile and the tab of this call.
       let leaseProfile: string | null = null;
