@@ -89,6 +89,13 @@ describe('apply-update.cjs global install guard', () => {
         }).ok,
       ).toBe(false);
     });
+
+    it('uses fs.realpathSync.native on win32 and fs.realpathSync elsewhere', () => {
+      if (typeof fs.realpathSync.native === 'function') {
+        expect(applyUpdate.defaultRealpathSync('win32')).toBe(fs.realpathSync.native);
+      }
+      expect(applyUpdate.defaultRealpathSync('linux')).toBe(fs.realpathSync);
+    });
   });
 
   describe('main', () => {
@@ -141,24 +148,20 @@ describe('apply-update.cjs global install guard', () => {
       expect(logs).toEqual(['self-update disabled by MOKUTAB_SELF_UPDATE=0: self-update skipped']);
     });
 
-    it.each(['repo', 'local_node_modules', 'npm_link'] as const)(
-      'never runs npm install and preserves the flag for %s',
+    it.each(['repo', 'npm_link'] as const)(
+      'skips %s without spawning npm at all and preserves the flag',
       (layout) => {
         const globalRoot = path.join(tempDir, 'global', 'node_modules');
         fs.mkdirSync(globalRoot, { recursive: true });
 
-        let pkgDir: string;
         const repoDir = path.join(tempDir, 'repo', 'app', 'native-server');
         fs.mkdirSync(repoDir, { recursive: true });
         // Version >= flag on purpose: non-global install must not even clear the global flag.
         fs.writeFileSync(path.join(repoDir, 'package.json'), JSON.stringify({ version: '2.7.2' }));
 
+        let pkgDir: string;
         if (layout === 'repo') {
           pkgDir = repoDir;
-        } else if (layout === 'local_node_modules') {
-          pkgDir = path.join(tempDir, 'project', 'node_modules', '@mokuhub', 'mokutab-bridge');
-          fs.mkdirSync(pkgDir, { recursive: true });
-          fs.writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({ version: '2.7.0' }));
         } else {
           const scopeDir = path.join(globalRoot, '@mokuhub');
           fs.mkdirSync(scopeDir, { recursive: true });
@@ -186,7 +189,7 @@ describe('apply-update.cjs global install guard', () => {
         });
 
         expect(res).toEqual({ action: 'skipped', reason: 'not_global' });
-        expect(spawnCalls).toEqual([{ command: 'npm', args: ['root', '-g'] }]);
+        expect(spawnCalls).toEqual([]);
         expect(readFlag(flagPath)).toEqual(initialFlag);
         expect(logs[0]).toBe(
           `not the global npm install (${fs.realpathSync(pkgDir)}): self-update skipped, update it by hand`,
@@ -194,31 +197,80 @@ describe('apply-update.cjs global install guard', () => {
       },
     );
 
+    it('never runs npm install and preserves the flag for local node_modules', () => {
+      const globalRoot = path.join(tempDir, 'global', 'node_modules');
+      const localPkgDir = path.join(
+        tempDir,
+        'project',
+        'node_modules',
+        '@mokuhub',
+        'mokutab-bridge',
+      );
+      fs.mkdirSync(globalRoot, { recursive: true });
+      fs.mkdirSync(localPkgDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(localPkgDir, 'package.json'),
+        JSON.stringify({ version: '2.7.0' }),
+      );
+
+      const initialFlag = {
+        version: '2.7.1',
+        detected_at: '2026-12-06T00:00:00.000Z',
+      };
+      const flagPath = writeFlag(initialFlag);
+      const spawnCalls: Array<{ command: string; args: string[] }> = [];
+      const logs: string[] = [];
+
+      const res = applyUpdate.main({
+        env: { MOKUTAB_UPDATE_STATE_DIR: stateDir },
+        packageDir: localPkgDir,
+        log: (msg: string) => logs.push(msg),
+        npmInvocation: (args: string[]) => ({ command: 'npm', args, shell: false }),
+        spawnSync: (command: string, args: string[]) => {
+          spawnCalls.push({ command, args });
+          return { status: 0, stdout: `${globalRoot}\n`, stderr: '' };
+        },
+      });
+
+      expect(res).toEqual({ action: 'skipped', reason: 'not_global' });
+      expect(spawnCalls).toEqual([{ command: 'npm', args: ['root', '-g'] }]);
+      expect(readFlag(flagPath)).toEqual(initialFlag);
+      expect(logs[0]).toBe(
+        `not the global npm install (${fs.realpathSync(localPkgDir)}): self-update skipped, update it by hand`,
+      );
+    });
+
     it.each([
       {
         name: 'non-zero exit status',
         result: { status: 1, stdout: '', stderr: 'npm ERR!' },
+        expectedReason: 'root_check_failed',
       },
       {
         name: 'spawn error',
         result: { status: null, error: new Error('ENOENT'), stdout: '', stderr: '' },
+        expectedReason: 'root_check_failed',
       },
       {
         name: 'empty stdout',
         result: { status: 0, stdout: '   \n', stderr: '' },
+        expectedReason: 'root_check_failed',
       },
       {
         name: 'nonexistent global root',
         result: { status: 0, stdout: '/does/not/exist/mokutab-test\n', stderr: '' },
+        expectedReason: 'realpath_failed',
       },
     ])(
-      'fails closed without installing or counting an attempt when npm root -g returns $name',
-      ({ result }) => {
+      'records failure for backoff and 3-attempt cap when npm root -g returns $name',
+      ({ result, expectedReason }) => {
         const pkgDir = path.join(tempDir, 'global', 'node_modules', '@mokuhub', 'mokutab-bridge');
         fs.mkdirSync(pkgDir, { recursive: true });
         fs.writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({ version: '2.7.0' }));
-        const initialFlag = { version: '2.7.1', detected_at: '2026-12-06T00:00:00.000Z' };
-        const flagPath = writeFlag(initialFlag);
+        const flagPath = writeFlag({
+          version: '2.7.1',
+          detected_at: new Date().toISOString(),
+        });
         const spawnCalls: string[][] = [];
         const logs: string[] = [];
 
@@ -233,12 +285,54 @@ describe('apply-update.cjs global install guard', () => {
           },
         });
 
-        expect(res.action).toBe('skipped');
+        expect(res).toEqual({ action: 'failed', reason: expectedReason });
         expect(spawnCalls).toEqual([['root', '-g']]);
-        expect(readFlag(flagPath)).toEqual(initialFlag);
+        const updatedFlag = readFlag(flagPath);
+        expect(updatedFlag?.attempts).toBe(1);
+        expect(typeof updatedFlag?.last_attempt_at).toBe('string');
+        expect(String(updatedFlag?.last_error)).toContain('could not verify global npm install');
         expect(logs[0]).toContain('could not verify global npm install');
+
+        // Immediate re-run respects backoff without spawning npm root -g again.
+        const backoffCalls: string[][] = [];
+        const backoffRes = applyUpdate.main({
+          env: { MOKUTAB_UPDATE_STATE_DIR: stateDir },
+          packageDir: pkgDir,
+          log: () => undefined,
+          spawnSync: (_command: string, args: string[]) => {
+            backoffCalls.push(args);
+            return result;
+          },
+        });
+        expect(backoffRes).toEqual({ action: 'skipped', reason: 'backoff' });
+        expect(backoffCalls).toEqual([]);
       },
     );
+
+    it('stops running npm root -g once attempts reach MAX_APPLY_ATTEMPTS', () => {
+      const pkgDir = path.join(tempDir, 'global', 'node_modules', '@mokuhub', 'mokutab-bridge');
+      fs.mkdirSync(pkgDir, { recursive: true });
+      fs.writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({ version: '2.7.0' }));
+      writeFlag({
+        version: '2.7.1',
+        detected_at: new Date().toISOString(),
+        attempts: 3,
+      });
+      const spawnCalls: string[][] = [];
+
+      const res = applyUpdate.main({
+        env: { MOKUTAB_UPDATE_STATE_DIR: stateDir },
+        packageDir: pkgDir,
+        log: () => undefined,
+        spawnSync: (_command: string, args: string[]) => {
+          spawnCalls.push(args);
+          return { status: 0, stdout: '', stderr: '' };
+        },
+      });
+
+      expect(res).toEqual({ action: 'skipped', reason: 'max_attempts' });
+      expect(spawnCalls).toEqual([]);
+    });
 
     it('installs and clears the flag when packageDir is the global npm install', () => {
       const globalRoot = path.join(tempDir, 'global', 'node_modules');

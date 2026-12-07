@@ -191,6 +191,19 @@ function resolveGlobalNpmRoot(opts = {}) {
   }
 }
 
+function defaultRealpathSync(platform = process.platform) {
+  return platform === 'win32' && typeof fs.realpathSync.native === 'function'
+    ? fs.realpathSync.native
+    : fs.realpathSync;
+}
+
+function hasNodeModulesSegment(dirPath, platform = process.platform) {
+  const segments = String(dirPath).split(/[\\/]+/);
+  return segments.some((segment) =>
+    platform === 'win32' ? segment.toLowerCase() === 'node_modules' : segment === 'node_modules',
+  );
+}
+
 /**
  * Compare realpath(packageDir) with <realpath(globalRoot)>/@mokuhub/mokutab-bridge.
  * Deliberately does NOT realpath the joined expected path: an npm-link symlink at
@@ -199,7 +212,7 @@ function resolveGlobalNpmRoot(opts = {}) {
 function compareGlobalPackageDir(packageDir, globalRoot, opts = {}) {
   const platform = opts.platform || process.platform;
   const pathMod = platform === 'win32' ? path.win32 : path.posix;
-  const realpath = opts.realpathSync || fs.realpathSync;
+  const realpath = opts.realpathSync || defaultRealpathSync(platform);
   if (!globalRoot || !String(globalRoot).trim()) {
     return { ok: false, reason: 'empty npm root -g output' };
   }
@@ -240,20 +253,58 @@ function main(opts = {}) {
   }
 
   const packageDir = opts.packageDir || path.resolve(__dirname, '..');
+  const platform = opts.platform || process.platform;
+  const realpath = opts.realpathSync || defaultRealpathSync(platform);
+  const target = flag.version;
+
+  let realPkg;
+  let realPkgError;
+  try {
+    realPkg = realpath(packageDir);
+  } catch (err) {
+    realPkgError = err && err.message ? err.message : String(err);
+  }
+
+  // Fast path before spawning npm: repo checkouts and npm-link targets resolve outside node_modules.
+  if (!realPkgError && !hasNodeModulesSegment(realPkg, platform)) {
+    log(`not the global npm install (${realPkg}): self-update skipped, update it by hand`);
+    return { action: 'skipped', reason: 'not_global' };
+  }
+
+  if ((flag.attempts || 0) >= MAX_APPLY_ATTEMPTS) {
+    log(`update to ${target} already failed ${flag.attempts} times, skipping (manual fix needed)`);
+    return { action: 'skipped', reason: 'max_attempts' };
+  }
+  if (flag.last_attempt_at && Date.now() - Date.parse(flag.last_attempt_at) < ATTEMPT_BACKOFF_MS) {
+    log(`last attempt at ${flag.last_attempt_at} was recent, backing off`);
+    return { action: 'skipped', reason: 'backoff' };
+  }
+
+  if (realPkgError) {
+    const reason = `could not verify global npm install (${realPkgError})`;
+    log(`${reason}: self-update skipped`);
+    recordFailure(flagPath, flag, reason);
+    return { action: 'failed', reason: 'realpath_failed' };
+  }
+
   const rootResult = resolveGlobalNpmRoot({ spawnSync: runSpawn, npmInvocation: invokeNpm });
   if (!rootResult.ok) {
-    log(`could not verify global npm install (${rootResult.reason}): self-update skipped`);
-    return { action: 'skipped', reason: 'root_check_failed' };
+    const reason = `could not verify global npm install (${rootResult.reason})`;
+    log(`${reason}: self-update skipped`);
+    recordFailure(flagPath, flag, reason);
+    return { action: 'failed', reason: 'root_check_failed' };
   }
 
   const globalCheck = compareGlobalPackageDir(packageDir, rootResult.root, {
-    platform: opts.platform,
-    realpathSync: opts.realpathSync,
+    platform,
+    realpathSync: realpath,
   });
   if (!globalCheck.ok) {
     if (globalCheck.reason) {
-      log(`could not verify global npm install (${globalCheck.reason}): self-update skipped`);
-      return { action: 'skipped', reason: 'realpath_failed' };
+      const reason = `could not verify global npm install (${globalCheck.reason})`;
+      log(`${reason}: self-update skipped`);
+      recordFailure(flagPath, flag, reason);
+      return { action: 'failed', reason: 'realpath_failed' };
     }
     log(
       `not the global npm install (${globalCheck.realPkg}): self-update skipped, update it by hand`,
@@ -263,7 +314,6 @@ function main(opts = {}) {
 
   const packageJsonPath = path.join(packageDir, 'package.json');
   const currentVersion = readJson(packageJsonPath)?.version;
-  const target = flag.version;
 
   if (!parseVersion(target) || !isNewerSameMajor(target, currentVersion)) {
     log(`flag version ${target} vs current ${currentVersion}: nothing to do, clearing flag`);
@@ -274,14 +324,6 @@ function main(opts = {}) {
     log(`flag for ${target} is stale (detected ${flag.detected_at}), clearing`);
     deleteFlag(flagPath);
     return { action: 'cleared', reason: 'stale' };
-  }
-  if ((flag.attempts || 0) >= MAX_APPLY_ATTEMPTS) {
-    log(`update to ${target} already failed ${flag.attempts} times, skipping (manual fix needed)`);
-    return { action: 'skipped', reason: 'max_attempts' };
-  }
-  if (flag.last_attempt_at && Date.now() - Date.parse(flag.last_attempt_at) < ATTEMPT_BACKOFF_MS) {
-    log(`last attempt at ${flag.last_attempt_at} was recent, backing off`);
-    return { action: 'skipped', reason: 'backoff' };
   }
   if (!acquireLock(lockPath)) {
     log('another update is in progress, skipping');
@@ -353,6 +395,8 @@ if (require.main === module) {
 module.exports = {
   stateDir,
   isSelfUpdateDisabled,
+  defaultRealpathSync,
+  hasNodeModulesSegment,
   npmInvocation,
   resolveGlobalNpmRoot,
   compareGlobalPackageDir,

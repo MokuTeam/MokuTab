@@ -6,6 +6,7 @@ import {
   RESTART_EXIT_DEADLINE_MS,
   createIdleRestartPoller,
   createRestartHandler,
+  defaultRealpathSync,
   isInsideNodeModules,
   isNewerSameMajor,
   isSelfUpdateDisabled,
@@ -278,8 +279,17 @@ describe('self-update install guards', () => {
     });
   });
 
+  describe('defaultRealpathSync', () => {
+    it('prefers fs.realpathSync.native on win32 and fs.realpathSync elsewhere', () => {
+      if (typeof fs.realpathSync.native === 'function') {
+        expect(defaultRealpathSync('win32')).toBe(fs.realpathSync.native);
+      }
+      expect(defaultRealpathSync('linux')).toBe(fs.realpathSync);
+    });
+  });
+
   describe('startUpdateChecker', () => {
-    it('never fetches, writes a flag, or restarts from a repo layout', async () => {
+    it('never spawns npm, fetches, writes a flag, or restarts from a repo layout', async () => {
       const repoPkgDir = path.join(tempDir, 'repo', 'app', 'native-server');
       fs.mkdirSync(repoPkgDir, { recursive: true });
       fs.writeFileSync(path.join(repoPkgDir, 'package.json'), JSON.stringify({ version: '2.7.0' }));
@@ -290,14 +300,20 @@ describe('self-update install guards', () => {
       global.fetch = fetchMock as unknown as typeof fetch;
       const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
       const requestRestart = jest.fn();
+      const resolveGlobalNpmRoot = jest.fn(async () => ({
+        ok: true as const,
+        root: path.join(tempDir, 'global', 'node_modules'),
+      }));
 
-      startUpdateChecker(requestRestart, {
+      await startUpdateChecker(requestRestart, {
         packageDir: repoPkgDir,
+        resolveGlobalNpmRoot,
         startedAt: 0,
         getLastActivityAt: () => 0,
         now: () => 20 * 60_000,
       });
 
+      expect(resolveGlobalNpmRoot).not.toHaveBeenCalled();
       expect(errorSpy).toHaveBeenCalledTimes(1);
       expect(errorSpy.mock.calls[0]?.[0]).toContain('outside node_modules');
 
@@ -307,7 +323,7 @@ describe('self-update install guards', () => {
       expect(readFlag()?.version).toBe('2.7.1');
     });
 
-    it('never fetches, writes a flag, or restarts when MOKUTAB_SELF_UPDATE=0', async () => {
+    it('never spawns npm, fetches, writes a flag, or restarts when MOKUTAB_SELF_UPDATE=0', async () => {
       const globalPkgDir = path.join(tempDir, 'node_modules', '@mokuhub', 'mokutab-bridge');
       fs.mkdirSync(globalPkgDir, { recursive: true });
       fs.writeFileSync(
@@ -321,15 +337,21 @@ describe('self-update install guards', () => {
       global.fetch = fetchMock as unknown as typeof fetch;
       const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
       const requestRestart = jest.fn();
+      const resolveGlobalNpmRoot = jest.fn(async () => ({
+        ok: true as const,
+        root: path.join(tempDir, 'node_modules'),
+      }));
 
-      startUpdateChecker(requestRestart, {
+      await startUpdateChecker(requestRestart, {
         packageDir: globalPkgDir,
         env: { MOKUTAB_SELF_UPDATE: '0' },
+        resolveGlobalNpmRoot,
         startedAt: 0,
         getLastActivityAt: () => 0,
         now: () => 20 * 60_000,
       });
 
+      expect(resolveGlobalNpmRoot).not.toHaveBeenCalled();
       expect(errorSpy).toHaveBeenCalledTimes(1);
       expect(errorSpy.mock.calls[0]?.[0]).toContain('MOKUTAB_SELF_UPDATE=0');
 
@@ -339,8 +361,98 @@ describe('self-update install guards', () => {
       expect(readFlag()?.version).toBe('2.7.1');
     });
 
-    it('still detects updates and triggers idle restart inside node_modules', async () => {
-      const globalPkgDir = path.join(tempDir, 'node_modules', '@mokuhub', 'mokutab-bridge');
+    it('never writes a flag or calls requestRestart for a local non-global node_modules install', async () => {
+      const globalRoot = path.join(tempDir, 'global', 'node_modules');
+      const localPkgDir = path.join(
+        tempDir,
+        'project',
+        'node_modules',
+        '@mokuhub',
+        'mokutab-bridge',
+      );
+      fs.mkdirSync(globalRoot, { recursive: true });
+      fs.mkdirSync(localPkgDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(localPkgDir, 'package.json'),
+        JSON.stringify({ version: '2.7.0' }),
+      );
+
+      jest.useFakeTimers();
+      const fetchMock = jest.fn(async () => ({
+        ok: true,
+        json: async () => ({ version: '2.7.1' }),
+      }));
+      global.fetch = fetchMock as unknown as typeof fetch;
+      const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      const requestRestart = jest.fn();
+      const resolveGlobalNpmRoot = jest.fn(async () => ({
+        ok: true as const,
+        root: globalRoot,
+      }));
+
+      await startUpdateChecker(requestRestart, {
+        packageDir: localPkgDir,
+        env: {},
+        resolveGlobalNpmRoot,
+        startedAt: 0,
+        getLastActivityAt: () => 0,
+        now: () => 20 * 60_000,
+      });
+
+      expect(resolveGlobalNpmRoot).toHaveBeenCalledTimes(1);
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      expect(errorSpy.mock.calls[0]?.[0]).toContain('not the global npm install');
+
+      await jest.advanceTimersByTimeAsync(20 * 60_000);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(readFlag()).toBeNull();
+      expect(requestRestart).not.toHaveBeenCalled();
+    });
+
+    it('fails closed when npm root -g fails or throws', async () => {
+      const pkgDir = path.join(tempDir, 'node_modules', '@mokuhub', 'mokutab-bridge');
+      fs.mkdirSync(pkgDir, { recursive: true });
+      fs.writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({ version: '2.7.0' }));
+
+      jest.useFakeTimers();
+      const fetchMock = jest.fn();
+      global.fetch = fetchMock as unknown as typeof fetch;
+      const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      const requestRestart = jest.fn();
+
+      await startUpdateChecker(requestRestart, {
+        packageDir: pkgDir,
+        env: {},
+        resolveGlobalNpmRoot: async () => ({ ok: false, reason: 'timeout' }),
+        startedAt: 0,
+        getLastActivityAt: () => 0,
+        now: () => 20 * 60_000,
+      });
+
+      await startUpdateChecker(requestRestart, {
+        packageDir: pkgDir,
+        env: {},
+        resolveGlobalNpmRoot: async () => {
+          throw new Error('boom');
+        },
+        startedAt: 0,
+        getLastActivityAt: () => 0,
+        now: () => 20 * 60_000,
+      });
+
+      expect(errorSpy).toHaveBeenCalledTimes(2);
+      expect(errorSpy.mock.calls[0]?.[0]).toContain('could not verify global npm install');
+      expect(errorSpy.mock.calls[1]?.[0]).toContain('could not verify global npm install');
+
+      await jest.advanceTimersByTimeAsync(20 * 60_000);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(readFlag()).toBeNull();
+      expect(requestRestart).not.toHaveBeenCalled();
+    });
+
+    it('still detects updates and triggers idle restart when running from the global npm install', async () => {
+      const globalRoot = path.join(tempDir, 'node_modules');
+      const globalPkgDir = path.join(globalRoot, '@mokuhub', 'mokutab-bridge');
       fs.mkdirSync(globalPkgDir, { recursive: true });
       fs.writeFileSync(
         path.join(globalPkgDir, 'package.json'),
@@ -356,9 +468,10 @@ describe('self-update install guards', () => {
       const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
       const requestRestart = jest.fn();
 
-      startUpdateChecker(requestRestart, {
+      await startUpdateChecker(requestRestart, {
         packageDir: globalPkgDir,
         env: {},
+        resolveGlobalNpmRoot: async () => ({ ok: true, root: globalRoot }),
         startedAt: 0,
         getLastActivityAt: () => 0,
         now: () => 20 * 60_000,
