@@ -337,6 +337,7 @@ export class TrackedTabTable {
         existing.pane = stamp.pane;
         existing.session = stamp.session;
         existing.mcp_session_started = stamp.mcp_session_started;
+        existing.created_at = Math.max(now, stamp.mcp_session_started);
       }
       return;
     }
@@ -344,7 +345,7 @@ export class TrackedTabTable {
       profile,
       tabId,
       owner,
-      created_at: now,
+      created_at: stamp ? Math.max(now, stamp.mcp_session_started) : now,
       last_used: now,
       ...(stamp
         ? {
@@ -395,6 +396,9 @@ export class TrackedTabTable {
           entry.pane = stamp.pane;
           entry.session = stamp.session;
           entry.mcp_session_started = stamp.mcp_session_started;
+          entry.created_at = Math.max(now, stamp.mcp_session_started);
+        } else {
+          entry.created_at = now;
         }
       }
     }
@@ -576,6 +580,9 @@ export function applyLease(
       lease.pane = stamp.pane;
       lease.session = stamp.session;
       lease.mcp_session_started = stamp.mcp_session_started;
+      lease.created_at = Math.max(now, stamp.mcp_session_started);
+    } else {
+      lease.created_at = now;
     }
   }
   return { ok: true, args: next, lease };

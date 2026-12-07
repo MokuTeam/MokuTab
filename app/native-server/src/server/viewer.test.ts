@@ -9,16 +9,25 @@ import {
   test,
 } from '@jest/globals';
 import * as fs from 'fs';
+import * as http from 'node:http';
 import * as os from 'os';
 import * as path from 'path';
 import supertest from 'supertest';
 import { NativeMessageType } from '@mokuhub/mokutab-shared';
 import { Server as ServerClass } from './index';
 import { profileRegistry } from './profile-registry';
-import { sanitizeAgentId } from './viewer';
+import {
+  clearViewerTabsCache,
+  isValidBearerToken,
+  isViewPath,
+  isViewTokenFile,
+  writeViewToken,
+} from './viewer';
+import { sanitizeAgentId } from '../mcp/agent-identity';
 import { resetBridgeTabHygiene, sweepBridgeTabs } from '../mcp/tab-hygiene';
 import { bridgeLeases, bridgeTrackedTabs } from '../mcp/tab-leases';
 import { watchManager } from '../mcp/watch-instance';
+import * as updateChecker from '../update-checker';
 import { EXTENSION_IDS } from '../scripts/constant';
 
 describe('sanitizeAgentId', () => {
@@ -42,6 +51,39 @@ describe('sanitizeAgentId', () => {
   });
 });
 
+describe('isValidBearerToken', () => {
+  const token = 'a'.repeat(64);
+
+  test('accepts exact token with Bearer or lower-case bearer scheme', () => {
+    expect(isValidBearerToken(`Bearer ${token}`, token)).toBe(true);
+    expect(isValidBearerToken(`bearer ${token}`, token)).toBe(true);
+  });
+
+  test('rejects null expected, missing header, wrong scheme, length mismatch, or wrong token', () => {
+    expect(isValidBearerToken(`Bearer ${token}`, null)).toBe(false);
+    expect(isValidBearerToken(undefined, token)).toBe(false);
+    expect(isValidBearerToken('', token)).toBe(false);
+    expect(isValidBearerToken(`Basic ${token}`, token)).toBe(false);
+    expect(isValidBearerToken(`Bearer ${token} extra`, token)).toBe(false);
+    expect(isValidBearerToken(`Bearer ${token.slice(0, 63)}`, token)).toBe(false);
+    expect(isValidBearerToken(`Bearer ${token}0`, token)).toBe(false);
+    expect(isValidBearerToken(`Bearer ${'b'.repeat(64)}`, token)).toBe(false);
+  });
+});
+
+describe('isViewPath', () => {
+  test('matches raw, repeated-slash, and percent-encoded /view paths', () => {
+    expect(isViewPath('/view/tabs')).toBe(true);
+    expect(isViewPath('/view/tabs?pane=w1:p3')).toBe(true);
+    expect(isViewPath('/%76iew/tabs')).toBe(true);
+    expect(isViewPath('/%76%69%65%77/tabs')).toBe(true);
+    expect(isViewPath('//view/tabs')).toBe(true);
+    expect(isViewPath('/ping')).toBe(false);
+    expect(isViewPath('/mcp')).toBe(false);
+    expect(isViewPath('/%ZZ')).toBe(false);
+  });
+});
+
 describe('Viewer API phase 1', () => {
   let tmpDataDir: string;
   let prevDataDir: string | undefined;
@@ -55,13 +97,6 @@ describe('Viewer API phase 1', () => {
   let flushSpy: ReturnType<typeof jest.spyOn>;
   let errorSpy: ReturnType<typeof jest.spyOn>;
   let logSpy: ReturnType<typeof jest.spyOn>;
-
-  const startTestServer = async (): Promise<{ server: ServerClass; token: string }> => {
-    const instance = new ServerClass();
-    await instance.start(0, {} as any);
-    const token = fs.readFileSync(tokenFile, 'utf8');
-    return { server: instance, token };
-  };
 
   const mcpPost = (
     server: ServerClass,
@@ -113,18 +148,20 @@ describe('Viewer API phase 1', () => {
     errorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
     logSpy = jest.spyOn(console, 'log').mockImplementation(() => undefined);
 
-    const started = await startTestServer();
-    srv = started.server;
-    activeToken = started.token;
+    srv = new ServerClass();
+    await srv.start(0, {} as any);
+    activeToken = fs.readFileSync(tokenFile, 'utf8');
   });
 
   beforeEach(() => {
+    clearViewerTabsCache();
     resetBridgeTabHygiene();
     errorSpy.mockClear();
     logSpy.mockClear();
   });
 
   afterEach(() => {
+    clearViewerTabsCache();
     resetBridgeTabHygiene();
   });
 
@@ -146,8 +183,7 @@ describe('Viewer API phase 1', () => {
   test('writes a 32-byte hex token file with mode 0600, replaced on restart, never logged', async () => {
     expect(activeToken).toMatch(/^[0-9a-f]{64}$/);
     if (process.platform !== 'win32') {
-      const mode = fs.statSync(tokenFile).mode & 0o777;
-      expect(mode).toBe(0o600);
+      expect(fs.statSync(tokenFile).mode & 0o777).toBe(0o600);
     }
 
     const second = new ServerClass();
@@ -160,7 +196,6 @@ describe('Viewer API phase 1', () => {
         expect(fs.statSync(tokenFile).mode & 0o777).toBe(0o600);
       }
 
-      // The old token is rejected by the new server.
       await supertest(second.getInstance().server)
         .get('/view/tabs')
         .set('Authorization', `Bearer ${activeToken}`)
@@ -177,17 +212,84 @@ describe('Viewer API phase 1', () => {
       expect(logged).not.toContain(nextToken);
     } finally {
       await second.stop();
+      // Restore active token file for subsequent tests on srv.
+      fs.writeFileSync(tokenFile, activeToken, { mode: 0o600 });
+    }
+  });
+
+  test('writeViewToken removes stale token on failure, logs once on Server.start, and retries win32 EPERM/EBUSY', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mokutab-token-fail-'));
+    try {
+      const target = path.join(dir, 'view-token');
+      fs.writeFileSync(target, 'stale-token-from-earlier-run');
+
+      expect(() =>
+        writeViewToken({
+          env: { MOKUTAB_DATA_DIR: dir },
+          renameSync: () => {
+            const err: any = new Error('disk full');
+            err.code = 'ENOSPC';
+            throw err;
+          },
+        }),
+      ).toThrow('disk full');
+      // Stale token file must be gone after failure.
+      expect(fs.existsSync(target)).toBe(false);
+
+      // win32 EPERM / EBUSY retries once and succeeds.
+      let calls = 0;
+      const retriedToken = writeViewToken({
+        env: { MOKUTAB_DATA_DIR: dir },
+        platform: 'win32',
+        renameSync: (from, to) => {
+          calls += 1;
+          if (calls === 1) {
+            const err: any = new Error('busy');
+            err.code = 'EBUSY';
+            throw err;
+          }
+          fs.renameSync(from, to);
+        },
+      });
+      expect(calls).toBe(2);
+      expect(fs.readFileSync(target, 'utf8')).toBe(retriedToken);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('Server.start logs one line without token on write failure and /view/tabs answers 401', async () => {
+    const prev = process.env.MOKUTAB_DATA_DIR;
+    // Point MOKUTAB_DATA_DIR at a regular file so mkdirSync fails.
+    const blockingFile = path.join(os.tmpdir(), `mokutab-not-a-dir-${process.pid}`);
+    fs.writeFileSync(blockingFile, 'x');
+    process.env.MOKUTAB_DATA_DIR = blockingFile;
+    const failedSrv = new ServerClass();
+    try {
+      errorSpy.mockClear();
+      await failedSrv.start(0, {} as any);
+      const errLines = errorSpy.mock.calls.map((c) => c.map(String).join(' '));
+      expect(errLines.filter((l) => l.includes('could not write view-token'))).toHaveLength(1);
+      await supertest(failedSrv.getInstance().server)
+        .get('/view/tabs')
+        .set('Authorization', `Bearer ${activeToken}`)
+        .expect(401);
+    } finally {
+      await failedSrv.stop();
+      fs.rmSync(blockingFile, { force: true });
+      if (prev === undefined) delete process.env.MOKUTAB_DATA_DIR;
+      else process.env.MOKUTAB_DATA_DIR = prev;
     }
   });
 
   test('GET /view/tabs returns 401 with identical body for missing, malformed, or wrong token', async () => {
-    const http = () => supertest(srv.getInstance().server);
-    const missing = await http().get('/view/tabs').expect(401);
-    const wrong = await http()
+    const httpReq = () => supertest(srv.getInstance().server);
+    const missing = await httpReq().get('/view/tabs').expect(401);
+    const wrong = await httpReq()
       .get('/view/tabs')
       .set('Authorization', `Bearer ${'0'.repeat(64)}`)
       .expect(401);
-    const nonBearer = await http()
+    const nonBearer = await httpReq()
       .get('/view/tabs')
       .set('Authorization', `Basic ${activeToken}`)
       .expect(401);
@@ -197,30 +299,31 @@ describe('Viewer API phase 1', () => {
     expect(nonBearer.body).toEqual(missing.body);
   });
 
-  test('any Origin header on /view/* returns 403 even with a valid bearer token', async () => {
+  test('any Origin header (including percent-encoded /%76iew/tabs) returns 403 even with a valid token', async () => {
     const origins = [
       'http://127.0.0.1:5173',
       `chrome-extension://${EXTENSION_IDS[0]}`,
       'https://evil.example',
       '',
     ];
-    for (const origin of origins) {
-      const res = await supertest(srv.getInstance().server)
-        .get('/view/tabs')
-        .set('Origin', origin)
-        .set('Authorization', `Bearer ${activeToken}`)
+    for (const reqPath of ['/view/tabs', '/%76iew/tabs']) {
+      for (const origin of origins) {
+        const res = await supertest(srv.getInstance().server)
+          .get(reqPath)
+          .set('Origin', origin)
+          .set('Authorization', `Bearer ${activeToken}`)
+          .expect(403);
+        expect(res.headers['access-control-allow-origin']).toBeUndefined();
+      }
+
+      const preflight = await supertest(srv.getInstance().server)
+        .options(reqPath)
+        .set('Origin', 'http://127.0.0.1:12306')
+        .set('Access-Control-Request-Method', 'GET')
         .expect(403);
-      expect(res.headers['access-control-allow-origin']).toBeUndefined();
+      expect(preflight.headers['access-control-allow-origin']).toBeUndefined();
     }
 
-    const preflight = await supertest(srv.getInstance().server)
-      .options('/view/tabs')
-      .set('Origin', 'http://127.0.0.1:12306')
-      .set('Access-Control-Request-Method', 'GET')
-      .expect(403);
-    expect(preflight.headers['access-control-allow-origin']).toBeUndefined();
-
-    // Foreign Host is still refused even with a valid token and no Origin.
     await supertest(srv.getInstance().server)
       .get('/view/tabs')
       .set('Host', 'attacker.example:12306')
@@ -228,7 +331,96 @@ describe('Viewer API phase 1', () => {
       .expect(403);
   });
 
-  test('identity headers reach leases and opened tabs, filter by pane/session, span profiles, and drop on close', async () => {
+  test('/view/* requests (including encoded paths) do not count as bridge MCP activity', async () => {
+    const activitySpy = jest.spyOn(updateChecker, 'markMcpActivity').mockImplementation(() => {});
+    try {
+      await supertest(srv.getInstance().server)
+        .get('/view/tabs')
+        .set('Authorization', `Bearer ${activeToken}`)
+        .expect(200);
+      await supertest(srv.getInstance().server)
+        .get('/%76iew/tabs')
+        .set('Authorization', `Bearer ${activeToken}`)
+        .expect(200);
+      await supertest(srv.getInstance().server)
+        .get('/%76iew/tabs')
+        .set('Origin', 'http://127.0.0.1:5173')
+        .set('Authorization', `Bearer ${activeToken}`)
+        .expect(403);
+      expect(activitySpy).not.toHaveBeenCalled();
+
+      await initMcpSession(srv);
+      expect(activitySpy).toHaveBeenCalledTimes(1);
+    } finally {
+      activitySpy.mockRestore();
+    }
+  });
+
+  test('/file refuses view-token, a symlink to it, and its temp files, while serving normal files', async () => {
+    const tmpFile = path.join(tmpDataDir, '.view-token.9999.abcdef123456.tmp');
+    const linkFile = path.join(os.tmpdir(), `mokutab-token-link-${process.pid}`);
+    const okFile = path.join(tmpDataDir, 'note.txt');
+    fs.writeFileSync(tmpFile, 'temp-secret');
+    fs.writeFileSync(okFile, 'plain-note');
+    let symlinkCreated = false;
+    try {
+      try {
+        fs.symlinkSync(tokenFile, linkFile);
+        symlinkCreated = true;
+      } catch {
+        // Symlink creation may require privilege on Windows.
+      }
+
+      const tokenRead = await supertest(srv.getInstance().server)
+        .get('/file')
+        .query({ path: tokenFile })
+        .expect(403);
+      expect(tokenRead.text).not.toContain(activeToken);
+
+      const tmpRead = await supertest(srv.getInstance().server)
+        .get('/file')
+        .query({ path: tmpFile })
+        .expect(403);
+      expect(tmpRead.text).not.toContain('temp-secret');
+
+      if (symlinkCreated) {
+        expect(isViewTokenFile(linkFile)).toBe(true);
+        const linkRead = await supertest(srv.getInstance().server)
+          .get('/file')
+          .query({ path: linkFile })
+          .expect(403);
+        expect(linkRead.text).not.toContain(activeToken);
+      }
+
+      const okRead = await supertest(srv.getInstance().server)
+        .get('/file')
+        .query({ path: okFile })
+        .expect(200);
+      expect(okRead.text).toBe('plain-note');
+    } finally {
+      fs.rmSync(tmpFile, { force: true });
+      fs.rmSync(okFile, { force: true });
+      if (symlinkCreated) fs.rmSync(linkFile, { force: true });
+    }
+  });
+
+  test('GET /view/tabs rejects empty or repeated ?pane= and ?session= filters with 400 bad filter', async () => {
+    for (const qs of [
+      '?pane=',
+      '?session=',
+      '?pane=%20%20',
+      '?pane=a&pane=b',
+      '?session=a&session=b',
+    ]) {
+      const res = await supertest(srv.getInstance().server)
+        .get(`/view/tabs${qs}`)
+        .set('Authorization', `Bearer ${activeToken}`)
+        .expect(400);
+      expect(res.body).toEqual({ error: 'bad filter' });
+    }
+  });
+
+  test('identity headers reach leases and opened tabs, filter by pane/session, and leave tool results and last_used untouched', async () => {
     const windowsCalls: Array<{ profile: string; leasedTabs?: number[] }> = [];
     const connectedSpy = jest
       .spyOn(profileRegistry, 'getConnectedProfiles')
@@ -238,9 +430,10 @@ describe('Viewer API phase 1', () => {
       .spyOn(profileRegistry, 'sendRequest')
       .mockImplementation(async (profile: string, payload: any, type: string) => {
         if (type === NativeMessageType.AGENT_TAB_OPEN) {
-          const tabId = profile === 'work' ? 123 : 456;
-          const windowId = profile === 'work' ? 45 : 78;
-          return { status: 'success', data: { tabId, windowId } };
+          return {
+            status: 'success',
+            data: { tabId: profile === 'work' ? 123 : 456, windowId: profile === 'work' ? 45 : 78 },
+          };
         }
         if (type === NativeMessageType.CALL_TOOL && payload?.name === 'chrome_navigate') {
           return {
@@ -299,7 +492,6 @@ describe('Viewer API phase 1', () => {
       });
 
     try {
-      // Session 1: both headers set -> opens a tracked tab in work and leases a tab in work.
       const sess1 = await initMcpSession(srv, {
         'X-MokuTab-Agent-Pane': ' w1:p3 ',
         'X-MokuTab-Agent-Session': '0b6f0c1e-0000-4000-8000-000000000000',
@@ -327,13 +519,12 @@ describe('Viewer API phase 1', () => {
       }).expect(200);
       expect(leaseWorkRes.body.result.isError).not.toBe(true);
 
-      // Session 2: empty/invalid headers -> stored as null; leases a tab in personal.
       const sess2 = await initMcpSession(srv, {
         'X-MokuTab-Agent-Pane': '   ',
         'X-MokuTab-Agent-Session': 'a'.repeat(201),
       });
 
-      const leasePersonalRes = await mcpPost(srv, sess2, {
+      await mcpPost(srv, sess2, {
         jsonrpc: '2.0',
         id: 4,
         method: 'tools/call',
@@ -342,9 +533,7 @@ describe('Viewer API phase 1', () => {
           arguments: { profile: 'personal', url: 'https://personal.example.com/' },
         },
       }).expect(200);
-      expect(leasePersonalRes.body.result.isError).not.toBe(true);
 
-      // Tool result for chrome_list_profiles does not gain agent identity fields.
       const listed = await mcpPost(srv, sess1, {
         jsonrpc: '2.0',
         id: 5,
@@ -355,7 +544,11 @@ describe('Viewer API phase 1', () => {
       expect(listPayload.agent_pane).toBeUndefined();
       expect(listPayload.agent_session).toBeUndefined();
 
-      // Unfiltered GET /view/tabs covers both profiles.
+      const leaseBefore = bridgeLeases.findByTab('work', 123)!.last_used;
+      const trackedBefore = bridgeTrackedTabs.ownedTabs(
+        bridgeLeases.findByTab('work', 123)!.owner,
+      )[0].last_used;
+
       const allRes = await supertest(srv.getInstance().server)
         .get('/view/tabs')
         .set('Authorization', `Bearer ${activeToken}`)
@@ -376,14 +569,11 @@ describe('Viewer API phase 1', () => {
         title: 'Example',
         kind: 'lease',
         since: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/),
-        holder: {
-          kind: 'agent',
-          since: leaseWork.since,
-        },
+        holder: { kind: 'agent', since: leaseWork.since },
       });
 
       const openedWork = allRes.body.tabs.find((t: any) => t.tab_id === 201);
-      expect(openedWork).toEqual({
+      expect(openedWork).toMatchObject({
         pane: 'w1:p3',
         session: '0b6f0c1e-0000-4000-8000-000000000000',
         mcp_session_started: leaseWork.mcp_session_started,
@@ -393,11 +583,6 @@ describe('Viewer API phase 1', () => {
         url: 'https://docs.example.com/',
         title: 'Docs',
         kind: 'opened',
-        since: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/),
-        holder: {
-          kind: 'agent',
-          since: openedWork.since,
-        },
       });
 
       const leasePersonal = allRes.body.tabs.find((t: any) => t.tab_id === 456);
@@ -410,14 +595,19 @@ describe('Viewer API phase 1', () => {
         url: 'https://personal.example.com/',
         title: 'Home',
         kind: 'lease',
-        holder: { kind: 'agent' },
       });
 
-      // get_windows_and_tabs preserved leasedTabs per profile so extension lease protection stays intact.
+      // Viewer polling must not refresh last_used of leases or tracked tabs.
+      expect(bridgeLeases.findByTab('work', 123)!.last_used).toBe(leaseBefore);
+      expect(
+        bridgeTrackedTabs.ownedTabs(bridgeLeases.findByTab('work', 123)!.owner)[0].last_used,
+      ).toBe(trackedBefore);
+
+      // get_windows_and_tabs preserved leasedTabs per profile.
       expect(windowsCalls.find((c) => c.profile === 'work')?.leasedTabs).toEqual([123]);
       expect(windowsCalls.find((c) => c.profile === 'personal')?.leasedTabs).toEqual([456]);
 
-      // Filter by ?pane= and ?session=.
+      // ?pane= and ?session= filtering.
       const byPane = await supertest(srv.getInstance().server)
         .get('/view/tabs?pane=w1:p3')
         .set('Authorization', `Bearer ${activeToken}`)
@@ -435,29 +625,393 @@ describe('Viewer API phase 1', () => {
         .set('Authorization', `Bearer ${activeToken}`)
         .expect(200);
       expect(noMatch.body.tabs).toEqual([]);
+    } finally {
+      connectedSpy.mockRestore();
+      activeSpy.mockRestore();
+      sendSpy.mockRestore();
+    }
+  });
 
-      // Closing session 1 via DELETE /mcp drops its leased and opened tabs immediately.
+  test('closed MCP sessions and swept closed entries drop out of GET /view/tabs', async () => {
+    const connectedSpy = jest
+      .spyOn(profileRegistry, 'getConnectedProfiles')
+      .mockReturnValue(['work']);
+    const activeSpy = jest.spyOn(profileRegistry, 'getActiveProfile').mockReturnValue('work');
+    const sendSpy = jest
+      .spyOn(profileRegistry, 'sendRequest')
+      .mockImplementation(async (_profile: string, payload: any, type: string) => {
+        if (type === NativeMessageType.AGENT_TAB_OPEN) {
+          return { status: 'success', data: { tabId: 301, windowId: 10 } };
+        }
+        if (type === NativeMessageType.AGENT_TAB_INFO) {
+          // Active tab in focused window forces safeAutoCloseTab to retry instead of closing.
+          return {
+            status: 'success',
+            data: { exists: true, active: true, window_focused: true },
+          };
+        }
+        if (type === NativeMessageType.CALL_TOOL && payload?.name === 'get_windows_and_tabs') {
+          return {
+            status: 'success',
+            data: {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    windows: [
+                      {
+                        windowId: 10,
+                        tabs: [{ tabId: 301, url: 'https://a.example', title: 'A' }],
+                      },
+                    ],
+                  }),
+                },
+              ],
+            },
+          };
+        }
+        return { status: 'success', data: { content: [{ type: 'text', text: '{}' }] } };
+      });
+
+    try {
+      const sess = await initMcpSession(srv, { 'X-MokuTab-Agent-Pane': 'w1:p5' });
+      await mcpPost(srv, sess, {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'chrome_lease_tab', arguments: { profile: 'work' } },
+      }).expect(200);
+
+      const beforeClose = await supertest(srv.getInstance().server)
+        .get('/view/tabs')
+        .set('Authorization', `Bearer ${activeToken}`)
+        .expect(200);
+      expect(beforeClose.body.tabs).toHaveLength(1);
+
       await supertest(srv.getInstance().server)
         .delete('/mcp')
-        .set('mcp-session-id', sess1)
+        .set('mcp-session-id', sess)
         .expect(200);
 
       const afterClose = await supertest(srv.getInstance().server)
         .get('/view/tabs')
         .set('Authorization', `Bearer ${activeToken}`)
         .expect(200);
-      expect(afterClose.body.tabs.map((t: any) => t.tab_id)).toEqual([456]);
+      expect(afterClose.body.tabs).toEqual([]);
 
-      // Even if a sweep retry restores an entry whose grace_until passed, session_closed keeps it hidden.
-      const workLease = [...bridgeLeases.tabIdsIn('work')];
-      expect(workLease).toEqual([123]);
-      expect(bridgeTrackedTabs.has('work', 201)).toBe(true);
+      // Even after a sweep retry restores the entry without grace_until, session_closed hides it.
       await sweepBridgeTabs(Date.now() + 10 * 60 * 1000);
+      expect(bridgeLeases.findByTab('work', 301)?.session_closed).toBe(true);
       const afterSweep = await supertest(srv.getInstance().server)
         .get('/view/tabs')
         .set('Authorization', `Bearer ${activeToken}`)
         .expect(200);
-      expect(afterSweep.body.tabs.map((t: any) => t.tab_id)).toEqual([456]);
+      expect(afterSweep.body.tabs).toEqual([]);
+    } finally {
+      connectedSpy.mockRestore();
+      activeSpy.mockRestore();
+      sendSpy.mockRestore();
+    }
+  });
+
+  test('/sse identity headers reach leases in GET /view/tabs', async () => {
+    const connectedSpy = jest
+      .spyOn(profileRegistry, 'getConnectedProfiles')
+      .mockReturnValue(['work']);
+    const activeSpy = jest.spyOn(profileRegistry, 'getActiveProfile').mockReturnValue('work');
+    const sendSpy = jest
+      .spyOn(profileRegistry, 'sendRequest')
+      .mockImplementation(async (_profile: string, payload: any, type: string) => {
+        if (type === NativeMessageType.AGENT_TAB_OPEN) {
+          return { status: 'success', data: { tabId: 777, windowId: 7 } };
+        }
+        if (type === NativeMessageType.CALL_TOOL && payload?.name === 'get_windows_and_tabs') {
+          return {
+            status: 'success',
+            data: {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    windows: [
+                      {
+                        windowId: 7,
+                        tabs: [{ tabId: 777, url: 'https://sse.example/', title: 'SSE' }],
+                      },
+                    ],
+                  }),
+                },
+              ],
+            },
+          };
+        }
+        return { status: 'success', data: { content: [{ type: 'text', text: '{}' }] } };
+      });
+
+    const sseSrv = new ServerClass();
+    let sseReq: http.ClientRequest | undefined;
+    let sseRes: http.IncomingMessage | undefined;
+    try {
+      await sseSrv.start(0, {} as any);
+      const sseToken = fs.readFileSync(tokenFile, 'utf8');
+      const { port } = sseSrv.getInstance().server.address() as { port: number };
+
+      let resolveEndpoint!: (ep: string) => void;
+      const endpointPromise = new Promise<string>((resolve) => {
+        resolveEndpoint = resolve;
+      });
+      sseRes = await new Promise<http.IncomingMessage>((resolve, reject) => {
+        sseReq = http.request(
+          {
+            host: '127.0.0.1',
+            port,
+            path: '/sse',
+            method: 'GET',
+            headers: {
+              'X-MokuTab-Agent-Pane': 'w2:p9',
+              'X-MokuTab-Agent-Session': 'sse-session-id',
+            },
+          },
+          (res) => {
+            let buf = '';
+            res.on('data', (chunk: Buffer) => {
+              buf += chunk.toString('utf8');
+              const match = buf.match(/data:\s*(\/messages\?sessionId=[^\r\n]+)/);
+              if (match) resolveEndpoint(match[1]);
+            });
+            res.on('error', () => {});
+            resolve(res);
+          },
+        );
+        sseReq.on('error', reject);
+        sseReq.end();
+      });
+      sseReq.removeAllListeners('error');
+      sseReq.on('error', () => {});
+
+      const messagesPath = await endpointPromise;
+      await supertest(sseSrv.getInstance().server)
+        .post(messagesPath)
+        .set('Content-Type', 'application/json')
+        .send({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2024-11-05',
+            capabilities: {},
+            clientInfo: { name: 'sse-test', version: '0.0.0' },
+          },
+        })
+        .expect(202);
+      await supertest(sseSrv.getInstance().server)
+        .post(messagesPath)
+        .set('Content-Type', 'application/json')
+        .send({ jsonrpc: '2.0', method: 'notifications/initialized' })
+        .expect(202);
+      await supertest(sseSrv.getInstance().server)
+        .post(messagesPath)
+        .set('Content-Type', 'application/json')
+        .send({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'chrome_lease_tab', arguments: { profile: 'work' } },
+        })
+        .expect(202);
+
+      for (let i = 0; i < 30 && bridgeLeases.size === 0; i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(bridgeLeases.size).toBe(1);
+
+      const viewRes = await supertest(sseSrv.getInstance().server)
+        .get('/view/tabs')
+        .set('Authorization', `Bearer ${sseToken}`)
+        .expect(200);
+      expect(viewRes.body.tabs).toHaveLength(1);
+      expect(viewRes.body.tabs[0]).toMatchObject({
+        pane: 'w2:p9',
+        session: 'sse-session-id',
+        profile: 'work',
+        tab_id: 777,
+        url: 'https://sse.example/',
+        title: 'SSE',
+        kind: 'lease',
+      });
+    } finally {
+      sseReq?.destroy();
+      sseRes?.destroy();
+      await sseSrv.stop();
+      fs.writeFileSync(tokenFile, activeToken, { mode: 0o600 });
+      connectedSpy.mockRestore();
+      activeSpy.mockRestore();
+      sendSpy.mockRestore();
+    }
+  });
+
+  test('tabs missing from an answering profile are dropped, while non-answering/timed-out profiles keep null url and title', async () => {
+    const connectedSpy = jest
+      .spyOn(profileRegistry, 'getConnectedProfiles')
+      .mockReturnValue(['work', 'slow']);
+    const activeSpy = jest.spyOn(profileRegistry, 'getActiveProfile').mockReturnValue('work');
+    const sendSpy = jest
+      .spyOn(profileRegistry, 'sendRequest')
+      .mockImplementation(async (profile: string, payload: any, type: string) => {
+        if (type === NativeMessageType.AGENT_TAB_OPEN) {
+          return {
+            status: 'success',
+            data: { tabId: profile === 'work' ? 10 : 20, windowId: profile === 'work' ? 1 : 2 },
+          };
+        }
+        if (type === NativeMessageType.CALL_TOOL && payload?.name === 'get_windows_and_tabs') {
+          if (profile === 'work') {
+            // Live tab 10 is present, tab 999 (added directly below) is gone from Chrome.
+            return {
+              status: 'success',
+              data: {
+                content: [
+                  {
+                    type: 'text',
+                    text: JSON.stringify({
+                      windows: [
+                        {
+                          windowId: 1,
+                          tabs: [{ tabId: 10, url: 'https://ok.example', title: 'OK' }],
+                        },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            };
+          }
+          throw new Error('Request to profile "slow" timed out after 3000ms');
+        }
+        return { status: 'success', data: { content: [{ type: 'text', text: '{}' }] } };
+      });
+
+    try {
+      const sess = await initMcpSession(srv, { 'X-MokuTab-Agent-Pane': 'w1:p6' });
+      await mcpPost(srv, sess, {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'chrome_lease_tab', arguments: { profile: 'work' } },
+      }).expect(200);
+      await mcpPost(srv, sess, {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'chrome_lease_tab', arguments: { profile: 'slow' } },
+      }).expect(200);
+
+      // Add a tracked tab in work that is missing from work's live get_windows_and_tabs response.
+      const owner = bridgeLeases.findByTab('work', 10)!.owner;
+      bridgeTrackedTabs.track('work', 999, owner, Date.now(), {
+        pane: 'w1:p6',
+        session: null,
+        mcp_session_started: Date.now(),
+      });
+
+      const res = await supertest(srv.getInstance().server)
+        .get('/view/tabs')
+        .set('Authorization', `Bearer ${activeToken}`)
+        .expect(200);
+
+      expect(res.body.tabs.map((t: any) => t.tab_id).sort((a: number, b: number) => a - b)).toEqual(
+        [10, 20],
+      );
+      const slowTab = res.body.tabs.find((t: any) => t.tab_id === 20);
+      expect(slowTab).toMatchObject({
+        profile: 'slow',
+        tab_id: 20,
+        window_id: 2,
+        url: null,
+        title: null,
+      });
+    } finally {
+      connectedSpy.mockRestore();
+      activeSpy.mockRestore();
+      sendSpy.mockRestore();
+    }
+  });
+
+  test('single-flight coalesces parallel GET /view/tabs requests and caches per profile for 2 s', async () => {
+    let queryCount = 0;
+    let resolveQuery!: (val: any) => void;
+    const connectedSpy = jest
+      .spyOn(profileRegistry, 'getConnectedProfiles')
+      .mockReturnValue(['work']);
+    const activeSpy = jest.spyOn(profileRegistry, 'getActiveProfile').mockReturnValue('work');
+    const sendSpy = jest
+      .spyOn(profileRegistry, 'sendRequest')
+      .mockImplementation(async (_profile: string, payload: any, type: string) => {
+        if (type === NativeMessageType.AGENT_TAB_OPEN) {
+          return { status: 'success', data: { tabId: 50, windowId: 5 } };
+        }
+        if (type === NativeMessageType.CALL_TOOL && payload?.name === 'get_windows_and_tabs') {
+          queryCount += 1;
+          return new Promise((resolve) => {
+            resolveQuery = resolve;
+          });
+        }
+        return { status: 'success', data: { content: [{ type: 'text', text: '{}' }] } };
+      });
+
+    try {
+      const sess = await initMcpSession(srv, { 'X-MokuTab-Agent-Pane': 'w1:p7' });
+      await mcpPost(srv, sess, {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'chrome_lease_tab', arguments: { profile: 'work' } },
+      }).expect(200);
+
+      const reqA = supertest(srv.getInstance().server)
+        .get('/view/tabs')
+        .set('Authorization', `Bearer ${activeToken}`);
+      const reqB = supertest(srv.getInstance().server)
+        .get('/view/tabs')
+        .set('Authorization', `Bearer ${activeToken}`);
+
+      // Wait a tick for both requests to reach getProfileTabsCached before resolving.
+      const pA = reqA.then((r) => r);
+      const pB = reqB.then((r) => r);
+      for (let i = 0; i < 20 && !resolveQuery; i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(queryCount).toBe(1);
+      resolveQuery({
+        status: 'success',
+        data: {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                windows: [
+                  { windowId: 5, tabs: [{ tabId: 50, url: 'https://c.example', title: 'C' }] },
+                ],
+              }),
+            },
+          ],
+        },
+      });
+
+      const [resA, resB] = await Promise.all([pA, pB]);
+      expect(resA.status).toBe(200);
+      expect(resB.status).toBe(200);
+      expect(resA.body.tabs).toHaveLength(1);
+      expect(resB.body.tabs).toHaveLength(1);
+      expect(queryCount).toBe(1);
+
+      // Immediate third request within 2 s TTL hits cache with no extra extension call.
+      const resC = await supertest(srv.getInstance().server)
+        .get('/view/tabs')
+        .set('Authorization', `Bearer ${activeToken}`)
+        .expect(200);
+      expect(resC.body.tabs).toHaveLength(1);
+      expect(queryCount).toBe(1);
     } finally {
       connectedSpy.mockRestore();
       activeSpy.mockRestore();

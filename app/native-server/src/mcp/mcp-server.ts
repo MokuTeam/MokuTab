@@ -4,7 +4,7 @@ import type { BridgeModule } from './module-api';
 import { moduleSwitch, type ModuleSwitch } from './module-switch';
 import { setupTools } from './register-tools';
 import { buildServerInstructions, SERVER_NAME, serverVersion } from './server-identity';
-import type { AgentIdentity } from '../server/viewer';
+import type { AgentIdentity } from './agent-identity';
 
 /** Every MCP server with a session open, so a module switch can reach them all. */
 const liveServers = new Set<Server>();

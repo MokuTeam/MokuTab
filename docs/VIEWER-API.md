@@ -45,12 +45,14 @@ On every start, after the HTTP server begins listening, the bridge generates 32 
 If `MOKUTAB_DATA_DIR` is set, the token lives at `$MOKUTAB_DATA_DIR/view-token`. Otherwise `<data dir>` is `~/.mokutab` (`%USERPROFILE%\.mokutab` on Windows) on every OS, or `~/.workatomcp` on a 1.x install that never moved.
 
 - Every `/view/*` request must present `Authorization: Bearer <token>`. Missing, malformed, or wrong tokens receive `401 Unauthorized` with the same response body (`{ "error": "unauthorized" }`). Tokens are compared with `crypto.timingSafeEqual`. Because the bridge generates a new token on every start, a client should re-read the token file after a `401` and retry.
-- The token is never logged and never included in a URL, tool result, or error message.
+- If the bridge fails to write `view-token` on start, it removes any stale `view-token` left by an earlier run and logs one line to stderr without the token. No file means the bridge could not write it, and every `/view/*` request returns `401`.
+- The token is never logged and never included in a URL, tool result, or error message. `/file` refuses requests targeting `view-token` or its temporary write files.
 - Every `/view/*` route refuses any request carrying an `Origin` header (`403 Forbidden`) before authentication and CORS, on top of the bridge's `Host` header check (`127.0.0.1:<port>` or `localhost:<port>`). Only local non-browser clients (such as a local dashboard server or CLI) can call `/view/*`.
+- `/view/*` requests do not count as bridge MCP activity, so viewer polling does not block idle bridge updates.
 
 ### Limits
 
-The bearer token keeps web pages and other OS users out. It is not a security boundary between the person running the bridge and agents running as the same OS user, which can already read the token file and drive any tab through the MCP tools.
+The bearer token and `Origin` refusal keep web pages and DNS rebinding out of `/view/*`, and mode `0600` restricts the token file to the current OS user. They do **not** keep out local processes of other OS users on the same machine, because `/mcp` itself needs no token, nor are they a boundary against agents running as the same OS user, which can already read the token file and drive any tab through MCP tools.
 
 ## `GET /view/tabs[?pane=<id>][&session=<id>]`
 
@@ -60,6 +62,7 @@ Query parameters (optional, exact match):
 
 - `pane`: return only tabs whose `pane` equals `<id>`.
 - `session`: return only tabs whose `session` equals `<id>`.
+- Passing an empty value (`?pane=`) or repeating a parameter (`?pane=a&pane=b`) returns `400 Bad Request` with `{ "error": "bad filter" }`.
 
 ### Response example
 
@@ -102,16 +105,17 @@ Query parameters (optional, exact match):
   - `since`: ISO 8601 timestamp when the lease or tracked tab entry was created.
   - `holder`: `{ "kind": "agent" | "person", "since": "<ISO 8601>" }`. In phase 1 `holder.kind` is always `"agent"` and `holder.since` matches `since`.
 
-Tabs belonging to MCP sessions that have closed or entered their close grace period are omitted.
+Tabs belonging to MCP sessions that have closed or entered their close grace period are omitted. When a connected profile answers, any leased or opened tab missing from its live tab list is omitted as gone; only a profile that is disconnected or does not answer within 3 s keeps its tabs with `url: null` and `title: null`.
 
 ### Polling
 
-Polling `GET /view/tabs` roughly every 5 s while a viewer page is open is fine for v1: `/view/tabs` is answered from memory. A change counter for long-polling can be added later without breaking v1.
+Each `GET /view/tabs` request issues at most one `get_windows_and_tabs` query per connected profile with matching tabs, coalesced across concurrent requests (single-flight) and cached for 2 s. A profile that does not answer within 3 s yields `url: null` and `title: null` for its tabs. Polling every 5 s while a viewer page is open is fine for v1 and does not count as bridge activity. A change counter for long-polling can be added later without breaking v1.
 
 ### Client examples
 
 ```bash
-TOKEN=$(cat ~/.mokutab/view-token)
+DATA_DIR="${MOKUTAB_DATA_DIR:-$( [ -d ~/.mokutab ] || [ ! -d ~/.workatomcp ] && echo ~/.mokutab || echo ~/.workatomcp )}"
+TOKEN=$(cat "$DATA_DIR/view-token")
 curl -s -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:12306/view/tabs"
 ```
 
@@ -120,7 +124,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const token = fs.readFileSync(path.join(os.homedir(), '.mokutab', 'view-token'), 'utf8').trim();
+function resolveDataDir() {
+  if (process.env.MOKUTAB_DATA_DIR?.trim())
+    return path.resolve(process.env.MOKUTAB_DATA_DIR.trim());
+  const current = path.join(os.homedir(), '.mokutab');
+  const legacy = path.join(os.homedir(), '.workatomcp');
+  return !fs.existsSync(current) && fs.existsSync(legacy) ? legacy : current;
+}
+
+const token = fs.readFileSync(path.join(resolveDataDir(), 'view-token'), 'utf8').trim();
 const res = await fetch('http://127.0.0.1:12306/view/tabs?pane=w1:p3', {
   headers: { Authorization: `Bearer ${token}` },
 });

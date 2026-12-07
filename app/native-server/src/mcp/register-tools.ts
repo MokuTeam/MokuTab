@@ -77,7 +77,7 @@ import {
   type SessionStamp,
   type TabLease,
 } from './tab-leases';
-import type { AgentIdentity } from '../server/viewer';
+import type { AgentIdentity } from './agent-identity';
 import {
   getProfileIdleMinutes,
   markSessionClosed,
@@ -750,7 +750,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       tabId,
       windowId,
       owner: sessionKey,
-      created_at: now,
+      created_at: Math.max(now, sessionStamp.mcp_session_started),
       last_used: now,
       ...sessionStamp,
       ...(adopted ? { adopted: true } : {}),

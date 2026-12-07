@@ -26,14 +26,20 @@ import { describeAllowlist, requestedSessionProfile } from './profile-policy';
 import { markMcpActivity } from '../update-checker';
 import { watchManager } from '../mcp/watch-instance';
 import { parseWaitQuery } from '../mcp/browser-watch';
+import { requestedAgentIdentity } from '../mcp/agent-identity';
 import { isAllowedOrigin, isAllowedWsOrigin, logRefusal, requestRefusal } from './origin-policy';
 import {
   collectViewerTabs,
   isValidBearerToken,
   isViewPath,
-  requestedAgentIdentity,
+  isViewTokenFile,
+  parseViewTabsFilter,
   writeViewToken,
 } from './viewer';
+
+function isViewRequest(request: FastifyRequest): boolean {
+  return isViewPath(request.routeOptions?.url) || isViewPath(request.url);
+}
 
 // ============================================================
 // Types
@@ -122,7 +128,7 @@ export class Server {
     // read the file. See origin-policy.ts.
     this.fastify.addHook('onRequest', async (request, reply) => {
       const pathOnly = request.url.split('?')[0];
-      if (isViewPath(pathOnly) && request.headers.origin !== undefined) {
+      if (isViewRequest(request) && request.headers.origin !== undefined) {
         logRefusal(
           `${request.method} ${pathOnly}: origin ${JSON.stringify(request.headers.origin)} not allowed`,
         );
@@ -142,7 +148,7 @@ export class Server {
     this.fastify.addHook('onRequest', async (request) => {
       // A held /watch/wait poll or /view/* poll is not activity: it must not block an idle update.
       const pathOnly = request.url.split('?')[0];
-      if (pathOnly !== '/ping' && !pathOnly.startsWith('/watch/') && !isViewPath(pathOnly)) {
+      if (pathOnly !== '/ping' && !pathOnly.startsWith('/watch/') && !isViewRequest(request)) {
         markMcpActivity();
       }
     });
@@ -186,11 +192,11 @@ export class Server {
         if (!isValidBearerToken(request.headers.authorization, this.viewToken)) {
           return reply.code(HTTP_STATUS.UNAUTHORIZED).send({ error: 'unauthorized' });
         }
-        const query = request.query ?? {};
-        const pane = typeof query.pane === 'string' && query.pane.length > 0 ? query.pane : null;
-        const session =
-          typeof query.session === 'string' && query.session.length > 0 ? query.session : null;
-        const payload = await collectViewerTabs({ pane, session });
+        const filter = parseViewTabsFilter(request.query as Record<string, unknown> | undefined);
+        if (!filter.ok) {
+          return reply.code(HTTP_STATUS.BAD_REQUEST).send({ error: 'bad filter' });
+        }
+        const payload = await collectViewerTabs({ pane: filter.pane, session: filter.session });
         return reply.code(HTTP_STATUS.OK).send(payload);
       },
     );
@@ -269,6 +275,11 @@ export class Server {
         const filePath = request.query?.path;
         if (typeof filePath !== 'string' || filePath.length === 0) {
           reply.code(HTTP_STATUS.BAD_REQUEST).send({ error: 'missing required query param: path' });
+          return;
+        }
+        if (isViewTokenFile(filePath)) {
+          logRefusal('a /file read of the viewer token');
+          reply.code(HTTP_STATUS.FORBIDDEN).send({ error: 'access denied' });
           return;
         }
         try {

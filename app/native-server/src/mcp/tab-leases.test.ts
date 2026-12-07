@@ -12,7 +12,10 @@ import { createMcpServer } from './mcp-server';
 import { createToolRouter, raceAbort } from './register-tools';
 import { ProfileRegistry, profileRegistry } from '../server/profile-registry';
 import {
+  LeaseTable,
   SESSION_CLOSE_GRACE_MS,
+  TrackedTabTable,
+  applyLease,
   bridgeLeases,
   bridgeTrackedTabs,
   withLeaseToolSchemas,
@@ -1184,5 +1187,71 @@ describe('tab hygiene', () => {
     );
     expect(refused.error.code).toBe('TabLeased');
     expect(refused.error.message).toContain('after 12 min');
+  });
+
+  test('applyLease and TrackedTabTable.touch restamp identity and restart created_at when reclaiming closed entries', () => {
+    const table = new LeaseTable();
+    table.add({
+      lease: 'Lreclaim',
+      profile: 'work',
+      tabId: 101,
+      windowId: 1,
+      owner: 'S-old',
+      created_at: 1000,
+      last_used: 1500,
+      pane: 'w1:p1',
+      session: 'old-sess',
+      mcp_session_started: 900,
+    });
+    table.markSessionClosed('S-old', 5000);
+    // Simulate a sweep retry where grace_until cleared but session_closed remained.
+    const held = table.get('Lreclaim')!;
+    delete held.grace_until;
+    expect(held.session_closed).toBe(true);
+
+    const applied = applyLease('chrome_snapshot', { lease: 'Lreclaim' }, table, 6000, 'S-new', {
+      pane: 'w1:p2',
+      session: 'new-sess',
+      mcp_session_started: 6200,
+    });
+    expect(applied.ok).toBe(true);
+    expect(held).toMatchObject({
+      owner: 'S-new',
+      pane: 'w1:p2',
+      session: 'new-sess',
+      mcp_session_started: 6200,
+      created_at: 6200,
+      last_used: 6000,
+    });
+    expect(held.session_closed).toBeUndefined();
+    expect(held.created_at).toBeGreaterThanOrEqual(held.mcp_session_started!);
+
+    const tracked = new TrackedTabTable();
+    tracked.track('work', 202, 'S-old', 1000, {
+      pane: 'w1:p1',
+      session: 'old-sess',
+      mcp_session_started: 900,
+    });
+    tracked.markSessionClosed('S-old', 5000);
+    const entry = tracked.ownedTabs('S-old')[0];
+    delete entry.grace_until;
+
+    expect(
+      tracked.touch('work', 202, 7000, 'S-new', {
+        pane: 'w1:p3',
+        session: 'new-sess',
+        mcp_session_started: 6900,
+      }),
+    ).toBe(true);
+    expect(entry).toMatchObject({
+      owner: 'S-new',
+      pane: 'w1:p3',
+      session: 'new-sess',
+      mcp_session_started: 6900,
+      created_at: 7000,
+      last_used: 7000,
+    });
+    expect(entry.session_closed).toBeUndefined();
+    expect(entry.created_at).toBeGreaterThanOrEqual(entry.mcp_session_started!);
   });
 });

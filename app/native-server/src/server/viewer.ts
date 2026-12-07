@@ -1,6 +1,7 @@
 /**
- * Viewer API (phase 1): agent identity headers, bearer token lifecycle, and
- * the GET /view/tabs snapshot across every connected Chrome profile.
+ * Viewer API (phase 1): bearer token lifecycle, /file token guard, path and
+ * filter validation, and the GET /view/tabs snapshot with per-profile
+ * single-flight coalescing and 2 s caching.
  */
 
 import { randomBytes, timingSafeEqual } from 'node:crypto';
@@ -17,20 +18,10 @@ import {
 } from '../mcp/tab-leases';
 import { profileRegistry, type ProfileRegistry } from './profile-registry';
 
-export const AGENT_PANE_HEADER = 'x-mokutab-agent-pane';
-export const AGENT_SESSION_HEADER = 'x-mokutab-agent-session';
-export const AGENT_PANE_HEADER_CANONICAL = 'X-MokuTab-Agent-Pane';
-export const AGENT_SESSION_HEADER_CANONICAL = 'X-MokuTab-Agent-Session';
-export const AGENT_PANE_ENV = 'MOKUTAB_AGENT_PANE';
-export const AGENT_SESSION_ENV = 'MOKUTAB_AGENT_SESSION';
-export const MAX_AGENT_ID_LENGTH = 200;
 export const VIEW_TOKEN_FILENAME = 'view-token';
 export const VIEWER_API_VERSION = 1;
-
-export interface AgentIdentity {
-  pane: string | null;
-  session: string | null;
-}
+export const PROFILE_TABS_CACHE_TTL_MS = 2_000;
+export const PROFILE_TABS_TIMEOUT_MS = 3_000;
 
 export interface ViewerTabHolder {
   kind: 'agent' | 'person';
@@ -56,39 +47,9 @@ export interface ViewerTabsResponse {
   tabs: ViewerTab[];
 }
 
-/**
- * Validate an opaque agent identity string: trim whitespace, and reject
- * non-strings, empty strings, values over 200 characters, or non-printable ASCII.
- */
-export function sanitizeAgentId(value: unknown): string | null {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  if (trimmed.length === 0 || trimmed.length > MAX_AGENT_ID_LENGTH) return null;
-  if (!/^[\x20-\x7e]+$/.test(trimmed)) return null;
-  return trimmed;
-}
-
-/** Read X-MokuTab-Agent-Pane and X-MokuTab-Agent-Session from an HTTP request. */
-export function requestedAgentIdentity(request: {
-  headers?: Record<string, unknown>;
-}): AgentIdentity {
-  return {
-    pane: sanitizeAgentId(request.headers?.[AGENT_PANE_HEADER]),
-    session: sanitizeAgentId(request.headers?.[AGENT_SESSION_HEADER]),
-  };
-}
-
-/** Upstream headers built from MOKUTAB_AGENT_PANE and MOKUTAB_AGENT_SESSION, if set. */
-export function agentIdentityHeaders(
-  env: NodeJS.ProcessEnv = process.env,
-): Record<string, string> | undefined {
-  const pane = sanitizeAgentId(env[AGENT_PANE_ENV]);
-  const session = sanitizeAgentId(env[AGENT_SESSION_ENV]);
-  if (pane === null && session === null) return undefined;
-  const headers: Record<string, string> = {};
-  if (pane !== null) headers[AGENT_PANE_HEADER_CANONICAL] = pane;
-  if (session !== null) headers[AGENT_SESSION_HEADER_CANONICAL] = session;
-  return headers;
+export interface WriteViewTokenOptions extends DataDirOptions {
+  platform?: NodeJS.Platform;
+  renameSync?: typeof fs.renameSync;
 }
 
 /** Path to the viewer bearer token file inside the bridge data directory. */
@@ -96,29 +57,77 @@ export function viewTokenPath(options?: DataDirOptions): string {
   return path.join(dataDir(options), VIEW_TOKEN_FILENAME);
 }
 
+function canonicalPath(filePath: string): string {
+  const resolved = path.resolve(filePath);
+  const realpath = fs.realpathSync.native ?? fs.realpathSync;
+  let canonical: string;
+  try {
+    canonical = realpath(resolved);
+  } catch {
+    const parent = path.dirname(resolved);
+    try {
+      canonical = path.join(realpath(parent), path.basename(resolved));
+    } catch {
+      canonical = resolved;
+    }
+  }
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+}
+
+/**
+ * Whether `filePath` resolves to the viewer token file or one of its atomic
+ * temporary files in the same directory.
+ */
+export function isViewTokenFile(filePath: string, options?: DataDirOptions): boolean {
+  const candidate = canonicalPath(filePath);
+  const tokenTarget = canonicalPath(viewTokenPath(options));
+  if (candidate === tokenTarget) return true;
+  if (path.dirname(candidate) !== path.dirname(tokenTarget)) return false;
+  const base = path.basename(candidate);
+  const normalizedBase = process.platform === 'win32' ? base.toLowerCase() : base;
+  return normalizedBase === VIEW_TOKEN_FILENAME || /^\.view-token\..+\.tmp$/.test(normalizedBase);
+}
+
 /**
  * Generate a fresh 32-byte hex bearer token and write it atomically with
- * mode 0600 to `<dataDir()>/view-token`. Never logs or returns the token in errors.
+ * mode 0600 to `<dataDir()>/view-token`. Removes any stale token file on
+ * failure. Never logs or returns the token in errors.
  */
-export function writeViewToken(options?: DataDirOptions): string {
+export function writeViewToken(options?: WriteViewTokenOptions): string {
   const token = randomBytes(32).toString('hex');
   const target = viewTokenPath(options);
   const dir = path.dirname(target);
-  fs.mkdirSync(dir, { recursive: true });
   const tmp = path.join(
     dir,
     `.${VIEW_TOKEN_FILENAME}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`,
   );
+  const platform = options?.platform ?? process.platform;
+  const rename = options?.renameSync ?? fs.renameSync;
+
   try {
+    fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(tmp, token, { encoding: 'utf8', mode: 0o600 });
     // Enforce 0600 before rename so umask cannot widen permissions on creation.
     fs.chmodSync(tmp, 0o600);
-    fs.renameSync(tmp, target);
+    try {
+      rename(tmp, target);
+    } catch (err: any) {
+      if (platform === 'win32' && (err?.code === 'EPERM' || err?.code === 'EBUSY')) {
+        rename(tmp, target);
+      } else {
+        throw err;
+      }
+    }
   } catch (err) {
     try {
       fs.rmSync(tmp, { force: true });
     } catch {
       // Best-effort cleanup of temp file.
+    }
+    try {
+      fs.rmSync(target, { force: true });
+    } catch {
+      // Best-effort removal of stale token file.
     }
     throw err;
   }
@@ -136,10 +145,49 @@ export function isValidBearerToken(authorization: unknown, expected: string | nu
   return timingSafeEqual(actualBuf, expectedBuf);
 }
 
-/** Whether a request URL targets the `/view` surface. */
-export function isViewPath(url: string): boolean {
-  const pathOnly = url.split('?')[0];
-  return pathOnly === '/view' || pathOnly.startsWith('/view/');
+function matchesViewSegment(rawPath: string): boolean {
+  const normalized = rawPath.replace(/^\/+/, '/');
+  return normalized === '/view' || normalized.startsWith('/view/');
+}
+
+/**
+ * Whether a request URL or resolved route targets the `/view` surface,
+ * checking both raw and percent-decoded path segments.
+ */
+export function isViewPath(url: string | undefined): boolean {
+  if (!url) return false;
+  const rawPath = url.split('?')[0];
+  if (matchesViewSegment(rawPath)) return true;
+  try {
+    return matchesViewSegment(decodeURIComponent(rawPath));
+  } catch {
+    return false;
+  }
+}
+
+export type ViewTabsFilterResult =
+  | { ok: true; pane: string | null; session: string | null }
+  | { ok: false };
+
+/** Validate optional `?pane=` and `?session=` query parameters (reject empty or repeated). */
+export function parseViewTabsFilter(
+  query: Record<string, unknown> | undefined,
+): ViewTabsFilterResult {
+  if (!query) return { ok: true, pane: null, session: null };
+  const readSingle = (key: 'pane' | 'session'): { valid: boolean; value: string | null } => {
+    if (!Object.prototype.hasOwnProperty.call(query, key) || query[key] === undefined) {
+      return { valid: true, value: null };
+    }
+    const raw = query[key];
+    if (typeof raw !== 'string') return { valid: false, value: null };
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) return { valid: false, value: null };
+    return { valid: true, value: trimmed };
+  };
+  const pane = readSingle('pane');
+  const session = readSingle('session');
+  if (!pane.valid || !session.valid) return { ok: false };
+  return { ok: true, pane: pane.value, session: session.value };
 }
 
 interface LiveTabInfo {
@@ -148,21 +196,55 @@ interface LiveTabInfo {
   title: string | null;
 }
 
+type ProfileTabsResult = { answered: true; tabs: Map<number, LiveTabInfo> } | { answered: false };
+
+interface ProfileCacheSlot {
+  inflight?: { serial: number | null; promise: Promise<ProfileTabsResult> };
+  cached?: { serial: number | null; at: number; result: ProfileTabsResult };
+}
+
+const profileTabsCache = new WeakMap<ProfileRegistry, Map<string, ProfileCacheSlot>>();
+
+/** Clear cached `/view/tabs` profile snapshots (tests). */
+export function clearViewerTabsCache(registry: ProfileRegistry = profileRegistry): void {
+  profileTabsCache.delete(registry);
+}
+
+function cacheFor(registry: ProfileRegistry): Map<string, ProfileCacheSlot> {
+  let map = profileTabsCache.get(registry);
+  if (!map) {
+    map = new Map();
+    profileTabsCache.set(registry, map);
+  }
+  return map;
+}
+
 async function fetchProfileTabs(
   profile: string,
   registry: ProfileRegistry,
-): Promise<Map<number, LiveTabInfo>> {
-  const map = new Map<number, LiveTabInfo>();
+  timeoutMs: number,
+): Promise<ProfileTabsResult> {
+  let timer: NodeJS.Timeout | undefined;
   try {
-    const reply = await registry.sendRequest(
+    const requestPromise = registry.sendRequest(
       profile,
       withLeasedTabs({ name: CORE_TOOL_NAMES.BROWSER.GET_WINDOWS_AND_TABS, args: {} }, profile),
       NativeMessageType.CALL_TOOL,
-      10_000,
+      timeoutMs,
     );
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('profile tab query timed out')), timeoutMs);
+      timer.unref?.();
+    });
+    const reply = await Promise.race([requestPromise, timeoutPromise]);
+    if (reply?.status !== 'success') return { answered: false };
     const text = reply?.data?.content?.[0]?.text;
-    const windows = typeof text === 'string' ? JSON.parse(text)?.windows : null;
-    for (const win of Array.isArray(windows) ? windows : []) {
+    if (typeof text !== 'string') return { answered: false };
+    const parsed = JSON.parse(text);
+    if (!Array.isArray(parsed?.windows)) return { answered: false };
+
+    const map = new Map<number, LiveTabInfo>();
+    for (const win of parsed.windows) {
       const windowId = typeof win?.windowId === 'number' ? win.windowId : null;
       for (const tab of Array.isArray(win?.tabs) ? win.tabs : []) {
         if (typeof tab?.tabId !== 'number') continue;
@@ -173,10 +255,47 @@ async function fetchProfileTabs(
         });
       }
     }
+    return { answered: true, tabs: map };
   } catch {
-    // Leave live fields null when a profile fails to answer.
+    return { answered: false };
+  } finally {
+    clearTimeout(timer);
   }
-  return map;
+}
+
+async function getProfileTabsCached(
+  profile: string,
+  registry: ProfileRegistry,
+  options: { now: () => number; cacheTtlMs: number; timeoutMs: number },
+): Promise<ProfileTabsResult> {
+  const map = cacheFor(registry);
+  let slot = map.get(profile);
+  if (!slot) {
+    slot = {};
+    map.set(profile, slot);
+  }
+  const serial = registry.getConnectionSerial(profile);
+  const ts = options.now();
+  if (
+    slot.cached &&
+    slot.cached.serial === serial &&
+    options.cacheTtlMs > 0 &&
+    ts - slot.cached.at < options.cacheTtlMs
+  ) {
+    return slot.cached.result;
+  }
+  if (slot.inflight && slot.inflight.serial === serial) {
+    return slot.inflight.promise;
+  }
+  const promise = fetchProfileTabs(profile, registry, options.timeoutMs).then((result) => {
+    if (slot!.inflight?.promise === promise) {
+      slot!.inflight = undefined;
+    }
+    slot!.cached = { serial, at: options.now(), result };
+    return result;
+  });
+  slot.inflight = { serial, promise };
+  return promise;
 }
 
 interface ViewerCandidate {
@@ -200,11 +319,17 @@ export async function collectViewerTabs(
     leases?: LeaseTable;
     tracked?: TrackedTabTable;
     registry?: ProfileRegistry;
+    now?: () => number;
+    cacheTtlMs?: number;
+    timeoutMs?: number;
   } = {},
 ): Promise<ViewerTabsResponse> {
   const leases = deps.leases ?? bridgeLeases;
   const tracked = deps.tracked ?? bridgeTrackedTabs;
   const registry = deps.registry ?? profileRegistry;
+  const now = deps.now ?? Date.now;
+  const cacheTtlMs = deps.cacheTtlMs ?? PROFILE_TABS_CACHE_TTL_MS;
+  const timeoutMs = deps.timeoutMs ?? PROFILE_TABS_TIMEOUT_MS;
 
   const candidates: ViewerCandidate[] = [];
   const leasedKeys = new Set<string>();
@@ -253,33 +378,50 @@ export async function collectViewerTabs(
     connected.has(profile),
   );
 
-  const liveByProfile = new Map<string, Map<number, LiveTabInfo>>();
+  const liveByProfile = new Map<string, ProfileTabsResult>();
   await Promise.all(
     profilesToQuery.map(async (profile) => {
-      liveByProfile.set(profile, await fetchProfileTabs(profile, registry));
+      liveByProfile.set(
+        profile,
+        await getProfileTabsCached(profile, registry, { now, cacheTtlMs, timeoutMs }),
+      );
     }),
   );
 
-  const tabs: ViewerTab[] = filtered.map((entry) => {
-    const live = liveByProfile.get(entry.profile)?.get(entry.tabId);
+  const tabs: ViewerTab[] = [];
+  for (const entry of filtered) {
+    const profileRes = liveByProfile.get(entry.profile);
+    let windowId = entry.windowId;
+    let url: string | null = null;
+    let title: string | null = null;
+
+    if (profileRes?.answered) {
+      const live = profileRes.tabs.get(entry.tabId);
+      // An answering profile that no longer lists this tab proves the tab closed.
+      if (!live) continue;
+      windowId = live.windowId ?? entry.windowId;
+      url = live.url;
+      title = live.title;
+    }
+
     const sinceIso = new Date(entry.createdAt).toISOString();
-    return {
+    tabs.push({
       pane: entry.pane,
       session: entry.session,
       mcp_session_started: new Date(entry.mcpSessionStarted).toISOString(),
       profile: entry.profile,
       tab_id: entry.tabId,
-      window_id: live?.windowId ?? entry.windowId,
-      url: live ? live.url : null,
-      title: live ? live.title : null,
+      window_id: windowId,
+      url,
+      title,
       kind: entry.kind,
       since: sinceIso,
       holder: {
         kind: 'agent',
         since: sinceIso,
       },
-    };
-  });
+    });
+  }
 
   return {
     version: VIEWER_API_VERSION,
