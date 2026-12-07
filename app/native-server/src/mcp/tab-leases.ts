@@ -67,6 +67,12 @@ const STRICT_EXEMPT = new Set<string>([
   CORE_TOOL_NAMES.BRIDGE.RELOAD_EXTENSION,
 ]);
 
+export interface SessionStamp {
+  pane: string | null;
+  session: string | null;
+  mcp_session_started: number;
+}
+
 export interface TabLease {
   lease: string;
   profile: string;
@@ -84,6 +90,11 @@ export interface TabLease {
   adopted?: boolean;
   /** Timestamp when the owning session's close grace expires, if closed. */
   grace_until?: number;
+  pane?: string | null;
+  session?: string | null;
+  mcp_session_started?: number;
+  /** True once the owning MCP session closed (stays true across sweep retries until reclaimed). */
+  session_closed?: boolean;
 }
 
 export interface TrackedTab {
@@ -93,6 +104,11 @@ export interface TrackedTab {
   created_at: number;
   last_used: number;
   grace_until?: number;
+  pane?: string | null;
+  session?: string | null;
+  mcp_session_started?: number;
+  /** True once the owning MCP session closed (stays true across sweep retries until reclaimed). */
+  session_closed?: boolean;
 }
 
 export type IdleMsResolver = (profile: string) => number | null;
@@ -205,6 +221,7 @@ export class LeaseTable {
       if (lease.owner !== owner) continue;
       lease.grace_until =
         lease.grace_until !== undefined ? Math.min(lease.grace_until, graceUntil) : graceUntil;
+      lease.session_closed = true;
       matched = true;
     }
     return matched;
@@ -216,7 +233,15 @@ export class LeaseTable {
     if (!lease || lease.owner !== owner) return false;
     lease.last_used = now;
     if (lease.grace_until !== undefined) delete lease.grace_until;
+    if (lease.session_closed) delete lease.session_closed;
     return true;
+  }
+
+  /** Leases belonging to MCP sessions that are still open. */
+  activeLeases(): TabLease[] {
+    return [...this.leases.values()].filter(
+      (l) => l.grace_until === undefined && !l.session_closed,
+    );
   }
 
   /** Reset `last_used` for every lease in `profile` (e.g. when idle setting changes). */
@@ -300,21 +325,35 @@ export class TrackedTabTable {
     return `${profile}:${tabId}`;
   }
 
-  track(profile: string, tabId: number, owner: string, now: number): void {
+  track(profile: string, tabId: number, owner: string, now: number, stamp?: SessionStamp): void {
     const k = this.key(profile, tabId);
     const existing = this.entries.get(k);
     if (existing) {
       existing.owner = owner;
       existing.last_used = now;
       delete existing.grace_until;
+      delete existing.session_closed;
+      if (stamp) {
+        existing.pane = stamp.pane;
+        existing.session = stamp.session;
+        existing.mcp_session_started = stamp.mcp_session_started;
+        existing.created_at = Math.max(now, stamp.mcp_session_started);
+      }
       return;
     }
     this.entries.set(k, {
       profile,
       tabId,
       owner,
-      created_at: now,
+      created_at: stamp ? Math.max(now, stamp.mcp_session_started) : now,
       last_used: now,
+      ...(stamp
+        ? {
+            pane: stamp.pane,
+            session: stamp.session,
+            mcp_session_started: stamp.mcp_session_started,
+          }
+        : {}),
     });
   }
 
@@ -328,17 +367,40 @@ export class TrackedTabTable {
       owner: entry.owner,
       created_at: entry.created_at,
       last_used: now,
+      ...(entry.pane !== undefined ? { pane: entry.pane } : {}),
+      ...(entry.session !== undefined ? { session: entry.session } : {}),
+      ...(entry.mcp_session_started !== undefined
+        ? { mcp_session_started: entry.mcp_session_started }
+        : {}),
+      ...(entry.session_closed ? { session_closed: true } : {}),
     });
     return true;
   }
 
-  touch(profile: string, tabId: number, now: number, callerOwner?: string): boolean {
+  touch(
+    profile: string,
+    tabId: number,
+    now: number,
+    callerOwner?: string,
+    stamp?: SessionStamp,
+  ): boolean {
     const entry = this.entries.get(this.key(profile, tabId));
     if (!entry) return false;
     entry.last_used = now;
-    if (entry.grace_until !== undefined) {
+    if (entry.grace_until !== undefined || entry.session_closed) {
       delete entry.grace_until;
-      if (callerOwner) entry.owner = callerOwner;
+      delete entry.session_closed;
+      if (callerOwner) {
+        entry.owner = callerOwner;
+        if (stamp) {
+          entry.pane = stamp.pane;
+          entry.session = stamp.session;
+          entry.mcp_session_started = stamp.mcp_session_started;
+          entry.created_at = Math.max(now, stamp.mcp_session_started);
+        } else {
+          entry.created_at = now;
+        }
+      }
     }
     return true;
   }
@@ -350,6 +412,7 @@ export class TrackedTabTable {
       if (entry.profile !== profile || entry.owner !== owner) continue;
       entry.last_used = now;
       if (entry.grace_until !== undefined) delete entry.grace_until;
+      if (entry.session_closed) delete entry.session_closed;
       touched = true;
     }
     return touched;
@@ -396,9 +459,17 @@ export class TrackedTabTable {
       if (entry.owner !== owner) continue;
       entry.grace_until =
         entry.grace_until !== undefined ? Math.min(entry.grace_until, graceUntil) : graceUntil;
+      entry.session_closed = true;
       matched = true;
     }
     return matched;
+  }
+
+  /** Tracked tabs belonging to MCP sessions that are still open. */
+  activeTabs(): TrackedTab[] {
+    return [...this.entries.values()].filter(
+      (e) => e.grace_until === undefined && !e.session_closed,
+    );
   }
 
   takeExpired(now: number, idleMsFor: IdleMsResolver = () => DEFAULT_IDLE_MS): TrackedTab[] {
@@ -475,6 +546,7 @@ export function applyLease(
   table: LeaseTable,
   now: number,
   owner: string,
+  stamp?: SessionStamp,
 ): LeaseApplication {
   const id = args[LEASE_ARG];
   if (typeof id !== 'string' || id.trim() === '') {
@@ -499,10 +571,19 @@ export function applyLease(
   const next: Record<string, any> = { ...rest, tabId: lease.tabId };
   if (toolHasBackground(name) && next.background === undefined) next.background = true;
   lease.last_used = now;
-  if (lease.grace_until !== undefined) {
+  if (lease.grace_until !== undefined || lease.session_closed) {
     // A reconnected session passed the lease token during grace: claim ownership.
     delete lease.grace_until;
+    delete lease.session_closed;
     lease.owner = owner;
+    if (stamp) {
+      lease.pane = stamp.pane;
+      lease.session = stamp.session;
+      lease.mcp_session_started = stamp.mcp_session_started;
+      lease.created_at = Math.max(now, stamp.mcp_session_started);
+    } else {
+      lease.created_at = now;
+    }
   }
   return { ok: true, args: next, lease };
 }

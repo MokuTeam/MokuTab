@@ -49,6 +49,8 @@ for (const name of [
   'WORKATOMCP_DEFAULT_PROFILE',
   'MOKUTAB_SELF_UPDATE',
   'WORKATOMCP_SELF_UPDATE',
+  'MOKUTAB_AGENT_PANE',
+  'MOKUTAB_AGENT_SESSION',
 ]) {
   delete process.env[name];
 }

@@ -15,6 +15,7 @@ import { CORE_TOOL_NAMES } from '@mokuhub/mokutab-shared';
 import { INSTALLED_MODULES } from '../modules';
 import { moduleSwitch } from './module-switch';
 import { SESSION_PROFILE_ENV, SESSION_PROFILE_QUERY } from '../server/profile-policy';
+import { agentIdentityHeaders } from './agent-identity';
 import { readEnv } from '../env';
 import { listedToolSchemas, withAliasToolSchemas } from './catalogue';
 import { withProfileRoutingToolSchemas } from './register-tools';
@@ -157,7 +158,10 @@ export const ensureMcpClient = async () => {
     // outside Latin-1 makes `new Headers()` throw, so no call would connect.
     const url = new URL(config.url);
     if (sessionProfile) url.searchParams.set(SESSION_PROFILE_QUERY, sessionProfile);
-    const transport = new StreamableHTTPClientTransport(url);
+    const headers = agentIdentityHeaders();
+    const transport = headers
+      ? new StreamableHTTPClientTransport(url, { requestInit: { headers } })
+      : new StreamableHTTPClientTransport(url);
     mcpTransport = transport;
     await mcpClient.connect(transport);
     return mcpClient;

@@ -6,6 +6,10 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) co
 
 ## Unreleased
 
+### Added
+
+- **Viewer API phase 1: agent identity, bearer token, and `GET /view/tabs`** ([#48](https://github.com/MokuTeam/MokuTab/issues/48)). MCP sessions read `X-MokuTab-Agent-Pane` and `X-MokuTab-Agent-Session` (and `mokutab-stdio` forwards `MOKUTAB_AGENT_PANE` and `MOKUTAB_AGENT_SESSION` across upstream rebuilds), stamping them with `mcp_session_started` onto leased and opened tabs. On start, the bridge writes a fresh 32-byte hex token (mode `0600`) to `<data dir>/view-token` (refused on `/file`) and serves `GET /view/tabs` (with optional `?pane=` and `?session=` filters, coalesced and cached 2 s per profile with a 3 s timeout) across every connected profile, refusing any browser `Origin`, omitting `/view/*` from bridge MCP activity, and requiring `Authorization: Bearer <token>`. `mokutab-bridge doctor` notes a Claude Code `mokutab` registration missing `X-MokuTab-Agent-Pane`, and `docs/VIEWER-API.md` documents the full v1 contract including planned phase 2 stream and takeover messages.
+
 ### Fixed
 
 - **Self-update only runs from the global npm install** ([#46](https://github.com/MokuTeam/MokuTab/issues/46)). A bridge running from a repo checkout, a local `node_modules` install, a linked package or any other non-global install (such as pnpm/yarn global or an npx cache) previously flagged updates and ran `npm install -g` on restart, replacing the registered native host with the global package. Both `update-checker.ts` and `apply-update.cjs` now skip any install outside `node_modules` as a fast path, then verify that the resolved package directory (via `fs.realpathSync.native` on Windows) matches `<npm root -g>/@mokuhub/mokutab-bridge`, failing closed on any verification error. Non-global installs leave `update-pending.json` untouched; verification errors in `apply-update.cjs` record an attempt toward backoff and the 3-attempt cap; and `MOKUTAB_SELF_UPDATE=0` turns both halves off.

@@ -4,6 +4,7 @@ import type { BridgeModule } from './module-api';
 import { moduleSwitch, type ModuleSwitch } from './module-switch';
 import { setupTools } from './register-tools';
 import { buildServerInstructions, SERVER_NAME, serverVersion } from './server-identity';
+import type { AgentIdentity } from './agent-identity';
 
 /** Every MCP server with a session open, so a module switch can reach them all. */
 const liveServers = new Set<Server>();
@@ -13,6 +14,8 @@ export interface McpServerOptions {
   switch?: ModuleSwitch;
   /** Pin and lock the session to this profile from its first call. */
   sessionProfile?: string;
+  /** Opaque agent identity headers recorded on this session's leases and opened tabs. */
+  agentIdentity?: AgentIdentity;
 }
 
 /**
@@ -45,7 +48,12 @@ export const createMcpServer = (options: McpServerOptions = {}): Server => {
     },
   );
 
-  setupTools(server, { modules, switch: switches, sessionProfile: options.sessionProfile });
+  setupTools(server, {
+    modules,
+    switch: switches,
+    sessionProfile: options.sessionProfile,
+    agentIdentity: options.agentIdentity,
+  });
   // Registered once the client finished initializing: before that there is
   // no session to tell, and a transport that never initializes (a failed
   // handshake) would otherwise stay in the set for good.
