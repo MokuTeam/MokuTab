@@ -172,6 +172,8 @@ mokutab-bridge doctor --fix  # repair registration
 
 Upgrading from 1.x? Follow [the upgrade steps](#upgrade-from-workatomcp-1x) instead: the old package has to be removed first.
 
+**Self-update.** Only a global npm install (`npm install -g @mokuhub/mokutab-bridge`) updates itself on same-major releases. A bridge running from a source checkout, a local `node_modules` install, a linked package or any other non-global install (such as pnpm/yarn global or an npx cache) skips self-update and must be updated by hand. To turn self-update off for a global install too, set `MOKUTAB_SELF_UPDATE=0` in the environment Chrome or the host wrapper gives the bridge.
+
 ### 4. Register it in your MCP client
 
 **Claude Code**, under the key `mokutab`:

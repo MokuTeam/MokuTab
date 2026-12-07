@@ -28,42 +28,46 @@ const ATTEMPT_BACKOFF_MS = 15 * 60_000;
 const FLAG_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
 const LOCK_STALE_MS = 15 * 60_000;
 const INSTALL_TIMEOUT_MS = 180_000;
+const ROOT_TIMEOUT_MS = 15_000;
 const LOG_MAX_BYTES = 256 * 1024;
 
 /** Must mirror updateStateDir() in update-checker.ts, the 1.x variable name included. */
-function stateDir() {
-  const override = [
-    process.env.MOKUTAB_UPDATE_STATE_DIR,
-    process.env.WORKATOMCP_UPDATE_STATE_DIR,
-  ].find((value) => value !== undefined && value.trim() !== '');
+function stateDir(env = process.env) {
+  const override = [env.MOKUTAB_UPDATE_STATE_DIR, env.WORKATOMCP_UPDATE_STATE_DIR].find(
+    (value) => value !== undefined && value.trim() !== '',
+  );
   if (override) return override;
   if (process.platform === 'win32') {
-    const base = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    const base = env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
     return path.join(base, 'mcp-chrome-bridge');
   }
   if (process.platform === 'darwin') {
     return path.join(os.homedir(), 'Library', 'Logs', 'mcp-chrome-bridge');
   }
-  const base = process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state');
+  const base = env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state');
   return path.join(base, 'mcp-chrome-bridge');
 }
 
-const FLAG_PATH = path.join(stateDir(), 'update-pending.json');
-const LOCK_PATH = path.join(stateDir(), 'update.lock');
-const LOG_PATH = path.join(stateDir(), 'update.log');
+/** Mirror env.ts readEnv() for MOKUTAB_SELF_UPDATE=0 (and its 1.x fallback). */
+function isSelfUpdateDisabled(env = process.env) {
+  const raw = [env.MOKUTAB_SELF_UPDATE, env.WORKATOMCP_SELF_UPDATE].find(
+    (value) => value !== undefined && value.trim() !== '',
+  );
+  return raw !== undefined && raw.trim() === '0';
+}
 
-function log(message) {
+function writeLog(dir, logPath, message) {
   const line = `${new Date().toISOString()} [apply-update] ${message}\n`;
   try {
-    fs.mkdirSync(stateDir(), { recursive: true });
+    fs.mkdirSync(dir, { recursive: true });
     try {
-      if (fs.statSync(LOG_PATH).size > LOG_MAX_BYTES) {
-        fs.renameSync(LOG_PATH, `${LOG_PATH}.1`);
+      if (fs.statSync(logPath).size > LOG_MAX_BYTES) {
+        fs.renameSync(logPath, `${logPath}.1`);
       }
     } catch {
       /* no log yet */
     }
-    fs.appendFileSync(LOG_PATH, line);
+    fs.appendFileSync(logPath, line);
   } catch {
     /* logging must never break the launch */
   }
@@ -95,35 +99,35 @@ function readJson(file) {
   }
 }
 
-function deleteFlag() {
+function deleteFlag(flagPath) {
   try {
-    fs.unlinkSync(FLAG_PATH);
+    fs.unlinkSync(flagPath);
   } catch {
     /* already gone */
   }
 }
 
-function recordFailure(flag, error) {
+function recordFailure(flagPath, flag, error) {
   try {
     flag.attempts = (flag.attempts || 0) + 1;
     flag.last_attempt_at = new Date().toISOString();
     flag.last_error = String(error).slice(0, 512);
-    fs.writeFileSync(FLAG_PATH, JSON.stringify(flag, null, 2), 'utf8');
+    fs.writeFileSync(flagPath, JSON.stringify(flag, null, 2), 'utf8');
   } catch {
     /* best effort */
   }
 }
 
-function acquireLock() {
+function acquireLock(lockPath) {
   try {
-    fs.mkdirSync(LOCK_PATH);
+    fs.mkdirSync(lockPath);
     return true;
   } catch {
     try {
-      const age = Date.now() - fs.statSync(LOCK_PATH).mtimeMs;
+      const age = Date.now() - fs.statSync(lockPath).mtimeMs;
       if (age > LOCK_STALE_MS) {
-        fs.rmdirSync(LOCK_PATH);
-        fs.mkdirSync(LOCK_PATH);
+        fs.rmdirSync(lockPath);
+        fs.mkdirSync(lockPath);
         return true;
       }
     } catch {
@@ -133,9 +137,9 @@ function acquireLock() {
   }
 }
 
-function releaseLock() {
+function releaseLock(lockPath) {
   try {
-    fs.rmdirSync(LOCK_PATH);
+    fs.rmdirSync(lockPath);
   } catch {
     /* best effort */
   }
@@ -155,39 +159,179 @@ function npmInvocation(installArgs) {
   return { command: 'npm', args: installArgs, shell: true };
 }
 
-function main() {
-  const flag = readJson(FLAG_PATH);
-  if (!flag) return; // nothing pending: the common fast path
+function resolveGlobalNpmRoot(opts = {}) {
+  const run = opts.spawnSync || spawnSync;
+  const invoke = opts.npmInvocation || npmInvocation;
+  const { command, args, shell } = invoke(['root', '-g']);
+  try {
+    const result = run(command, args, {
+      shell,
+      cwd: os.tmpdir(),
+      timeout: ROOT_TIMEOUT_MS,
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    if (result.error) {
+      return { ok: false, reason: String(result.error) };
+    }
+    if (result.status !== 0) {
+      const detail = (result.stderr || result.stdout || '').trim();
+      return {
+        ok: false,
+        reason: `npm root -g exited ${result.status}${detail ? `: ${detail.slice(-256)}` : ''}`,
+      };
+    }
+    const root = (result.stdout || '').trim();
+    if (!root) {
+      return { ok: false, reason: 'npm root -g returned empty output' };
+    }
+    return { ok: true, root };
+  } catch (err) {
+    return { ok: false, reason: err && err.message ? err.message : String(err) };
+  }
+}
 
-  const packageJsonPath = path.join(__dirname, '..', 'package.json');
-  const currentVersion = readJson(packageJsonPath)?.version;
+function defaultRealpathSync(platform = process.platform) {
+  return platform === 'win32' && typeof fs.realpathSync.native === 'function'
+    ? fs.realpathSync.native
+    : fs.realpathSync;
+}
+
+function hasNodeModulesSegment(dirPath, platform = process.platform) {
+  const segments = String(dirPath).split(/[\\/]+/);
+  return segments.some((segment) =>
+    platform === 'win32' ? segment.toLowerCase() === 'node_modules' : segment === 'node_modules',
+  );
+}
+
+/**
+ * Compare realpath(packageDir) with <realpath(globalRoot)>/@mokuhub/mokutab-bridge.
+ * Deliberately does NOT realpath the joined expected path: an npm-link symlink at
+ * @mokuhub/mokutab-bridge would resolve back to the repo checkout and match realPkg.
+ */
+function compareGlobalPackageDir(packageDir, globalRoot, opts = {}) {
+  const platform = opts.platform || process.platform;
+  const pathMod = platform === 'win32' ? path.win32 : path.posix;
+  const realpath = opts.realpathSync || defaultRealpathSync(platform);
+  if (!globalRoot || !String(globalRoot).trim()) {
+    return { ok: false, reason: 'empty npm root -g output' };
+  }
+  const normalize = (p) => {
+    const resolved = pathMod.resolve(p);
+    return platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+  try {
+    const realPkg = realpath(packageDir);
+    const realRoot = realpath(String(globalRoot).trim());
+    const expected = pathMod.join(realRoot, ...PACKAGE_NAME.split('/'));
+    return {
+      ok: normalize(realPkg) === normalize(expected),
+      realPkg,
+      expected,
+    };
+  } catch (err) {
+    return { ok: false, reason: err && err.message ? err.message : String(err) };
+  }
+}
+
+function main(opts = {}) {
+  const env = opts.env || process.env;
+  const dir = stateDir(env);
+  const flagPath = path.join(dir, 'update-pending.json');
+  const lockPath = path.join(dir, 'update.lock');
+  const logPath = path.join(dir, 'update.log');
+  const log = opts.log || ((message) => writeLog(dir, logPath, message));
+  const runSpawn = opts.spawnSync || spawnSync;
+  const invokeNpm = opts.npmInvocation || npmInvocation;
+
+  const flag = readJson(flagPath);
+  if (!flag) return { action: 'none' }; // nothing pending: the common fast path
+
+  if (isSelfUpdateDisabled(env)) {
+    log('self-update disabled by MOKUTAB_SELF_UPDATE=0: self-update skipped');
+    return { action: 'skipped', reason: 'disabled' };
+  }
+
+  const packageDir = opts.packageDir || path.resolve(__dirname, '..');
+  const platform = opts.platform || process.platform;
+  const realpath = opts.realpathSync || defaultRealpathSync(platform);
   const target = flag.version;
 
-  if (!parseVersion(target) || !isNewerSameMajor(target, currentVersion)) {
-    log(`flag version ${target} vs current ${currentVersion}: nothing to do, clearing flag`);
-    deleteFlag();
-    return;
+  let realPkg;
+  let realPkgError;
+  try {
+    realPkg = realpath(packageDir);
+  } catch (err) {
+    realPkgError = err && err.message ? err.message : String(err);
   }
+
+  // Fast path before spawning npm: repo checkouts and npm-link targets resolve outside node_modules.
+  if (!realPkgError && !hasNodeModulesSegment(realPkg, platform)) {
+    log(`not the global npm install (${realPkg}): self-update skipped, update it by hand`);
+    return { action: 'skipped', reason: 'not_global' };
+  }
+
   if (flag.detected_at && Date.now() - Date.parse(flag.detected_at) > FLAG_MAX_AGE_MS) {
     log(`flag for ${target} is stale (detected ${flag.detected_at}), clearing`);
-    deleteFlag();
-    return;
+    deleteFlag(flagPath);
+    return { action: 'cleared', reason: 'stale' };
   }
   if ((flag.attempts || 0) >= MAX_APPLY_ATTEMPTS) {
     log(`update to ${target} already failed ${flag.attempts} times, skipping (manual fix needed)`);
-    return;
+    return { action: 'skipped', reason: 'max_attempts' };
   }
   if (flag.last_attempt_at && Date.now() - Date.parse(flag.last_attempt_at) < ATTEMPT_BACKOFF_MS) {
     log(`last attempt at ${flag.last_attempt_at} was recent, backing off`);
-    return;
+    return { action: 'skipped', reason: 'backoff' };
   }
-  if (!acquireLock()) {
+
+  if (realPkgError) {
+    const reason = `could not verify global npm install (${realPkgError})`;
+    log(`${reason}: self-update skipped`);
+    recordFailure(flagPath, flag, reason);
+    return { action: 'failed', reason: 'realpath_failed' };
+  }
+
+  const rootResult = resolveGlobalNpmRoot({ spawnSync: runSpawn, npmInvocation: invokeNpm });
+  if (!rootResult.ok) {
+    const reason = `could not verify global npm install (${rootResult.reason})`;
+    log(`${reason}: self-update skipped`);
+    recordFailure(flagPath, flag, reason);
+    return { action: 'failed', reason: 'root_check_failed' };
+  }
+
+  const globalCheck = compareGlobalPackageDir(packageDir, rootResult.root, {
+    platform,
+    realpathSync: realpath,
+  });
+  if (!globalCheck.ok) {
+    if (globalCheck.reason) {
+      const reason = `could not verify global npm install (${globalCheck.reason})`;
+      log(`${reason}: self-update skipped`);
+      recordFailure(flagPath, flag, reason);
+      return { action: 'failed', reason: 'realpath_failed' };
+    }
+    log(
+      `not the global npm install (${globalCheck.realPkg}): self-update skipped, update it by hand`,
+    );
+    return { action: 'skipped', reason: 'not_global' };
+  }
+
+  const packageJsonPath = path.join(packageDir, 'package.json');
+  const currentVersion = readJson(packageJsonPath)?.version;
+
+  if (!parseVersion(target) || !isNewerSameMajor(target, currentVersion)) {
+    log(`flag version ${target} vs current ${currentVersion}: nothing to do, clearing flag`);
+    deleteFlag(flagPath);
+    return { action: 'cleared', reason: 'not_newer' };
+  }
+  if (!acquireLock(lockPath)) {
     log('another update is in progress, skipping');
-    return;
+    return { action: 'skipped', reason: 'locked' };
   }
 
   try {
-    const { command, args, shell } = npmInvocation([
+    const { command, args, shell } = invokeNpm([
       'install',
       '-g',
       `${PACKAGE_NAME}@${target}`,
@@ -196,7 +340,7 @@ function main() {
       '--loglevel=warn',
     ]);
     log(`installing ${PACKAGE_NAME}@${target} (current ${currentVersion}) via ${command}`);
-    const result = spawnSync(command, args, {
+    const result = runSpawn(command, args, {
       shell,
       cwd: os.tmpdir(),
       timeout: INSTALL_TIMEOUT_MS,
@@ -209,34 +353,52 @@ function main() {
         ? String(result.error)
         : `npm exited ${result.status}: ${output.slice(-512)}`;
       log(`install failed: ${reason}`);
-      recordFailure(flag, reason);
-      return;
+      recordFailure(flagPath, flag, reason);
+      return { action: 'failed', reason };
     }
     // Verify what actually landed on disk before declaring success.
     const installedVersion = readJson(packageJsonPath)?.version;
     if (installedVersion === target) {
       log(`installed ${PACKAGE_NAME}@${target}`);
-      deleteFlag();
+      deleteFlag(flagPath);
+      return { action: 'installed' };
     } else {
       const reason = `npm exited 0 but package.json reports ${installedVersion}`;
       log(reason);
-      recordFailure(flag, reason);
+      recordFailure(flagPath, flag, reason);
+      return { action: 'failed', reason };
     }
   } catch (err) {
-    log(`unexpected error: ${err && err.stack ? err.stack : err}`);
-    recordFailure(flag, err);
+    const message = err && err.stack ? err.stack : String(err);
+    log(`unexpected error: ${message}`);
+    recordFailure(flagPath, flag, err);
+    return { action: 'failed', reason: message };
   } finally {
-    releaseLock();
+    releaseLock(lockPath);
   }
 }
 
-try {
-  main();
-} catch (err) {
+if (require.main === module) {
   try {
-    log(`fatal: ${err && err.stack ? err.stack : err}`);
-  } catch {
-    /* nothing left to do */
+    main();
+  } catch (err) {
+    try {
+      const dir = stateDir();
+      writeLog(dir, path.join(dir, 'update.log'), `fatal: ${err && err.stack ? err.stack : err}`);
+    } catch {
+      /* nothing left to do */
+    }
   }
+  process.exitCode = 0;
 }
-process.exitCode = 0;
+
+module.exports = {
+  stateDir,
+  isSelfUpdateDisabled,
+  defaultRealpathSync,
+  hasNodeModulesSegment,
+  npmInvocation,
+  resolveGlobalNpmRoot,
+  compareGlobalPackageDir,
+  main,
+};

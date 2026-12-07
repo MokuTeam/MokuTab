@@ -47,6 +47,8 @@ for (const name of [
   'WORKATOMCP_BW_APPDATA',
   'MOKUTAB_DEFAULT_PROFILE',
   'WORKATOMCP_DEFAULT_PROFILE',
+  'MOKUTAB_SELF_UPDATE',
+  'WORKATOMCP_SELF_UPDATE',
 ]) {
   delete process.env[name];
 }
