@@ -38,7 +38,7 @@ On top of the core, **modules** add tool families for one product. Workato is th
 
 ## Core tools
 
-53 tools, always on. Full signatures are in [docs/TOOLS.md](docs/TOOLS.md#core).
+55 tools, always on. Full signatures are in [docs/TOOLS.md](docs/TOOLS.md#core).
 
 | Area                    | Tools                                                                                                                                                                   |
 | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -219,10 +219,10 @@ Call a tool. The bridge starts through native messaging on the first request; yo
 After an install or an upgrade, from a new MCP client session:
 
 1. `mokutab-bridge doctor` reports no failures, and the extension popup says the service is running.
-2. `chrome_bridge_info()` returns the bridge version and `tool_count`: 53 with Workato off, 154 with it on (53 core, 97 Workato, and the four old tool names kept until 3.0).
+2. `chrome_bridge_info()` returns the bridge version and `tool_count`: 55 with Workato off, 156 with it on (55 core, 97 Workato, and the four old tool names kept until 3.0).
 3. `chrome_lease_tab(url: "https://example.com")` returns a `lease`. `chrome_snapshot(lease: <it>)` lists the page's heading and its link, each with a `[uid=N]` marker. `chrome_release_tab(lease: <it>)` closes the tab.
 4. With Workato on and a signed-in Workato tab open: `workato_session_context()` names the workspace and environment, and `workato_pull_recipe(recipe_id: <any recipe>, view: "outline")` returns a positive `version_no`.
-5. Switch Workato off in the popup and start a new session: `tools/list` has 53 tools, and a `workato_*` call is refused with "Turn it on in the MokuTab popup (Modules)". Switch it back on if you use it.
+5. Switch Workato off in the popup and start a new session: `tools/list` has 55 tools, and a `workato_*` call is refused with "Turn it on in the MokuTab popup (Modules)". Switch it back on if you use it.
 
 ## Upgrade from WorkatoMCP 1.x
 

@@ -102,7 +102,7 @@ Schemas are read when a session starts:
 2. `chrome_reload_extension`, or reload the unpacked extension at `chrome://extensions/`
 3. Restart the MCP client (or re-add the server)
 
-`chrome_bridge_info` reports the `tool_count` and `schema_revision` the running build serves: 53 tools with Workato off, 154 with it on.
+`chrome_bridge_info` reports the `tool_count` and `schema_revision` the running build serves: 55 tools with Workato off, 156 with it on.
 
 ## Timeouts
 
