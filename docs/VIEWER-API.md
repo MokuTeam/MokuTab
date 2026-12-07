@@ -42,9 +42,9 @@ On every start, after the HTTP server begins listening, the bridge generates 32 
 | macOS   | `~/.mokutab/view-token`             |
 | Windows | `%USERPROFILE%\.mokutab\view-token` |
 
-If `MOKUTAB_DATA_DIR` is set, the token lives at `$MOKUTAB_DATA_DIR/view-token`.
+If `MOKUTAB_DATA_DIR` is set, the token lives at `$MOKUTAB_DATA_DIR/view-token`. Otherwise `<data dir>` is `~/.mokutab` (`%USERPROFILE%\.mokutab` on Windows) on every OS, or `~/.workatomcp` on a 1.x install that never moved.
 
-- Every `/view/*` request must present `Authorization: Bearer <token>`. Missing, malformed, or wrong tokens receive `401 Unauthorized` with the same response body (`{ "error": "unauthorized" }`). Tokens are compared with `crypto.timingSafeEqual`.
+- Every `/view/*` request must present `Authorization: Bearer <token>`. Missing, malformed, or wrong tokens receive `401 Unauthorized` with the same response body (`{ "error": "unauthorized" }`). Tokens are compared with `crypto.timingSafeEqual`. Because the bridge generates a new token on every start, a client should re-read the token file after a `401` and retry.
 - The token is never logged and never included in a URL, tool result, or error message.
 - Every `/view/*` route refuses any request carrying an `Origin` header (`403 Forbidden`) before authentication and CORS, on top of the bridge's `Host` header check (`127.0.0.1:<port>` or `localhost:<port>`). Only local non-browser clients (such as a local dashboard server or CLI) can call `/view/*`.
 
@@ -104,6 +104,10 @@ Query parameters (optional, exact match):
 
 Tabs belonging to MCP sessions that have closed or entered their close grace period are omitted.
 
+### Polling
+
+Polling `GET /view/tabs` roughly every 5 s while a viewer page is open is fine for v1: `/view/tabs` is answered from memory. A change counter for long-polling can be added later without breaking v1.
+
 ### Client examples
 
 ```bash
@@ -123,30 +127,44 @@ const res = await fetch('http://127.0.0.1:12306/view/tabs?pane=w1:p3', {
 const data = await res.json();
 ```
 
-## `WS /view/stream?profile=<p>&tab_id=<n>` (not built yet, phase 2)
+## `WS /view/stream?profile=<p>&tab_id=<n>[&max_width=<n>][&max_height=<n>][&quality=<n>]` (not built yet, phase 2)
 
-Planned for phase 2. Streams live screencast frames for a single tab and accepts input events while a person holds control.
+Planned for phase 2. Streams live screencast frames for a single tab and accepts input events while a person holds control. Any number of viewers may watch the same tab concurrently.
 
 Authentication and origin rules match `/view/tabs`: `Authorization: Bearer <token>` header is required, and any `Origin` header is refused before upgrade.
 
+Query parameters:
+
+- `profile` (required): Chrome profile name.
+- `tab_id` (required): Chrome tab ID.
+- `max_width` (optional, default `1280`): maximum frame width in pixels, passed to `Page.startScreencast`.
+- `max_height` (optional, default `800`): maximum frame height in pixels, passed to `Page.startScreencast`.
+- `quality` (optional, default `60`, range `1` to `100`): JPEG compression quality, passed to `Page.startScreencast`.
+
 ### Server to client messages (not built yet)
 
-- `{ "type": "frame", "data": "<base64 jpeg>", "width": 1280, "height": 800, "device_scale": 1, "ts": 1733591100000 }`
+- `{ "type": "frame", "data": "<base64 jpeg>", "width": 1280, "height": 800, "device_scale": 1, "viewport_width": 1280, "viewport_height": 800, "page_scale_factor": 1, "offset_top": 0, "ts": 1733591100000 }`
+  - `width` and `height` are the encoded JPEG image dimensions (which may be scaled down via `max_width` and `max_height`).
+  - `viewport_width` and `viewport_height` are the page viewport dimensions in CSS pixels (from the screencast metadata `deviceWidth` and `deviceHeight`), alongside `page_scale_factor` and `offset_top`.
 - `{ "type": "meta", "url": "https://example.com/", "title": "Example" }`
 - `{ "type": "control", "holder": "agent" | "person" }`
-- `{ "type": "error", "code": "no_tab" | "no_profile" | "not_painting" | "debugger_unavailable", "message": "..." }`
+- `{ "type": "error", "code": "no_tab" | "no_profile" | "not_painting" | "debugger_unavailable" | "held_by_other_viewer" | "tab_closed" | "profile_gone", "message": "..." }`
+  - `held_by_other_viewer`: returned if `take` is sent while another viewer already holds control; leaves current control unchanged.
+  - `tab_closed`: sent if the watched tab closes mid-stream, followed by closing the WebSocket.
+  - `profile_gone`: sent if the Chrome profile disconnects mid-stream, followed by closing the WebSocket.
 
 Frames will come from CDP `Page.startScreencast` through the extension's shared debugger session manager under its own owner tag, so agent tool calls continue working. Screencast stops when the WebSocket closes.
 
 ### Client to server messages (not built yet)
 
 - `{ "type": "ack", "ts": 1733591100000 }` (the server waits for frame acks before sending further frames)
-- `{ "type": "take" }`: request human takeover of the tab
+- `{ "type": "take" }`: request human takeover of the tab (returns `held_by_other_viewer` if another viewer already holds it)
 - `{ "type": "release" }`: hand control back to the agent
-- `{ "type": "mouse", ... }`: mouse input event, accepted only while `holder` is `"person"`
-- `{ "type": "wheel", ... }`: wheel input event, accepted only while `holder` is `"person"`
-- `{ "type": "key", ... }`: keyboard event, accepted only while `holder` is `"person"`
-- `{ "type": "text", "text": "..." }`: text input event, accepted only while `holder` is `"person"`
+- Input events mirror CDP (`Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`, `Input.insertText`), accepted only while `holder` is `"person"`. `x` and `y` are CSS pixels of the viewport (`viewport_width`, `viewport_height`), not the scaled JPEG `width` and `height`. `modifiers` is the CDP bit mask (`Alt = 1`, `Ctrl = 2`, `Meta = 4`, `Shift = 8`):
+  - `mouse`: `{ "type": "mouse", "event": "down" | "up" | "move", "x": 420, "y": 310, "button": "left" | "middle" | "right" | "none", "click_count": 1, "modifiers": 0 }`
+  - `wheel`: `{ "type": "wheel", "x": 420, "y": 310, "delta_x": 0, "delta_y": 120, "modifiers": 0 }`
+  - `key`: `{ "type": "key", "event": "down" | "up", "key": "Enter", "code": "Enter", "text"?: "\r", "key_code": 13, "modifiers": 0 }`
+  - `text`: `{ "type": "text", "text": "123456" }` (pastes a string such as a 2FA code via `Input.insertText`)
 
 ## Takeover (not built yet, phase 2)
 
