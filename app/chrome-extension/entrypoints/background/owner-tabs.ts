@@ -5,8 +5,9 @@
  * them, so tab hygiene and session close leave them alone. Only close(set), or
  * the user, closes them. The registry lives in chrome.storage.local of this
  * profile, so sets survive bridge restarts, agent restarts and extension
- * reloads. Tab ids change when Chrome restarts: nothing is re-attached, a tab
- * that no longer exists drops out of its set, and an empty set disappears.
+ * reloads, but every set is forgotten when the browser starts (tab ids start
+ * over, so nothing is re-attached). A tab that no longer exists drops out of
+ * its set, and an empty set disappears.
  *
  * Each tab in a set shows a banner (set name and note, plain text, in a shadow
  * root, with a Done button) and optionally an outline on elements matching a
@@ -58,14 +59,33 @@ function exclusive<T>(fn: () => Promise<T>): Promise<T> {
   return run;
 }
 
+/**
+ * A registry without a prototype: a set is named by whatever the agent passes,
+ * and `__proto__`, `constructor` or `toString` must be ordinary names, not
+ * Object.prototype members (writing a set's fields there would put `windowId`
+ * on every object of the worker).
+ */
+function newRegistry(): Registry {
+  return Object.create(null) as Registry;
+}
+
+/** The set stored under `name`, or undefined: own keys only. */
+function getSet(registry: Registry, name: string): OwnerSet | undefined {
+  return Object.hasOwn(registry, name) ? registry[name] : undefined;
+}
+
 async function readRegistry(): Promise<Registry> {
+  const registry = newRegistry();
   try {
     const stored = await chrome.storage.local.get(OWNER_TABS_KEY);
     const value = stored?.[OWNER_TABS_KEY];
-    return value && typeof value === 'object' ? (value as Registry) : {};
+    if (value && typeof value === 'object') {
+      for (const key of Object.keys(value)) registry[key] = (value as Registry)[key];
+    }
   } catch {
-    return {};
+    // An unreadable registry is an empty one.
   }
+  return registry;
 }
 
 async function writeRegistry(registry: Registry): Promise<void> {
@@ -358,10 +378,10 @@ export async function openOwnerTabs(
   const opened = await exclusive(async () => {
     const registry = await readRegistry();
     if (await prune(registry)) await writeRegistry(registry);
-    if (mode === 'add' && !registry[name]) {
+    if (mode === 'add' && !getSet(registry, name)) {
       throw new Error(`Unknown set "${name}": use action open to create it.`);
     }
-    const set: OwnerSet = registry[name] ?? { windowId: null, tabs: {} };
+    const set: OwnerSet = getSet(registry, name) ?? { windowId: null, tabs: {} };
 
     let windowId = set.windowId;
     if (windowId !== null) {
@@ -450,7 +470,7 @@ export async function noteOwnerTab(args: {
   const highlight = optionalText(args?.highlight, 'highlight');
   return exclusive(async () => {
     const registry = await readRegistry();
-    const entry = registry[name]?.tabs[String(tabId)];
+    const entry = getSet(registry, name)?.tabs[String(tabId)];
     if (!entry) throw new Error(`Tab ${tabId} is not in set "${name}".`);
     if (note !== undefined) {
       if (note === '') delete entry.note;
@@ -511,7 +531,7 @@ export async function closeOwnerSet(args: {
   const name = setName(args?.set);
   return exclusive(async () => {
     const registry = await readRegistry();
-    const set = registry[name];
+    const set = getSet(registry, name);
     if (!set) return { set: name, closed: [] };
     const closed: number[] = [];
     for (const key of Object.keys(set.tabs)) {
