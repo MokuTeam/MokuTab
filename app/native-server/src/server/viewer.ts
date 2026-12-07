@@ -79,13 +79,31 @@ function canonicalPath(filePath: string): string {
  * temporary files in the same directory.
  */
 export function isViewTokenFile(filePath: string, options?: DataDirOptions): boolean {
+  const tokenPath = viewTokenPath(options);
   const candidate = canonicalPath(filePath);
-  const tokenTarget = canonicalPath(viewTokenPath(options));
+  const tokenTarget = canonicalPath(tokenPath);
   if (candidate === tokenTarget) return true;
-  if (path.dirname(candidate) !== path.dirname(tokenTarget)) return false;
-  const base = path.basename(candidate);
-  const normalizedBase = process.platform === 'win32' ? base.toLowerCase() : base;
-  return normalizedBase === VIEW_TOKEN_FILENAME || /^\.view-token\..+\.tmp$/.test(normalizedBase);
+  if (path.dirname(candidate) === path.dirname(tokenTarget)) {
+    const base = path.basename(candidate);
+    const normalizedBase = process.platform === 'win32' ? base.toLowerCase() : base;
+    if (normalizedBase === VIEW_TOKEN_FILENAME || /^\.view-token\..+\.tmp$/.test(normalizedBase)) {
+      return true;
+    }
+  }
+  try {
+    const candStat = fs.statSync(path.resolve(filePath), { bigint: true });
+    const tokenStat = fs.statSync(tokenPath, { bigint: true });
+    if (
+      candStat.dev === tokenStat.dev &&
+      candStat.ino === tokenStat.ino &&
+      candStat.ino !== BigInt(0)
+    ) {
+      return true;
+    }
+  } catch {
+    // Missing file or unstatable path: fall back to the path checks above.
+  }
+  return false;
 }
 
 /**
@@ -196,7 +214,9 @@ interface LiveTabInfo {
   title: string | null;
 }
 
-type ProfileTabsResult = { answered: true; tabs: Map<number, LiveTabInfo> } | { answered: false };
+type ProfileTabsResult =
+  | { answered: true; fetchedAt: number; tabs: Map<number, LiveTabInfo> }
+  | { answered: false };
 
 interface ProfileCacheSlot {
   inflight?: { serial: number | null; promise: Promise<ProfileTabsResult> };
@@ -223,6 +243,7 @@ async function fetchProfileTabs(
   profile: string,
   registry: ProfileRegistry,
   timeoutMs: number,
+  fetchedAt: number,
 ): Promise<ProfileTabsResult> {
   let timer: NodeJS.Timeout | undefined;
   try {
@@ -255,7 +276,7 @@ async function fetchProfileTabs(
         });
       }
     }
-    return { answered: true, tabs: map };
+    return { answered: true, fetchedAt, tabs: map };
   } catch {
     return { answered: false };
   } finally {
@@ -287,7 +308,7 @@ async function getProfileTabsCached(
   if (slot.inflight && slot.inflight.serial === serial) {
     return slot.inflight.promise;
   }
-  const promise = fetchProfileTabs(profile, registry, options.timeoutMs).then((result) => {
+  const promise = fetchProfileTabs(profile, registry, options.timeoutMs, ts).then((result) => {
     if (slot!.inflight?.promise === promise) {
       slot!.inflight = undefined;
     }
@@ -397,11 +418,15 @@ export async function collectViewerTabs(
 
     if (profileRes?.answered) {
       const live = profileRes.tabs.get(entry.tabId);
-      // An answering profile that no longer lists this tab proves the tab closed.
-      if (!live) continue;
-      windowId = live.windowId ?? entry.windowId;
-      url = live.url;
-      title = live.title;
+      if (live) {
+        windowId = live.windowId ?? entry.windowId;
+        url = live.url;
+        title = live.title;
+      } else if (entry.createdAt < profileRes.fetchedAt) {
+        // An answering profile that no longer lists a pre-query tab proves the tab closed.
+        // Entries created at or after fetchedAt may simply be newer than the cached snapshot.
+        continue;
+      }
     }
 
     const sinceIso = new Date(entry.createdAt).toISOString();

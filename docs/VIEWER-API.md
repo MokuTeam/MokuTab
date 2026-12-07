@@ -45,7 +45,7 @@ On every start, after the HTTP server begins listening, the bridge generates 32 
 If `MOKUTAB_DATA_DIR` is set, the token lives at `$MOKUTAB_DATA_DIR/view-token`. Otherwise `<data dir>` is `~/.mokutab` (`%USERPROFILE%\.mokutab` on Windows) on every OS, or `~/.workatomcp` on a 1.x install that never moved.
 
 - Every `/view/*` request must present `Authorization: Bearer <token>`. Missing, malformed, or wrong tokens receive `401 Unauthorized` with the same response body (`{ "error": "unauthorized" }`). Tokens are compared with `crypto.timingSafeEqual`. Because the bridge generates a new token on every start, a client should re-read the token file after a `401` and retry.
-- If the bridge fails to write `view-token` on start, it removes any stale `view-token` left by an earlier run and logs one line to stderr without the token. No file means the bridge could not write it, and every `/view/*` request returns `401`.
+- If the bridge fails to write `view-token` on start, when it can, the bridge removes a stale `view-token` it could not replace (a read-only data dir keeps the old one) and logs one line to stderr without the token; every `/view/*` request returns `401`.
 - The token is never logged and never included in a URL, tool result, or error message. `/file` refuses requests targeting `view-token` or its temporary write files.
 - Every `/view/*` route refuses any request carrying an `Origin` header (`403 Forbidden`) before authentication and CORS, on top of the bridge's `Host` header check (`127.0.0.1:<port>` or `localhost:<port>`). Only local non-browser clients (such as a local dashboard server or CLI) can call `/view/*`.
 - `/view/*` requests do not count as bridge MCP activity, so viewer polling does not block idle bridge updates.
@@ -102,7 +102,7 @@ Query parameters (optional, exact match):
   - `window_id`: Chrome window ID, or `null` if unavailable.
   - `url`, `title`: live URL and title from the connected profile, or `null` if unavailable.
   - `kind`: `"lease"` (created by `chrome_lease_tab`) or `"opened"` (tracked from `opened_tab_ids`).
-  - `since`: ISO 8601 timestamp when the lease or tracked tab entry was created.
+  - `since`: ISO 8601 timestamp when the lease or tracked tab entry was created; restarts when a reconnecting session reclaims the lease or tab (never earlier than `mcp_session_started`).
   - `holder`: `{ "kind": "agent" | "person", "since": "<ISO 8601>" }`. In phase 1 `holder.kind` is always `"agent"` and `holder.since` matches `since`.
 
 Tabs belonging to MCP sessions that have closed or entered their close grace period are omitted. When a connected profile answers, any leased or opened tab missing from its live tab list is omitted as gone; only a profile that is disconnected or does not answer within 3 s keeps its tabs with `url: null` and `title: null`.

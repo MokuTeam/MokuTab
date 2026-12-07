@@ -356,19 +356,27 @@ describe('Viewer API phase 1', () => {
     }
   });
 
-  test('/file refuses view-token, a symlink to it, and its temp files, while serving normal files', async () => {
+  test('/file refuses view-token, a symlink or hard link to it, and its temp files, while serving normal files', async () => {
     const tmpFile = path.join(tmpDataDir, '.view-token.9999.abcdef123456.tmp');
     const linkFile = path.join(os.tmpdir(), `mokutab-token-link-${process.pid}`);
+    const hardLinkFile = path.join(tmpDataDir, `token-hardlink-${process.pid}`);
     const okFile = path.join(tmpDataDir, 'note.txt');
     fs.writeFileSync(tmpFile, 'temp-secret');
     fs.writeFileSync(okFile, 'plain-note');
     let symlinkCreated = false;
+    let hardLinkCreated = false;
     try {
       try {
         fs.symlinkSync(tokenFile, linkFile);
         symlinkCreated = true;
       } catch {
         // Symlink creation may require privilege on Windows.
+      }
+      try {
+        fs.linkSync(tokenFile, hardLinkFile);
+        hardLinkCreated = true;
+      } catch {
+        // Hard link creation may be unsupported on some filesystems.
       }
 
       const tokenRead = await supertest(srv.getInstance().server)
@@ -392,6 +400,16 @@ describe('Viewer API phase 1', () => {
         expect(linkRead.text).not.toContain(activeToken);
       }
 
+      expect(hardLinkCreated).toBe(true);
+      if (hardLinkCreated) {
+        expect(isViewTokenFile(hardLinkFile)).toBe(true);
+        const hardLinkRead = await supertest(srv.getInstance().server)
+          .get('/file')
+          .query({ path: hardLinkFile })
+          .expect(403);
+        expect(hardLinkRead.text).not.toContain(activeToken);
+      }
+
       const okRead = await supertest(srv.getInstance().server)
         .get('/file')
         .query({ path: okFile })
@@ -401,6 +419,7 @@ describe('Viewer API phase 1', () => {
       fs.rmSync(tmpFile, { force: true });
       fs.rmSync(okFile, { force: true });
       if (symlinkCreated) fs.rmSync(linkFile, { force: true });
+      if (hardLinkCreated) fs.rmSync(hardLinkFile, { force: true });
     }
   });
 
@@ -906,12 +925,13 @@ describe('Viewer API phase 1', () => {
         params: { name: 'chrome_lease_tab', arguments: { profile: 'slow' } },
       }).expect(200);
 
-      // Add a tracked tab in work that is missing from work's live get_windows_and_tabs response.
+      // Add a pre-query tracked tab in work that is missing from work's live get_windows_and_tabs response.
       const owner = bridgeLeases.findByTab('work', 10)!.owner;
-      bridgeTrackedTabs.track('work', 999, owner, Date.now(), {
+      const olderThanQuery = Date.now() - 1000;
+      bridgeTrackedTabs.track('work', 999, owner, olderThanQuery, {
         pane: 'w1:p6',
         session: null,
-        mcp_session_started: Date.now(),
+        mcp_session_started: olderThanQuery,
       });
 
       const res = await supertest(srv.getInstance().server)
@@ -1012,6 +1032,96 @@ describe('Viewer API phase 1', () => {
         .expect(200);
       expect(resC.body.tabs).toHaveLength(1);
       expect(queryCount).toBe(1);
+    } finally {
+      connectedSpy.mockRestore();
+      activeSpy.mockRestore();
+      sendSpy.mockRestore();
+    }
+  });
+
+  test('tabs leased or opened within the 2 s cache window after the cached snapshot are kept with null url and title', async () => {
+    let queryCount = 0;
+    let nextTabId = 50;
+    const connectedSpy = jest
+      .spyOn(profileRegistry, 'getConnectedProfiles')
+      .mockReturnValue(['work']);
+    const activeSpy = jest.spyOn(profileRegistry, 'getActiveProfile').mockReturnValue('work');
+    const sendSpy = jest
+      .spyOn(profileRegistry, 'sendRequest')
+      .mockImplementation(async (_profile: string, payload: any, type: string) => {
+        if (type === NativeMessageType.AGENT_TAB_OPEN) {
+          const tabId = nextTabId++;
+          return { status: 'success', data: { tabId, windowId: 5 } };
+        }
+        if (type === NativeMessageType.CALL_TOOL && payload?.name === 'get_windows_and_tabs') {
+          queryCount += 1;
+          return {
+            status: 'success',
+            data: {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    windows: [
+                      {
+                        windowId: 5,
+                        tabs: [{ tabId: 50, url: 'https://first.example', title: 'First' }],
+                      },
+                    ],
+                  }),
+                },
+              ],
+            },
+          };
+        }
+        return { status: 'success', data: { content: [{ type: 'text', text: '{}' }] } };
+      });
+
+    try {
+      const sess = await initMcpSession(srv, { 'X-MokuTab-Agent-Pane': 'w1:p8' });
+      await mcpPost(srv, sess, {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'chrome_lease_tab', arguments: { profile: 'work' } },
+      }).expect(200);
+
+      // Populate the 2 s cache with tab 50.
+      const first = await supertest(srv.getInstance().server)
+        .get('/view/tabs')
+        .set('Authorization', `Bearer ${activeToken}`)
+        .expect(200);
+      expect(first.body.tabs.map((t: any) => t.tab_id)).toEqual([50]);
+      expect(queryCount).toBe(1);
+
+      // Ensure the second lease timestamp is strictly newer than the cached fetchedAt.
+      await new Promise((r) => setTimeout(r, 15));
+
+      // Lease tab 51 while the 2 s cache for work is still warm.
+      await mcpPost(srv, sess, {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'chrome_lease_tab', arguments: { profile: 'work' } },
+      }).expect(200);
+
+      const second = await supertest(srv.getInstance().server)
+        .get('/view/tabs')
+        .set('Authorization', `Bearer ${activeToken}`)
+        .expect(200);
+      expect(queryCount).toBe(1);
+      expect(
+        second.body.tabs.map((t: any) => t.tab_id).sort((a: number, b: number) => a - b),
+      ).toEqual([50, 51]);
+      const freshTab = second.body.tabs.find((t: any) => t.tab_id === 51);
+      expect(freshTab).toMatchObject({
+        profile: 'work',
+        tab_id: 51,
+        window_id: 5,
+        url: null,
+        title: null,
+        kind: 'lease',
+      });
     } finally {
       connectedSpy.mockRestore();
       activeSpy.mockRestore();
