@@ -1054,14 +1054,24 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
 
       // Runs across every connected profile, so it bypasses profile routing.
       if (isReloadExtensionTool(name)) {
+        // A locked session reloads its own profile only: naming another is
+        // refused, and without a name the reload does not fan out.
+        const reloadNamed =
+          typeof args?.profile === 'string' && args.profile.trim() !== ''
+            ? args.profile.trim()
+            : null;
+        const reloadLocked = lockRefusal(reloadNamed);
+        if (reloadLocked) return routeError(reloadLocked);
         return handleReloadExtensionCall(args, {
           connectedProfiles: () => {
             const allowed = allowedProfiles();
             const connected = profileRegistry.getConnectedProfiles();
-            return allowed ? connected.filter((p) => allowed.includes(p)) : connected;
+            const listed = allowed ? connected.filter((p) => allowed.includes(p)) : connected;
+            return session?.locked ? listed.filter((p) => p === session!.profile) : listed;
           },
           connectionSerial: (profile) => profileRegistry.getConnectionSerial(profile),
           defaultProfile: () => {
+            if (session?.locked) return session.profile;
             const active = profileRegistry.getActiveProfile();
             const allowed = allowedProfiles();
             return active && allowed && !allowed.includes(active) ? null : active;
