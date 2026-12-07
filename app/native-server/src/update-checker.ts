@@ -22,6 +22,7 @@ import path from 'path';
 import { readEnv } from './env';
 
 export const UPDATE_STATE_DIR_ENV = 'MOKUTAB_UPDATE_STATE_DIR';
+export const SELF_UPDATE_ENV = 'MOKUTAB_SELF_UPDATE';
 
 const LOG_PREFIX = '[UpdateChecker]';
 const PACKAGE_NAME = '@mokuhub/mokutab-bridge';
@@ -120,9 +121,37 @@ function deleteFlag(): void {
   }
 }
 
-function readOwnVersion(): string | null {
+/** True when MOKUTAB_SELF_UPDATE=0 (or its 1.x fallback) disables self-update. */
+export function isSelfUpdateDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return readEnv(SELF_UPDATE_ENV, env)?.trim() === '0';
+}
+
+/**
+ * Cheap start-time check: true when the resolved package directory sits under
+ * a `node_modules` directory (repo checkouts and symlinked `npm link` targets
+ * resolve outside `node_modules` and return false).
+ */
+export function isInsideNodeModules(
+  packageDir: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  let candidate = packageDir;
+  if (platform === process.platform) {
+    try {
+      candidate = fs.realpathSync(packageDir);
+    } catch {
+      /* synthetic or missing path: inspect as given */
+    }
+  }
+  const segments = candidate.split(/[\\/]+/);
+  return segments.some((segment) =>
+    platform === 'win32' ? segment.toLowerCase() === 'node_modules' : segment === 'node_modules',
+  );
+}
+
+function readOwnVersion(packageDir: string = path.resolve(__dirname, '..')): string | null {
   try {
-    const raw = fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8');
+    const raw = fs.readFileSync(path.join(packageDir, 'package.json'), 'utf8');
     const version = JSON.parse(raw)?.version;
     return parseVersion(version) ? version : null;
   } catch {
@@ -254,18 +283,45 @@ export function createIdleRestartPoller(
   };
 }
 
+export interface StartUpdateCheckerOptions {
+  packageDir?: string;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  now?: () => number;
+  startedAt?: number;
+  getLastActivityAt?: () => number;
+}
+
 /**
  * Start the background version check and the idle-restart watcher.
  * requestRestart must shut the host down cleanly and exit(0); the extension's
  * reconnect logic respawns it through the wrapper, which applies the update.
  */
-export function startUpdateChecker(requestRestart: () => void): void {
-  const currentVersion = readOwnVersion();
+export function startUpdateChecker(
+  requestRestart: () => void,
+  opts: StartUpdateCheckerOptions = {},
+): void {
+  if (isSelfUpdateDisabled(opts.env)) {
+    console.error(`${LOG_PREFIX} self-update disabled by ${SELF_UPDATE_ENV}=0`);
+    return;
+  }
+  const packageDir = opts.packageDir ?? path.resolve(__dirname, '..');
+  if (!isInsideNodeModules(packageDir, opts.platform)) {
+    console.error(
+      `${LOG_PREFIX} running outside node_modules (${packageDir}); self-update disabled`,
+    );
+    return;
+  }
+  const currentVersion = readOwnVersion(packageDir);
   if (!currentVersion) {
     console.error(`${LOG_PREFIX} could not read own version; self-update disabled`);
     return;
   }
-  const poll = createIdleRestartPoller(currentVersion, requestRestart);
+  const poll = createIdleRestartPoller(currentVersion, requestRestart, {
+    now: opts.now,
+    startedAt: opts.startedAt,
+    getLastActivityAt: opts.getLastActivityAt,
+  });
   setTimeout(() => void checkOnce(currentVersion), INITIAL_CHECK_DELAY_MS).unref();
   setInterval(() => void checkOnce(currentVersion), CHECK_INTERVAL_MS).unref();
   setInterval(poll, IDLE_POLL_INTERVAL_MS).unref();

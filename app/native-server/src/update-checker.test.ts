@@ -6,9 +6,12 @@ import {
   RESTART_EXIT_DEADLINE_MS,
   createIdleRestartPoller,
   createRestartHandler,
+  isInsideNodeModules,
   isNewerSameMajor,
+  isSelfUpdateDisabled,
   parseVersion,
   readFlag,
+  startUpdateChecker,
   writeFlag,
   updateFlagPath,
   updateStateDir,
@@ -205,5 +208,169 @@ describe('createIdleRestartPoller', () => {
 
     expect(requestRestart).toHaveBeenCalledTimes(1);
     expect(errorSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('self-update install guards', () => {
+  let tempDir: string;
+  let stateDir: string;
+  const origFetch = global.fetch;
+
+  beforeEach(() => {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mokutab-guard-test-'));
+    stateDir = path.join(tempDir, 'state');
+    fs.mkdirSync(stateDir, { recursive: true });
+    process.env.MOKUTAB_UPDATE_STATE_DIR = stateDir;
+  });
+
+  afterEach(() => {
+    jest.clearAllTimers();
+    jest.useRealTimers();
+    global.fetch = origFetch;
+    delete process.env.MOKUTAB_UPDATE_STATE_DIR;
+    delete process.env.MOKUTAB_SELF_UPDATE;
+    delete process.env.WORKATOMCP_SELF_UPDATE;
+    fs.rmSync(tempDir, { recursive: true, force: true });
+    jest.restoreAllMocks();
+  });
+
+  describe('isInsideNodeModules', () => {
+    it('accepts Unix and mixed-case Windows node_modules paths', () => {
+      expect(
+        isInsideNodeModules('/usr/local/lib/node_modules/@mokuhub/mokutab-bridge', 'linux'),
+      ).toBe(true);
+      expect(
+        isInsideNodeModules(
+          'C:\\Users\\user\\AppData\\Roaming\\npm\\Node_Modules\\@mokuhub\\mokutab-bridge',
+          'win32',
+        ),
+      ).toBe(true);
+    });
+
+    it('rejects repo checkouts and paths with node_modules only as a substring', () => {
+      expect(isInsideNodeModules('/home/user/work/MokuTab/app/native-server', 'linux')).toBe(false);
+      expect(
+        isInsideNodeModules('/tmp/my_node_modules_backup/@mokuhub/mokutab-bridge', 'linux'),
+      ).toBe(false);
+    });
+
+    it('rejects a symlink inside node_modules that points to a repo checkout', () => {
+      const repoDir = path.join(tempDir, 'repo', 'app', 'native-server');
+      const scopeDir = path.join(tempDir, 'global', 'node_modules', '@mokuhub');
+      const linkDir = path.join(scopeDir, 'mokutab-bridge');
+      fs.mkdirSync(repoDir, { recursive: true });
+      fs.mkdirSync(scopeDir, { recursive: true });
+      fs.symlinkSync(repoDir, linkDir, 'dir');
+
+      expect(isInsideNodeModules(linkDir)).toBe(false);
+    });
+  });
+
+  describe('isSelfUpdateDisabled', () => {
+    it('honors MOKUTAB_SELF_UPDATE=0, whitespace, and the 1.x fallback', () => {
+      expect(isSelfUpdateDisabled({ MOKUTAB_SELF_UPDATE: '0' })).toBe(true);
+      expect(isSelfUpdateDisabled({ MOKUTAB_SELF_UPDATE: ' 0 ' })).toBe(true);
+      expect(isSelfUpdateDisabled({ WORKATOMCP_SELF_UPDATE: '0' })).toBe(true);
+      expect(isSelfUpdateDisabled({ MOKUTAB_SELF_UPDATE: '1', WORKATOMCP_SELF_UPDATE: '0' })).toBe(
+        false,
+      );
+      expect(isSelfUpdateDisabled({})).toBe(false);
+    });
+  });
+
+  describe('startUpdateChecker', () => {
+    it('never fetches, writes a flag, or restarts from a repo layout', async () => {
+      const repoPkgDir = path.join(tempDir, 'repo', 'app', 'native-server');
+      fs.mkdirSync(repoPkgDir, { recursive: true });
+      fs.writeFileSync(path.join(repoPkgDir, 'package.json'), JSON.stringify({ version: '2.7.0' }));
+      writeFlag({ version: '2.7.1', detected_at: '2026-12-06T00:00:00.000Z' });
+
+      jest.useFakeTimers();
+      const fetchMock = jest.fn();
+      global.fetch = fetchMock as unknown as typeof fetch;
+      const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      const requestRestart = jest.fn();
+
+      startUpdateChecker(requestRestart, {
+        packageDir: repoPkgDir,
+        startedAt: 0,
+        getLastActivityAt: () => 0,
+        now: () => 20 * 60_000,
+      });
+
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      expect(errorSpy.mock.calls[0]?.[0]).toContain('outside node_modules');
+
+      await jest.advanceTimersByTimeAsync(20 * 60_000);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(requestRestart).not.toHaveBeenCalled();
+      expect(readFlag()?.version).toBe('2.7.1');
+    });
+
+    it('never fetches, writes a flag, or restarts when MOKUTAB_SELF_UPDATE=0', async () => {
+      const globalPkgDir = path.join(tempDir, 'node_modules', '@mokuhub', 'mokutab-bridge');
+      fs.mkdirSync(globalPkgDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(globalPkgDir, 'package.json'),
+        JSON.stringify({ version: '2.7.0' }),
+      );
+      writeFlag({ version: '2.7.1', detected_at: '2026-12-06T00:00:00.000Z' });
+
+      jest.useFakeTimers();
+      const fetchMock = jest.fn();
+      global.fetch = fetchMock as unknown as typeof fetch;
+      const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      const requestRestart = jest.fn();
+
+      startUpdateChecker(requestRestart, {
+        packageDir: globalPkgDir,
+        env: { MOKUTAB_SELF_UPDATE: '0' },
+        startedAt: 0,
+        getLastActivityAt: () => 0,
+        now: () => 20 * 60_000,
+      });
+
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      expect(errorSpy.mock.calls[0]?.[0]).toContain('MOKUTAB_SELF_UPDATE=0');
+
+      await jest.advanceTimersByTimeAsync(20 * 60_000);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(requestRestart).not.toHaveBeenCalled();
+      expect(readFlag()?.version).toBe('2.7.1');
+    });
+
+    it('still detects updates and triggers idle restart inside node_modules', async () => {
+      const globalPkgDir = path.join(tempDir, 'node_modules', '@mokuhub', 'mokutab-bridge');
+      fs.mkdirSync(globalPkgDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(globalPkgDir, 'package.json'),
+        JSON.stringify({ version: '2.7.0' }),
+      );
+
+      jest.useFakeTimers();
+      const fetchMock = jest.fn(async () => ({
+        ok: true,
+        json: async () => ({ version: '2.7.1' }),
+      }));
+      global.fetch = fetchMock as unknown as typeof fetch;
+      const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      const requestRestart = jest.fn();
+
+      startUpdateChecker(requestRestart, {
+        packageDir: globalPkgDir,
+        env: {},
+        startedAt: 0,
+        getLastActivityAt: () => 0,
+        now: () => 20 * 60_000,
+      });
+
+      await jest.advanceTimersByTimeAsync(35_000);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(readFlag()?.version).toBe('2.7.1');
+
+      await jest.advanceTimersByTimeAsync(60_000);
+      expect(requestRestart).toHaveBeenCalledTimes(1);
+      expect(errorSpy).toHaveBeenCalled();
+    });
   });
 });

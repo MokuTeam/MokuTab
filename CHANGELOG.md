@@ -4,6 +4,12 @@ All notable changes to MokuTab, called WorkatoMCP before 2.0. Versions refer to 
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions. Dates are the commit dates of the corresponding release.
 
+## Unreleased
+
+### Fixed
+
+- **Self-update only runs from the global npm install** ([#46](https://github.com/MokuTeam/MokuTab/issues/46)). A bridge running from a repo checkout, a local `node_modules` install or a linked package previously flagged updates and ran `npm install -g` on restart, replacing the registered native host with the global package. `update-checker.ts` now skips detection when the resolved package directory is outside `node_modules`, `apply-update.cjs` only installs when the resolved package directory matches `<npm root -g>/@mokuhub/mokutab-bridge` (skipping without touching the flag otherwise, or on any verification error), and `MOKUTAB_SELF_UPDATE=0` turns both halves off.
+
 ## bridge 2.7.1 · shared 2.7.1 (2026-12-07)
 
 ### Changed
