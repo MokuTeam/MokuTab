@@ -4,6 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import {
   REGISTER_COMMAND,
+  VIEWER_REGISTER_COMMAND,
   claudeConfigPath,
   claudeRegistrationCheck,
   dataDirCheck,
@@ -11,6 +12,7 @@ import {
   manifestTargetIssues,
   oldPackageCheck,
   readDataDirState,
+  viewerIdentityCheck,
   type DataDirState,
 } from './migration-checks';
 
@@ -257,5 +259,59 @@ describe('the data dir', () => {
     const read = readDataDirState(tmp, {});
     expect(read).toMatchObject({ override: null, currentExists: false, legacyExists: true });
     expect(readDataDirState(tmp, { WORKATOMCP_DATA_DIR: tmp }).override).toBe(path.resolve(tmp));
+  });
+});
+
+describe('viewer agent identity check', () => {
+  const file = '/home/me/.claude.json';
+  const bridge = { type: 'http', url: 'http://127.0.0.1:12306/mcp' };
+  const check = (config: unknown) => viewerIdentityCheck(JSON.stringify(config), file);
+
+  test('notes a mokutab HTTP registration without X-MokuTab-Agent-Pane, without failing doctor', () => {
+    const outcome = check({ mcpServers: { mokutab: bridge } });
+    expect(outcome.check.status).toBe('ok');
+    expect(outcome.check.message).toMatch(/has no X-MokuTab-Agent-Pane header/);
+    expect((outcome.check.details as any).register).toBe(VIEWER_REGISTER_COMMAND);
+    expect(VIEWER_REGISTER_COMMAND).toContain("'X-MokuTab-Agent-Pane: ${MY_PANE_ID:-}'");
+    expect(outcome.nextSteps).toEqual([]);
+  });
+
+  test('reports ok when X-MokuTab-Agent-Pane is configured (case-insensitive header key)', () => {
+    const outcome = check({
+      mcpServers: {
+        mokutab: { ...bridge, headers: { 'x-mokutab-agent-pane': '${MY_PANE_ID:-}' } },
+      },
+    });
+    expect(outcome.check.status).toBe('ok');
+    expect(outcome.check.message).toMatch(/sends X-MokuTab-Agent-Pane/);
+    expect(outcome.nextSteps).toEqual([]);
+  });
+
+  test('checks stdio mokutab entries for MOKUTAB_AGENT_PANE env', () => {
+    const missing = check({ mcpServers: { mokutab: { command: 'mokutab-stdio', args: [] } } });
+    expect(missing.check.status).toBe('ok');
+    expect(missing.check.message).toMatch(/has no X-MokuTab-Agent-Pane header/);
+
+    const present = check({
+      mcpServers: {
+        mokutab: { command: 'mokutab-stdio', env: { MOKUTAB_AGENT_PANE: 'w1:p3' } },
+      },
+    });
+    expect(present.check.status).toBe('ok');
+    expect(present.check.message).toMatch(/sends X-MokuTab-Agent-Pane/);
+  });
+
+  test('missing config, invalid JSON, or absent mokutab key stays ok and never echoes values', () => {
+    expect(viewerIdentityCheck(null, file).check.status).toBe('ok');
+    expect(viewerIdentityCheck('{ nope', file).check.status).toBe('ok');
+    expect(check({ mcpServers: { other: bridge } }).check.status).toBe('ok');
+
+    const secret = 'pane-secret-12345';
+    const outcome = check({
+      mcpServers: {
+        mokutab: { ...bridge, headers: { 'X-MokuTab-Agent-Pane': secret, Authorization: secret } },
+      },
+    });
+    expect(JSON.stringify(outcome)).not.toContain(secret);
   });
 });

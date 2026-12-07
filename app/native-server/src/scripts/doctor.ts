@@ -35,6 +35,7 @@ import {
   manifestTargetIssues,
   oldPackageCheck,
   readDataDirState,
+  viewerIdentityCheck,
 } from './migration-checks';
 
 const EXPECTED_PORT = 12306;
@@ -1090,9 +1091,10 @@ export async function collectDoctorReport(options: DoctorOptions): Promise<Docto
 
   // Check 9: what a 1.x (WorkatoMCP) install left behind. Read-only.
   const claudeConfig = claudeConfigPath();
+  const claudeConfigText = readTextOrNull(claudeConfig);
   for (const outcome of [
     oldPackageCheck(globalModuleRoots(rootDir)),
-    claudeRegistrationCheck(readTextOrNull(claudeConfig), claudeConfig),
+    claudeRegistrationCheck(claudeConfigText, claudeConfig),
     dataDirCheck(readDataDirState(os.homedir(), process.env, readDataDirMoveFailure())),
   ]) {
     checks.push(outcome.check);
@@ -1104,6 +1106,11 @@ export async function collectDoctorReport(options: DoctorOptions): Promise<Docto
   const allowlist = agentProfilesCheck();
   checks.push(allowlist.check);
   nextSteps.push(...allowlist.nextSteps);
+
+  // Check 11: optional viewer identity headers on Claude Code's mokutab entry.
+  const viewerIdentity = viewerIdentityCheck(claudeConfigText, claudeConfig);
+  checks.push(viewerIdentity.check);
+  nextSteps.push(...viewerIdentity.nextSteps);
 
   // Compute summary
   const summary = computeSummary(checks);

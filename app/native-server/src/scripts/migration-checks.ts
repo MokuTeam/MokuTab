@@ -23,6 +23,10 @@ export const OLD_REGISTRATION_KEY = 'workato';
 export const REGISTRATION_KEY = 'mokutab';
 const BRIDGE_URL = 'http://127.0.0.1:12306/mcp';
 export const REGISTER_COMMAND = `claude mcp add --transport http -s user ${REGISTRATION_KEY} ${BRIDGE_URL}`;
+export const VIEWER_REGISTER_COMMAND =
+  `claude mcp add --transport http -s user ${REGISTRATION_KEY} ${BRIDGE_URL} ` +
+  "--header 'X-MokuTab-Agent-Pane: ${MY_PANE_ID:-}' " +
+  "--header 'X-MokuTab-Agent-Session: ${MY_SESSION_ID:-}'";
 
 export interface CheckOutcome {
   check: DoctorCheckResult;
@@ -249,6 +253,110 @@ export function claudeRegistrationCheck(configText: string | null, file: string)
       details: { registrations, fix: [...steps, 'then restart the Claude Code sessions'] },
     },
     nextSteps: steps,
+  };
+}
+
+function hasPaneIdentity(entry: unknown): boolean {
+  if (!entry || typeof entry !== 'object') return false;
+  const record = entry as Record<string, unknown>;
+  if (record.headers && typeof record.headers === 'object' && !Array.isArray(record.headers)) {
+    for (const [key, value] of Object.entries(record.headers as Record<string, unknown>)) {
+      if (
+        key.toLowerCase() === 'x-mokutab-agent-pane' &&
+        typeof value === 'string' &&
+        value.trim() !== ''
+      ) {
+        return true;
+      }
+    }
+  }
+  if (
+    typeof record.command === 'string' &&
+    record.env &&
+    typeof record.env === 'object' &&
+    !Array.isArray(record.env)
+  ) {
+    const paneEnv = (record.env as Record<string, unknown>).MOKUTAB_AGENT_PANE;
+    if (typeof paneEnv === 'string' && paneEnv.trim() !== '') return true;
+  }
+  return false;
+}
+
+/**
+ * Note whether a Claude Code `mokutab` registration omits X-MokuTab-Agent-Pane.
+ * Informational only (status is always `ok`): never fails doctor and never
+ * echoes header or env values.
+ */
+export function viewerIdentityCheck(configText: string | null, file: string): CheckOutcome {
+  const base = { id: 'viewer.agent_identity', title: 'Viewer agent identity' };
+  if (configText === null) {
+    return {
+      check: { ...base, status: 'ok', message: `no Claude Code config at ${file}` },
+      nextSteps: [],
+    };
+  }
+  let config: unknown;
+  try {
+    config = JSON.parse(configText);
+  } catch {
+    return {
+      check: { ...base, status: 'ok', message: `${file} is not valid JSON; not checked` },
+      nextSteps: [],
+    };
+  }
+  const current: Array<Registration & { entry: unknown }> = [];
+  const scan = (servers: unknown, scope: Registration['scope'], project?: string) => {
+    if (!servers || typeof servers !== 'object') return;
+    const entry = (servers as Record<string, unknown>)[REGISTRATION_KEY];
+    if (pointsAtBridge(entry)) {
+      current.push({ key: REGISTRATION_KEY, scope, ...(project ? { project } : {}), entry });
+    }
+  };
+  const cfg = config as Record<string, any>;
+  scan(cfg?.mcpServers, 'user');
+  if (cfg?.projects && typeof cfg.projects === 'object') {
+    for (const [project, settings] of Object.entries(cfg.projects as Record<string, any>)) {
+      scan(settings?.mcpServers, 'local', project);
+    }
+  }
+  if (current.length === 0) {
+    return {
+      check: {
+        ...base,
+        status: 'ok',
+        message: `no Claude Code "${REGISTRATION_KEY}" registration found`,
+      },
+      nextSteps: [],
+    };
+  }
+  const missing = current.filter((item) => !hasPaneIdentity(item.entry));
+  if (missing.length > 0) {
+    return {
+      check: {
+        ...base,
+        status: 'ok',
+        message:
+          `note: Claude Code "${REGISTRATION_KEY}" registration (${missing.map(scopeLabel).join(', ')}) ` +
+          'has no X-MokuTab-Agent-Pane header; viewer tabs will show pane: null ' +
+          '(optional, see docs/VIEWER-API.md)',
+        details: {
+          missing: missing.map(scopeLabel),
+          register: VIEWER_REGISTER_COMMAND,
+        },
+      },
+      nextSteps: [],
+    };
+  }
+  return {
+    check: {
+      ...base,
+      status: 'ok',
+      message:
+        `Claude Code "${REGISTRATION_KEY}" registration (${current.map(scopeLabel).join(', ')}) ` +
+        'sends X-MokuTab-Agent-Pane',
+      details: { registrations: current.map(scopeLabel) },
+    },
+    nextSteps: [],
   };
 }
 

@@ -176,4 +176,69 @@ describe('stdio proxy upstream session lifecycle', () => {
       expect(lastSessionProfile()).toBe('bot');
     });
   });
+
+  describe('agent identity headers from env', () => {
+    const lastTransportOptions = () =>
+      ((StreamableHTTPClientTransport as unknown as jest.Mock).mock.calls.at(-1) as any[])[1];
+
+    test('forwards MOKUTAB_AGENT_PANE and MOKUTAB_AGENT_SESSION and keeps them across rebuilds', async () => {
+      process.env.MOKUTAB_AGENT_PANE = ' w1:p3 ';
+      process.env.MOKUTAB_AGENT_SESSION = '0b6f0c1e-0000-4000-8000-000000000000';
+      try {
+        await ensureMcpClient();
+        expect(lastTransportOptions()).toEqual({
+          requestInit: {
+            headers: {
+              'X-MokuTab-Agent-Pane': 'w1:p3',
+              'X-MokuTab-Agent-Session': '0b6f0c1e-0000-4000-8000-000000000000',
+            },
+          },
+        });
+
+        mockClients[0].ping.mockRejectedValueOnce(new Error('bridge restarted'));
+        await handleToolCall('get_windows_and_tabs', {});
+        expect(mockClients).toHaveLength(2);
+        expect(lastTransportOptions()).toEqual({
+          requestInit: {
+            headers: {
+              'X-MokuTab-Agent-Pane': 'w1:p3',
+              'X-MokuTab-Agent-Session': '0b6f0c1e-0000-4000-8000-000000000000',
+            },
+          },
+        });
+      } finally {
+        delete process.env.MOKUTAB_AGENT_PANE;
+        delete process.env.MOKUTAB_AGENT_SESSION;
+      }
+    });
+
+    test('omits empty, over-long, or non-printable identity env values without failing Headers()', async () => {
+      process.env.MOKUTAB_AGENT_PANE = '   ';
+      process.env.MOKUTAB_AGENT_SESSION = 'панель';
+      try {
+        expect(await ensureMcpClient()).toBe(mockClients[0]);
+        expect(lastTransportOptions()).toBeUndefined();
+      } finally {
+        delete process.env.MOKUTAB_AGENT_PANE;
+        delete process.env.MOKUTAB_AGENT_SESSION;
+      }
+
+      await closeUpstreamSession();
+      process.env.MOKUTAB_AGENT_PANE = 'w1:p4';
+      process.env.MOKUTAB_AGENT_SESSION = 'x'.repeat(201);
+      try {
+        expect(await ensureMcpClient()).toBe(mockClients[1]);
+        expect(lastTransportOptions()).toEqual({
+          requestInit: {
+            headers: {
+              'X-MokuTab-Agent-Pane': 'w1:p4',
+            },
+          },
+        });
+      } finally {
+        delete process.env.MOKUTAB_AGENT_PANE;
+        delete process.env.MOKUTAB_AGENT_SESSION;
+      }
+    });
+  });
 });

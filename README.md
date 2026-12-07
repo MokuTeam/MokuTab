@@ -62,6 +62,7 @@ What the core is built around:
 - **Saved browser functions.** A flow written once (open a page, wait, run JS, check, commit) is saved as a versioned YAML file in a private git registry and run by name. Logins can type values from your Bitwarden vault without any model seeing them.
 - **Watches.** An agent waits on a CLI that long-polls the bridge until a page changes, so a quiet page costs no tokens.
 - **Large results go to files.** An oversized read spills to a file with a summary; `chrome_fetch_to_file` writes a PDF or CSV export to disk byte for byte.
+- **Viewer API.** Local dashboards and session monitors can query `GET /view/tabs` across all connected profiles using the bearer token in `~/.mokutab/view-token`, and match tabs to agents via `X-MokuTab-Agent-Pane` and `X-MokuTab-Agent-Session` headers; see [docs/VIEWER-API.md](docs/VIEWER-API.md).
 
 ## Modules
 

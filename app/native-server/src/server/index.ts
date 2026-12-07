@@ -27,6 +27,13 @@ import { markMcpActivity } from '../update-checker';
 import { watchManager } from '../mcp/watch-instance';
 import { parseWaitQuery } from '../mcp/browser-watch';
 import { isAllowedOrigin, isAllowedWsOrigin, logRefusal, requestRefusal } from './origin-policy';
+import {
+  collectViewerTabs,
+  isValidBearerToken,
+  isViewPath,
+  requestedAgentIdentity,
+  writeViewToken,
+} from './viewer';
 
 // ============================================================
 // Types
@@ -82,6 +89,7 @@ export class Server {
     new Map();
   private stopPromise: Promise<void> | null = null;
   private transportCloseTimeoutMs: number;
+  private viewToken: string | null = null;
 
   constructor(options?: { transportCloseTimeoutMs?: number }) {
     this.transportCloseTimeoutMs = options?.transportCloseTimeoutMs ?? TRANSPORT_CLOSE_TIMEOUT_MS;
@@ -113,20 +121,30 @@ export class Server {
     // withholds headers: the route would still execute, /file would still
     // read the file. See origin-policy.ts.
     this.fastify.addHook('onRequest', async (request, reply) => {
+      const pathOnly = request.url.split('?')[0];
+      if (isViewPath(pathOnly) && request.headers.origin !== undefined) {
+        logRefusal(
+          `${request.method} ${pathOnly}: origin ${JSON.stringify(request.headers.origin)} not allowed`,
+        );
+        return reply.code(HTTP_STATUS.FORBIDDEN).send({ error: 'origin not allowed' });
+      }
       const refusal = requestRefusal({
         origin: request.headers.origin,
         host: request.headers.host,
         port: request.socket?.localPort ?? null,
       });
       if (!refusal) return;
-      logRefusal(`${request.method} ${request.url.split('?')[0]}: ${refusal} not allowed`);
+      logRefusal(`${request.method} ${pathOnly}: ${refusal} not allowed`);
       return reply.code(HTTP_STATUS.FORBIDDEN).send({ error: `${refusal} not allowed` });
     });
     // Any request except health checks counts as activity; the update
     // checker's idle restart waits for this to go quiet.
     this.fastify.addHook('onRequest', async (request) => {
-      // A held /watch/wait poll is not activity: it must not block an idle update.
-      if (request.url !== '/ping' && !request.url.startsWith('/watch/')) markMcpActivity();
+      // A held /watch/wait poll or /view/* poll is not activity: it must not block an idle update.
+      const pathOnly = request.url.split('?')[0];
+      if (pathOnly !== '/ping' && !pathOnly.startsWith('/watch/') && !isViewPath(pathOnly)) {
+        markMcpActivity();
+      }
     });
     this.fastify.register(fastifyWebsocket);
     this.fastify.register(cors, {
@@ -153,6 +171,29 @@ export class Server {
 
     // Long poll for chrome_watch_* events (cli watch-wait)
     this.setupWatchRoutes();
+
+    // Viewer API routes (/view/*)
+    this.setupViewRoutes();
+  }
+
+  private setupViewRoutes(): void {
+    this.fastify.get(
+      '/view/tabs',
+      async (
+        request: FastifyRequest<{ Querystring: { pane?: unknown; session?: unknown } }>,
+        reply: FastifyReply,
+      ) => {
+        if (!isValidBearerToken(request.headers.authorization, this.viewToken)) {
+          return reply.code(HTTP_STATUS.UNAUTHORIZED).send({ error: 'unauthorized' });
+        }
+        const query = request.query ?? {};
+        const pane = typeof query.pane === 'string' && query.pane.length > 0 ? query.pane : null;
+        const session =
+          typeof query.session === 'string' && query.session.length > 0 ? query.session : null;
+        const payload = await collectViewerTabs({ pane, session });
+        return reply.code(HTTP_STATUS.OK).send(payload);
+      },
+    );
   }
 
   private setupWatchRoutes(): void {
@@ -301,7 +342,10 @@ export class Server {
           this.transportsMap.delete(transport.sessionId);
         });
 
-        const server = createMcpServer({ sessionProfile: requestedSessionProfile(req) });
+        const server = createMcpServer({
+          sessionProfile: requestedSessionProfile(req),
+          agentIdentity: requestedAgentIdentity(req),
+        });
         await server.connect(transport);
       } catch (error) {
         if (!reply.raw.writableEnded) {
@@ -357,9 +401,10 @@ export class Server {
             this.transportsMap.delete(transport.sessionId);
           }
         };
-        await createMcpServer({ sessionProfile: requestedSessionProfile(request) }).connect(
-          transport,
-        );
+        await createMcpServer({
+          sessionProfile: requestedSessionProfile(request),
+          agentIdentity: requestedAgentIdentity(request),
+        }).connect(transport);
       } else {
         const hasStaleSession = Boolean(sessionId);
         sendJsonRpcError(
@@ -478,6 +523,12 @@ export class Server {
       process.env.MCP_HTTP_PORT = String(port);
 
       this.isRunning = true;
+      try {
+        this.viewToken = writeViewToken();
+      } catch (err: any) {
+        this.viewToken = null;
+        console.error(`[bridge] could not write view-token: ${err?.message || String(err)}`);
+      }
       // The allowlist is read from this process's environment (inherited from
       // Chrome or the host wrapper): say what it came out as, so a variable set
       // in an MCP client's env block, which this process never sees, shows up.
@@ -534,6 +585,7 @@ export class Server {
       }
       await this.fastify.close();
     } finally {
+      this.viewToken = null;
       this.isRunning = false;
     }
   }

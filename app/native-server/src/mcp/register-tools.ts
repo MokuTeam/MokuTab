@@ -74,8 +74,10 @@ import {
   strictTabsFromEnv,
   strictTabsViolation,
   withLeaseToolSchemas,
+  type SessionStamp,
   type TabLease,
 } from './tab-leases';
+import type { AgentIdentity } from '../server/viewer';
 import {
   getProfileIdleMinutes,
   markSessionClosed,
@@ -231,6 +233,8 @@ export interface ToolRouterOptions {
    * on the stdio proxy, a header or query parameter on the HTTP endpoint).
    */
   sessionProfile?: string;
+  /** Opaque agent identity headers recorded on this session's leases and opened tabs. */
+  agentIdentity?: AgentIdentity;
 }
 
 const CANCELLED_TEXT =
@@ -583,6 +587,11 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
   // leased tab. One bridge-wide sweep timer expires idle leases and tracked tabs.
   const leases = bridgeLeases;
   const sessionKey = newSessionKey();
+  const sessionStamp: SessionStamp = {
+    pane: options.agentIdentity?.pane ?? null,
+    session: options.agentIdentity?.session ?? null,
+    mcp_session_started: Date.now(),
+  };
   let closed = false;
 
   const closeLeaseTab = async (lease: TabLease): Promise<string | null> => {
@@ -743,6 +752,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       owner: sessionKey,
       created_at: now,
       last_used: now,
+      ...sessionStamp,
       ...(adopted ? { adopted: true } : {}),
     };
     if (signal?.aborted) {
@@ -1000,7 +1010,13 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
         const foreignPin = foreignLeaseRefusal(nextSessionTabId, targetProfile);
         if (foreignPin) return routeError(foreignPin);
         if (nextSessionTabId !== null) {
-          bridgeTrackedTabs.touch(targetProfile, nextSessionTabId, Date.now(), sessionKey);
+          bridgeTrackedTabs.touch(
+            targetProfile,
+            nextSessionTabId,
+            Date.now(),
+            sessionKey,
+            sessionStamp,
+          );
         }
         const profileChanged = session?.profile !== targetProfile;
         const nextTabId =
@@ -1100,7 +1116,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       // A lease names both the profile and the tab of this call.
       let leaseProfile: string | null = null;
       if (routed.args[LEASE_ARG] !== undefined) {
-        const applied = applyLease(name, routed.args, leases, Date.now(), sessionKey);
+        const applied = applyLease(name, routed.args, leases, Date.now(), sessionKey, sessionStamp);
         if (!applied.ok) return routeError(`Error: ${applied.error}`);
         if (routed.profile && routed.profile !== applied.lease.profile) {
           return routeError(
@@ -1131,7 +1147,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
             const now = Date.now();
             for (const tabId of routed.args.tabIds) {
               if (typeof tabId === 'number') {
-                bridgeTrackedTabs.touch(effectiveProfile, tabId, now, sessionKey);
+                bridgeTrackedTabs.touch(effectiveProfile, tabId, now, sessionKey, sessionStamp);
               }
             }
           }
@@ -1208,7 +1224,13 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       }
       if (effectiveProfile && typeof effectiveArgs?.tabId === 'number') {
         const usedAt = Date.now();
-        bridgeTrackedTabs.touch(effectiveProfile, effectiveArgs.tabId, usedAt, sessionKey);
+        bridgeTrackedTabs.touch(
+          effectiveProfile,
+          effectiveArgs.tabId,
+          usedAt,
+          sessionKey,
+          sessionStamp,
+        );
         if (leaseProfile === null) {
           leases.touchByOwner(effectiveProfile, effectiveArgs.tabId, sessionKey, usedAt);
         }
@@ -1263,7 +1285,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
             const now = Date.now();
             const reported = extractResultTabId(settledHandled);
             if (reported !== null)
-              bridgeTrackedTabs.touch(effectiveProfile, reported, now, sessionKey);
+              bridgeTrackedTabs.touch(effectiveProfile, reported, now, sessionKey, sessionStamp);
             else bridgeTrackedTabs.touchSessionInProfile(effectiveProfile, sessionKey, now);
           }
           return settledHandled;
@@ -1291,7 +1313,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
         const newlyTracked: number[] = [];
         for (const id of openedIds) {
           if (!leases.findByTab(effectiveProfile, id)) {
-            bridgeTrackedTabs.track(effectiveProfile, id, sessionKey, now);
+            bridgeTrackedTabs.track(effectiveProfile, id, sessionKey, now, sessionStamp);
             newlyTracked.push(id);
             changed = true;
           }
@@ -1300,7 +1322,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
         if (typeof effectiveArgs?.tabId !== 'number' && toolTargetsTab(name) && !cleaned?.isError) {
           const reported = extractResultTabId(cleaned);
           if (reported !== null) {
-            bridgeTrackedTabs.touch(effectiveProfile, reported, now, sessionKey);
+            bridgeTrackedTabs.touch(effectiveProfile, reported, now, sessionKey, sessionStamp);
           } else {
             bridgeTrackedTabs.touchSessionInProfile(effectiveProfile, sessionKey, now);
           }
