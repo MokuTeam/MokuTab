@@ -577,13 +577,14 @@ describe('ViewerCaptureManager', () => {
     expect(acks().map((call) => call[2])).toEqual([{ sessionId: 40 }]);
   });
 
-  test('emits heartbeat without extra frames when stall probe screenshot matches last frame on static visible page', async () => {
+  test('uses probe-to-probe comparison without cross-comparing screencast and screenshot bytes on a static page', async () => {
     const heartbeats: any[] = [];
     const staticFrames: any[] = [];
     const baseImpl = sendCommandMock.getMockImplementation()!;
+    // Screencast emits 640x400 while Page.captureScreenshot returns completely different 1280x800 bytes.
     sendCommandMock.mockImplementation(async (target: any, method: string, params?: any) => {
       if (method === 'Page.captureScreenshot') {
-        return { data: makeMinimalJpeg(640, 400) };
+        return { data: makeMinimalJpeg(1280, 800) };
       }
       return baseImpl(target, method, params);
     });
@@ -602,35 +603,42 @@ describe('ViewerCaptureManager', () => {
     });
     expect(staticFrames).toHaveLength(1);
 
+    // Probe #1 stores baseline only (no frame, no heartbeat, no restart).
     sendCommandMock.mockClear();
     await vi.advanceTimersByTimeAsync(SCREENCAST_STALL_PROBE_MS);
-    expect(sendCommandMock).toHaveBeenCalledWith(
-      { tabId: 42 },
-      'Runtime.evaluate',
-      expect.any(Object),
-    );
     expect(sendCommandMock).toHaveBeenCalledWith(
       { tabId: 42 },
       'Page.captureScreenshot',
       expect.any(Object),
     );
+    expect(heartbeats).toEqual([]);
+    expect(staticFrames).toHaveLength(1);
     expect(sendCommandMock).not.toHaveBeenCalledWith(
       { tabId: 42 },
       'Page.stopScreencast',
       undefined,
     );
+
+    // Probe #2 matches probe #1 -> static page alive -> heartbeat only, no restart.
+    await vi.advanceTimersByTimeAsync(SCREENCAST_STALL_PROBE_MS);
     expect(heartbeats).toEqual([{ tabId: 42 }]);
     expect(staticFrames).toHaveLength(1);
+    expect(sendCommandMock).not.toHaveBeenCalledWith(
+      { tabId: 42 },
+      'Page.stopScreencast',
+      undefined,
+    );
     await localMgr.stopAll();
   });
 
-  test('forwards screenshot frame and restarts wedged screencast when visible page changed', async () => {
+  test('restarts wedged screencast on changing probes, then clears baseline on new frame so next two static probes give baseline then heartbeat', async () => {
     const heartbeats: any[] = [];
     const wedgedFrames: any[] = [];
     const baseImpl = sendCommandMock.getMockImplementation()!;
+    let currentShot = makeMinimalJpeg(800, 500);
     sendCommandMock.mockImplementation(async (target: any, method: string, params?: any) => {
       if (method === 'Page.captureScreenshot') {
-        return { data: makeMinimalJpeg(800, 500) };
+        return { data: currentShot };
       }
       return baseImpl(target, method, params);
     });
@@ -649,20 +657,47 @@ describe('ViewerCaptureManager', () => {
     });
     expect(wedgedFrames).toHaveLength(1);
 
+    // Probe #1 stores baseline 800x500; probe #2 sees 900x600 change -> forwards frame and restarts once.
     sendCommandMock.mockClear();
+    await vi.advanceTimersByTimeAsync(SCREENCAST_STALL_PROBE_MS);
+    expect(wedgedFrames).toHaveLength(1);
+    expect(heartbeats).toEqual([]);
+
+    currentShot = makeMinimalJpeg(900, 600);
     await vi.advanceTimersByTimeAsync(SCREENCAST_STALL_PROBE_MS);
     expect(heartbeats).toEqual([]);
     expect(wedgedFrames).toHaveLength(2);
-    expect(wedgedFrames[1]).toMatchObject({
-      width: 800,
-      height: 500,
-      source: 'screenshot',
+    expect(wedgedFrames[1]).toMatchObject({ width: 900, height: 600, source: 'screenshot' });
+    expect(sendCommandMock.mock.calls.filter((c) => c[1] === 'Page.stopScreencast')).toHaveLength(
+      1,
+    );
+    expect(sendCommandMock.mock.calls.filter((c) => c[1] === 'Page.startScreencast')).toHaveLength(
+      1,
+    );
+
+    // Restarted screencast delivers a frame (with different bytes), clearing the probe baseline.
+    await vi.advanceTimersByTimeAsync(150);
+    emitDebuggerEvent(42, 'Page.screencastFrame', {
+      sessionId: 52,
+      data: makeMinimalJpeg(640, 400),
+      metadata: { deviceWidth: 1280, deviceHeight: 800, pageScaleFactor: 1, offsetTop: 0 },
     });
-    expect(sendCommandMock).toHaveBeenCalledWith({ tabId: 42 }, 'Page.stopScreencast', undefined);
-    expect(sendCommandMock).toHaveBeenCalledWith(
-      { tabId: 42 },
-      'Page.startScreencast',
-      expect.objectContaining({ format: 'jpeg', everyNthFrame: 1 }),
+    expect(wedgedFrames).toHaveLength(3);
+
+    // Next two probes on a static 1024x640 page: #1 stores baseline, #2 sends heartbeat, zero extra restarts.
+    currentShot = makeMinimalJpeg(1024, 640);
+    await vi.advanceTimersByTimeAsync(SCREENCAST_STALL_PROBE_MS);
+    expect(heartbeats).toEqual([]);
+    expect(wedgedFrames).toHaveLength(3);
+    expect(sendCommandMock.mock.calls.filter((c) => c[1] === 'Page.stopScreencast')).toHaveLength(
+      1,
+    );
+
+    await vi.advanceTimersByTimeAsync(SCREENCAST_STALL_PROBE_MS);
+    expect(heartbeats).toEqual([{ tabId: 42 }]);
+    expect(wedgedFrames).toHaveLength(3);
+    expect(sendCommandMock.mock.calls.filter((c) => c[1] === 'Page.stopScreencast')).toHaveLength(
+      1,
     );
     await localMgr.stopAll();
   });
@@ -686,15 +721,67 @@ describe('ViewerCaptureManager', () => {
 
     await localMgr.start({ tabId: 42, maxWidth: 1280, maxHeight: 800, quality: 60 });
     emitDebuggerEvent(42, 'Page.screencastFrame', {
-      sessionId: 52,
+      sessionId: 53,
       data: makeMinimalJpeg(640, 400),
       metadata: { deviceWidth: 1280, deviceHeight: 800, pageScaleFactor: 1, offsetTop: 0 },
     });
 
-    await vi.advanceTimersByTimeAsync(SCREENCAST_STALL_PROBE_MS * 2);
+    await vi.advanceTimersByTimeAsync(SCREENCAST_STALL_PROBE_MS * 3);
     expect(heartbeats).toEqual([]);
     expect(stuckFrames).toHaveLength(1);
     await localMgr.stopAll();
+  });
+
+  test('stop during an in-flight stall probe sends nothing and leaves no active capture', async () => {
+    const heartbeats: any[] = [];
+    const probeFrames: any[] = [];
+    let markCaptureEntered!: () => void;
+    const captureEntered = new Promise<void>((resolve) => {
+      markCaptureEntered = resolve;
+    });
+    let releaseCapture!: () => void;
+    const baseImpl = sendCommandMock.getMockImplementation()!;
+    sendCommandMock.mockImplementation(async (target: any, method: string, params?: any) => {
+      if (method === 'Page.captureScreenshot') {
+        markCaptureEntered();
+        await new Promise<void>((resolve) => {
+          releaseCapture = resolve;
+        });
+        return { data: makeMinimalJpeg(900, 600) };
+      }
+      return baseImpl(target, method, params);
+    });
+    const localMgr = new ViewerCaptureManager({
+      onFrame: (f) => probeFrames.push(f),
+      onMeta: () => {},
+      onEvent: () => {},
+      onHeartbeat: (hb) => heartbeats.push(hb),
+    });
+
+    await localMgr.start({ tabId: 42, maxWidth: 1280, maxHeight: 800, quality: 60 });
+    emitDebuggerEvent(42, 'Page.screencastFrame', {
+      sessionId: 54,
+      data: makeMinimalJpeg(640, 400),
+      metadata: { deviceWidth: 1280, deviceHeight: 800, pageScaleFactor: 1, offsetTop: 0 },
+    });
+    expect(probeFrames).toHaveLength(1);
+
+    const startsBefore = sendCommandMock.mock.calls.filter(
+      (c) => c[1] === 'Page.startScreencast',
+    ).length;
+    const timerAdvance = vi.advanceTimersByTimeAsync(SCREENCAST_STALL_PROBE_MS);
+    await captureEntered;
+
+    await localMgr.stop(42);
+    releaseCapture();
+    await timerAdvance;
+
+    expect(localMgr.hasCapture(42)).toBe(false);
+    expect(heartbeats).toEqual([]);
+    expect(probeFrames).toHaveLength(1);
+    expect(sendCommandMock.mock.calls.filter((c) => c[1] === 'Page.startScreencast')).toHaveLength(
+      startsBefore,
+    );
   });
 
   test('applies deferred setHeld once in-flight start finishes', async () => {

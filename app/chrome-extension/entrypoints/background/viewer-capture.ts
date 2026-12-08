@@ -73,8 +73,7 @@ interface TabCaptureEntry {
   deviceScale: number;
   lastUrl: string;
   lastTitle: string;
-  hasFrame: boolean;
-  lastFrameHash: string | null;
+  lastProbeHash: string | null;
   screencastFrameSeq: number;
   probeInFlight: boolean;
   lastWidth?: number;
@@ -320,8 +319,7 @@ export class ViewerCaptureManager {
       deviceScale: 1,
       lastUrl: tab.url || tab.pendingUrl || '',
       lastTitle: tab.title || '',
-      hasFrame: false,
-      lastFrameHash: null,
+      lastProbeHash: null,
       screencastFrameSeq: 0,
       probeInFlight: false,
       lastScreencastAckAt: null,
@@ -613,16 +611,20 @@ export class ViewerCaptureManager {
       if (!shot) return;
 
       const shotHash = hashFrameData(shot.data);
-      if (entry.lastFrameHash !== null && shotHash === entry.lastFrameHash) {
+      if (entry.lastProbeHash === null) {
+        // First silent probe only establishes a screenshot baseline (never cross-comparing encoders).
+        entry.lastProbeHash = shotHash;
+        return;
+      }
+      if (shotHash === entry.lastProbeHash) {
         this.callbacks.onHeartbeat?.({ tabId: entry.tabId });
         return;
       }
 
-      // Screencast wedged while the page changed: deliver the fresh frame and restart screencast.
+      // Page changed between consecutive silent probes: deliver screenshot frame and restart screencast.
+      entry.lastProbeHash = shotHash;
       entry.lastWidth = shot.width;
       entry.lastHeight = shot.height;
-      entry.hasFrame = true;
-      entry.lastFrameHash = shotHash;
       this.callbacks.onFrame({
         tabId: entry.tabId,
         data: shot.data,
@@ -735,6 +737,7 @@ export class ViewerCaptureManager {
     entry.hiddenSince = null;
     if (entry.mode === 'screencast') return;
     entry.mode = 'screencast';
+    entry.lastProbeHash = null;
     this.stopScreenshotLoop(entry);
     this.armStallTimer(entry);
   }
@@ -770,8 +773,6 @@ export class ViewerCaptureManager {
       if (shot) {
         entry.lastWidth = shot.width;
         entry.lastHeight = shot.height;
-        entry.hasFrame = true;
-        entry.lastFrameHash = hashFrameData(shot.data);
         this.callbacks.onFrame({
           tabId: entry.tabId,
           data: shot.data,
@@ -868,6 +869,7 @@ export class ViewerCaptureManager {
         return;
       }
       entry.screencastFrameSeq += 1;
+      entry.lastProbeHash = null;
       this.switchToScreencast(entry);
       this.armStallTimer(entry);
 
@@ -901,8 +903,6 @@ export class ViewerCaptureManager {
       const height = parsed?.height ?? fallback.height;
       entry.lastWidth = width;
       entry.lastHeight = height;
-      entry.hasFrame = true;
-      entry.lastFrameHash = hashFrameData(data);
 
       this.callbacks.onFrame({
         tabId,
