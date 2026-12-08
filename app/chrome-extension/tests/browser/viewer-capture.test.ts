@@ -164,6 +164,8 @@ describe('ViewerCaptureManager', () => {
         },
       },
       windows: {
+        get: vi.fn(async (windowId: number) => ({ id: windowId, state: 'normal' })),
+        create: vi.fn(async () => ({ id: 999 })),
         update: windowsUpdateMock,
       },
       debugger: {
@@ -494,53 +496,115 @@ describe('ViewerCaptureManager', () => {
     expect(acks()[3][2]).toEqual({ sessionId: 23 });
   });
 
-  test('serializes concurrent start and stop calls per tab', async () => {
-    let releaseStart!: () => void;
-    const baseImpl = sendCommandMock.getMockImplementation()!;
-    sendCommandMock.mockImplementation(async (target: any, method: string, params?: any) => {
-      if (method === 'Page.startScreencast') {
-        await new Promise<void>((resolve) => {
-          releaseStart = resolve;
-        });
-        return {};
-      }
-      return baseImpl(target, method, params);
+  test('serializes concurrent start and stop calls per tab across tabs.get and debugger.attach', async () => {
+    let releaseGet!: () => void;
+    let markGetEntered!: () => void;
+    const getEntered = new Promise<void>((resolve) => {
+      markGetEntered = resolve;
+    });
+    const baseTabsGet = (chrome.tabs.get as any).getMockImplementation();
+    (chrome.tabs.get as any).mockImplementationOnce(async (tabId: number) => {
+      markGetEntered();
+      await new Promise<void>((resolve) => {
+        releaseGet = resolve;
+      });
+      return baseTabsGet(tabId);
     });
 
+    // Gate before captures.set: two concurrent start() calls must serialize rather than attaching twice.
     const p1 = manager.start({ tabId: 42, maxWidth: 1280, maxHeight: 800, quality: 60 });
-    await vi.waitFor(() => {
-      expect(releaseStart).toBeDefined();
-    });
+    await getEntered;
     const p2 = manager.start({ tabId: 42, maxWidth: 1280, maxHeight: 800, quality: 60 });
-    releaseStart();
+    expect(chrome.tabs.get).toHaveBeenCalledTimes(1);
+    releaseGet();
     const [r1, r2] = await Promise.all([p1, p2]);
     expect(r1.ok).toBe(true);
     expect(r2.ok).toBe(true);
     expect(attachMock).toHaveBeenCalledTimes(1);
 
-    // Now test stop() interrupting an in-flight start().
+    // A single stop() detaches CDP because only one viewer owner attach happened.
     await manager.stop(42);
     expect(detachMock).toHaveBeenCalledTimes(1);
-    let releaseSecondStart!: () => void;
-    sendCommandMock.mockImplementation(async (target: any, method: string, params?: any) => {
-      if (method === 'Page.startScreencast') {
-        await new Promise<void>((resolve) => {
-          releaseSecondStart = resolve;
-        });
-        return {};
-      }
-      return baseImpl(target, method, params);
+
+    // Gate debugger.attach before captures.set and call stop() while attach is still in flight.
+    let releaseAttach!: () => void;
+    let markAttachEntered!: () => void;
+    const attachEntered = new Promise<void>((resolve) => {
+      markAttachEntered = resolve;
+    });
+    attachMock.mockImplementationOnce(async () => {
+      markAttachEntered();
+      await new Promise<void>((resolve) => {
+        releaseAttach = resolve;
+      });
     });
 
     const s1 = manager.start({ tabId: 42, maxWidth: 1280, maxHeight: 800, quality: 60 });
-    await vi.waitFor(() => {
-      expect(releaseSecondStart).toBeDefined();
-    });
+    await attachEntered;
     const stopPromise = manager.stop(42);
-    releaseSecondStart();
+    releaseAttach();
     await Promise.all([s1, stopPromise]);
     expect(manager.hasCapture(42)).toBe(false);
     expect(detachMock).toHaveBeenCalledTimes(2);
+  });
+
+  test('cancels queued screencast ack when stop runs before 100 ms flush', async () => {
+    await manager.start({ tabId: 55, maxWidth: 1280, maxHeight: 800, quality: 60 });
+    const acks = () =>
+      sendCommandMock.mock.calls.filter((call) => call[1] === 'Page.screencastFrameAck');
+
+    // Frame #1 at t = 0 ms acks immediately.
+    emitDebuggerEvent(55, 'Page.screencastFrame', {
+      sessionId: 40,
+      data: makeMinimalJpeg(640, 400),
+      metadata: { deviceWidth: 1280, deviceHeight: 800, pageScaleFactor: 1, offsetTop: 0 },
+    });
+    expect(acks()).toHaveLength(1);
+
+    // Frame #2 at t = 10 ms waits on ackTimer; stop() at t = 20 ms clears pending acks.
+    await vi.advanceTimersByTimeAsync(10);
+    emitDebuggerEvent(55, 'Page.screencastFrame', {
+      sessionId: 41,
+      data: makeMinimalJpeg(640, 400),
+      metadata: { deviceWidth: 1280, deviceHeight: 800, pageScaleFactor: 1, offsetTop: 0 },
+    });
+    expect(acks()).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(10);
+    await manager.stop(55);
+
+    await vi.advanceTimersByTimeAsync(200);
+    expect(acks().map((call) => call[2])).toEqual([{ sessionId: 40 }]);
+  });
+
+  test('emits heartbeat without extra frames when stall probe sees a visible static page', async () => {
+    const heartbeats: any[] = [];
+    const staticFrames: any[] = [];
+    const localMgr = new ViewerCaptureManager({
+      onFrame: (f) => staticFrames.push(f),
+      onMeta: () => {},
+      onEvent: () => {},
+      onHeartbeat: (hb) => heartbeats.push(hb),
+    });
+
+    await localMgr.start({ tabId: 42, maxWidth: 1280, maxHeight: 800, quality: 60 });
+    emitDebuggerEvent(42, 'Page.screencastFrame', {
+      sessionId: 50,
+      data: makeMinimalJpeg(640, 400),
+      metadata: { deviceWidth: 1280, deviceHeight: 800, pageScaleFactor: 1, offsetTop: 0 },
+    });
+    expect(staticFrames).toHaveLength(1);
+
+    sendCommandMock.mockClear();
+    await vi.advanceTimersByTimeAsync(SCREENCAST_STALL_PROBE_MS);
+    expect(sendCommandMock).toHaveBeenCalledWith(
+      { tabId: 42 },
+      'Runtime.evaluate',
+      expect.any(Object),
+    );
+    expect(heartbeats).toEqual([{ tabId: 42 }]);
+    expect(staticFrames).toHaveLength(1);
+    await localMgr.stopAll();
   });
 
   test('applies deferred setHeld once in-flight start finishes', async () => {
@@ -867,7 +931,13 @@ describe('ViewerCaptureManager', () => {
         name: 'chrome_network_capture',
         args: { action: 'start', url: 'https://example.com/page' },
       },
+      {
+        name: 'chrome_owner_tabs',
+        args: { action: 'note', set: 'default', tab_id: 42, note: 'hi' },
+      },
+      { name: 'workato_ui_enter_edit_mode', args: {} },
       { name: 'workato_ui_open_recipe', args: { recipe_id: 555 } },
+      { name: 'workato_ui_open_recipe', args: { recipe_id: 555, tabId: 99 } },
     ];
     for (const tc of tablessCases) {
       const res = await handleCallTool({
@@ -880,7 +950,8 @@ describe('ViewerCaptureManager', () => {
       expect(JSON.parse((res.content[0] as any).text).error.code).toBe('held_by_person');
     }
 
-    // 4. Observe-only chrome_screenshot is allowed on a held tab.
+    // 4. Observe-only chrome_screenshot is allowed on a held tab; if CDP fails on a hidden held tab,
+    //    it refuses the window-move fallback instead of moving the tab.
     (chrome.tabs as any).captureVisibleTab = vi.fn(
       async () => 'data:image/png;base64,iVBORw0KGgo=',
     );
@@ -891,5 +962,27 @@ describe('ViewerCaptureManager', () => {
       readOnly: true,
     });
     expect((shotRes.content?.[0] as any)?.text || '').not.toContain('held_by_person');
+
+    (chrome.tabs.get as any).mockImplementationOnce(async (tabId: number) => ({
+      id: tabId,
+      windowId: 10,
+      active: false,
+      url: 'https://example.com/hidden',
+      title: 'Hidden',
+    }));
+    sendCommandMock.mockImplementationOnce(async () => {
+      throw new Error('cdp capture failed');
+    });
+    const hiddenShotFallback = await handleCallTool({
+      name: 'chrome_screenshot',
+      args: { tabId: 42 },
+      heldTabs: [42],
+      readOnly: true,
+    });
+    expect(hiddenShotFallback.isError).toBe(true);
+    expect(JSON.parse((hiddenShotFallback.content[0] as any).text).error.code).toBe(
+      'held_by_person',
+    );
+    expect((chrome.windows as any).create).not.toHaveBeenCalled();
   });
 });

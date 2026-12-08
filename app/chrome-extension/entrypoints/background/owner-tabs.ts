@@ -470,6 +470,9 @@ export async function noteOwnerTab(args: {
   const note = optionalText(args?.note, 'note');
   const highlight = optionalText(args?.highlight, 'highlight');
   return exclusive(async () => {
+    if (isHeldTab(tabId)) {
+      throw new Error(JSON.stringify(heldByPersonErrorPayload()));
+    }
     const registry = await readRegistry();
     const entry = getSet(registry, name)?.tabs[String(tabId)];
     if (!entry) throw new Error(`Tab ${tabId} is not in set "${name}".`);

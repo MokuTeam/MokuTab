@@ -9,7 +9,7 @@ import {
   WORKATO_TAB_SHARED_TOOL_NAMES,
 } from '@mokuhub/mokutab-shared';
 import { INSTALLED_MODULES } from '../modules';
-import { listedToolSchemas } from './catalogue';
+import { isAllowedOnHeldTab, isObserveOnlyCall, listedToolSchemas } from './catalogue';
 
 describe('tool kinds', () => {
   test('every name in a kind list is a tool of the catalogue it belongs to', () => {
@@ -92,5 +92,84 @@ describe('listedToolSchemas annotations', () => {
       readOnlyHint: false,
       destructiveHint: true,
     });
+  });
+});
+
+describe('held-tab observe-only classification', () => {
+  test('isObserveOnlyCall matches exact read-only shapes and rejects mutating near-misses', () => {
+    expect(isObserveOnlyCall('chrome_screenshot', {})).toBe(true);
+    expect(
+      isObserveOnlyCall('chrome_screenshot', { tabId: 7, fullPage: false, selector: '' }),
+    ).toBe(true);
+    expect(isObserveOnlyCall('chrome_screenshot', { fullPage: true })).toBe(false);
+    expect(isObserveOnlyCall('chrome_screenshot', { selector: '#main' })).toBe(false);
+
+    expect(isObserveOnlyCall('chrome_console', {})).toBe(true);
+    expect(
+      isObserveOnlyCall('chrome_console', { tabId: 7, clear: false, clearAfterRead: false }),
+    ).toBe(true);
+    expect(isObserveOnlyCall('chrome_console', { url: 'https://example.com/' })).toBe(false);
+    expect(isObserveOnlyCall('chrome_console', { clear: true })).toBe(false);
+    expect(isObserveOnlyCall('chrome_console', { clearAfterRead: true })).toBe(false);
+
+    expect(isObserveOnlyCall('chrome_get_web_content', {})).toBe(true);
+    expect(isObserveOnlyCall('chrome_get_web_content', { tabId: 7 })).toBe(true);
+    expect(isObserveOnlyCall('chrome_get_web_content', { url: 'https://example.com/' })).toBe(
+      false,
+    );
+
+    expect(isObserveOnlyCall('chrome_owner_tabs', { action: 'list' })).toBe(true);
+    expect(isObserveOnlyCall('chrome_owner_tabs', { action: 'open' })).toBe(false);
+    expect(isObserveOnlyCall('chrome_owner_tabs', { action: 'add' })).toBe(false);
+    expect(isObserveOnlyCall('chrome_owner_tabs', { action: 'note' })).toBe(false);
+    expect(isObserveOnlyCall('chrome_owner_tabs', { action: 'close' })).toBe(false);
+    expect(isObserveOnlyCall('chrome_owner_tabs', {})).toBe(false);
+
+    expect(isObserveOnlyCall('chrome_gif_recorder', { action: 'status' })).toBe(true);
+    expect(isObserveOnlyCall('chrome_gif_recorder', { action: 'start' })).toBe(false);
+    expect(isObserveOnlyCall('chrome_gif_recorder', { action: 'stop' })).toBe(false);
+    expect(isObserveOnlyCall('chrome_gif_recorder', { action: 'export' })).toBe(false);
+    expect(isObserveOnlyCall('chrome_gif_recorder', { action: 'clear' })).toBe(false);
+    expect(isObserveOnlyCall('chrome_gif_recorder', {})).toBe(false);
+
+    expect(isObserveOnlyCall('chrome_network_capture', { action: 'start' })).toBe(false);
+    expect(isObserveOnlyCall('chrome_network_capture', { action: 'stop' })).toBe(false);
+    expect(isObserveOnlyCall('chrome_javascript', { code: '1' })).toBe(false);
+    expect(isObserveOnlyCall('chrome_click_element', { selector: '#a' })).toBe(false);
+  });
+
+  test('isAllowedOnHeldTab allows read-only and observe-only tools while blocking writes', () => {
+    expect(isAllowedOnHeldTab('chrome_read_page', { tabId: 7 }, INSTALLED_MODULES)).toBe(true);
+    expect(isAllowedOnHeldTab('get_windows_and_tabs', {}, INSTALLED_MODULES)).toBe(true);
+    expect(isAllowedOnHeldTab('workato_whoami', {}, INSTALLED_MODULES)).toBe(true);
+    expect(isAllowedOnHeldTab('workato_ui_list_steps', {}, INSTALLED_MODULES)).toBe(true);
+    expect(isAllowedOnHeldTab('chrome_screenshot', { tabId: 7 }, INSTALLED_MODULES)).toBe(true);
+    expect(isAllowedOnHeldTab('chrome_gif_recorder', { action: 'status' }, INSTALLED_MODULES)).toBe(
+      true,
+    );
+
+    expect(
+      isAllowedOnHeldTab('chrome_screenshot', { tabId: 7, fullPage: true }, INSTALLED_MODULES),
+    ).toBe(false);
+    expect(isAllowedOnHeldTab('chrome_console', { tabId: 7, clear: true }, INSTALLED_MODULES)).toBe(
+      false,
+    );
+    expect(
+      isAllowedOnHeldTab(
+        'chrome_get_web_content',
+        { url: 'https://example.com/' },
+        INSTALLED_MODULES,
+      ),
+    ).toBe(false);
+    expect(isAllowedOnHeldTab('chrome_gif_recorder', { action: 'start' }, INSTALLED_MODULES)).toBe(
+      false,
+    );
+    expect(isAllowedOnHeldTab('workato_ui_enter_edit_mode', {}, INSTALLED_MODULES)).toBe(false);
+    expect(isAllowedOnHeldTab('workato_ui_open_recipe', { recipe_id: 1 }, INSTALLED_MODULES)).toBe(
+      false,
+    );
+    expect(isAllowedOnHeldTab('chrome_click_element', { selector: '#a' }, INSTALLED_MODULES)).toBe(
+      false,
+    );
   });
 });

@@ -73,6 +73,12 @@ async function findUrlQueryTabId(url: string): Promise<number | null> {
 
 async function targetsHeldTab(name: string, args: any, owner?: ExtensionModule): Promise<boolean> {
   if (!hasHeldTabs()) return false;
+  if (owner?.resolveTabId) {
+    const resolved = await owner.resolveTabId(name, args);
+    if (isHeldTab(resolved)) return true;
+    if (typeof args?.tabId === 'number' && isHeldTab(args.tabId)) return true;
+    return false;
+  }
   if (typeof args?.tabId === 'number') {
     return isHeldTab(args.tabId);
   }
@@ -82,6 +88,7 @@ async function targetsHeldTab(name: string, args: any, owner?: ExtensionModule):
   if (name === 'chrome_owner_tabs') {
     const action = args?.action;
     if (action === 'list' || action === 'open' || action === 'add') return false;
+    if (action === 'note') return typeof args?.tab_id === 'number' && isHeldTab(args.tab_id);
     if (action === 'close') {
       const ids = await getOwnerSetTabIds(args?.set);
       return ids.some((id) => isHeldTab(id));
@@ -138,10 +145,6 @@ async function targetsHeldTab(name: string, args: any, owner?: ExtensionModule):
   if (name === 'chrome_gif_recorder') {
     if (args?.action === 'status') return false;
     return isHeldTab(await activeTabIdInWindow());
-  }
-  if (owner?.resolveTabId) {
-    const resolved = await owner.resolveTabId(name, args);
-    return isHeldTab(resolved);
   }
   if (owner || NON_TAB_ACTING_TOOLS.has(name)) {
     return false;

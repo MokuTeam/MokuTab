@@ -64,6 +64,7 @@ export enum NativeMessageType {
   VIEWER_FRAME = 'viewer_frame',
   VIEWER_META = 'viewer_meta',
   VIEWER_EVENT = 'viewer_event',
+  VIEWER_HEARTBEAT = 'viewer_heartbeat',
 }
 
 /** One installed module and whether it is on, as the bridge reports it. */
@@ -326,4 +327,8 @@ export interface ViewerEventPayload {
   tabId: number;
   code: 'tab_closed' | 'debugger_unavailable';
   message: string;
+}
+
+export interface ViewerHeartbeatPayload {
+  tabId: number;
 }

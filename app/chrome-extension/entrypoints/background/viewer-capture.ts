@@ -2,6 +2,7 @@ import {
   NativeMessageType,
   type ViewerEventPayload,
   type ViewerFramePayload,
+  type ViewerHeartbeatPayload,
   type ViewerInputPayload,
   type ViewerMetaPayload,
   type ViewerMouseButton,
@@ -57,6 +58,7 @@ export interface ViewerCaptureCallbacks {
   onFrame: (frame: ViewerFramePayload) => void;
   onMeta: (meta: ViewerMetaPayload) => void;
   onEvent: (event: ViewerEventPayload) => void;
+  onHeartbeat?: (payload: ViewerHeartbeatPayload) => void;
 }
 
 interface TabCaptureEntry {
@@ -71,6 +73,7 @@ interface TabCaptureEntry {
   deviceScale: number;
   lastUrl: string;
   lastTitle: string;
+  hasFrame: boolean;
   lastWidth?: number;
   lastHeight?: number;
   lastScreencastAckAt: number | null;
@@ -300,6 +303,7 @@ export class ViewerCaptureManager {
       deviceScale: 1,
       lastUrl: tab.url || tab.pendingUrl || '',
       lastTitle: tab.title || '',
+      hasFrame: false,
       lastScreencastAckAt: null,
       pendingAckSessionIds: [],
       ackTimer: null,
@@ -494,18 +498,19 @@ export class ViewerCaptureManager {
   private async probeInitialState(
     tabId: number,
     fallbackVisible: boolean,
-  ): Promise<{ visible: boolean; dpr: number }> {
+  ): Promise<{ visible: boolean; dpr: number; alive: boolean }> {
     try {
       const res = await cdpSessionManager.sendCommand(tabId, 'Runtime.evaluate', {
         expression: '({ v: document.visibilityState, dpr: window.devicePixelRatio || 1 })',
         returnByValue: true,
       });
       const val = res?.result?.value as { v?: unknown; dpr?: unknown } | undefined;
+      const alive = typeof val?.v === 'string';
       const visible = typeof val?.v === 'string' ? val.v === 'visible' : fallbackVisible;
       const dpr = typeof val?.dpr === 'number' && val.dpr > 0 ? val.dpr : 1;
-      return { visible, dpr };
+      return { visible, dpr, alive };
     } catch {
-      return { visible: fallbackVisible, dpr: 1 };
+      return { visible: fallbackVisible, dpr: 1, alive: false };
     }
   }
 
@@ -561,6 +566,9 @@ export class ViewerCaptureManager {
         if (!state.visible) {
           this.switchToScreenshot(entry);
         } else {
+          if (state.alive && entry.hasFrame) {
+            this.callbacks.onHeartbeat?.({ tabId: entry.tabId });
+          }
           this.armStallTimer(entry);
         }
       });
@@ -644,6 +652,7 @@ export class ViewerCaptureManager {
         const height = parsed?.height ?? fitted.height;
         entry.lastWidth = width;
         entry.lastHeight = height;
+        entry.hasFrame = true;
         this.callbacks.onFrame({
           tabId: entry.tabId,
           data: shot.data,
@@ -772,6 +781,7 @@ export class ViewerCaptureManager {
       const height = parsed?.height ?? fallback.height;
       entry.lastWidth = width;
       entry.lastHeight = height;
+      entry.hasFrame = true;
 
       this.callbacks.onFrame({
         tabId,

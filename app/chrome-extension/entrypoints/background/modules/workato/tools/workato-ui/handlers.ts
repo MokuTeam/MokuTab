@@ -72,6 +72,55 @@ import type {
 // workato_ui_open_recipe
 // ---------------------------------------------------------------------------
 
+function safeUrlHost(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Resolve which tab `workato_ui_open_recipe` will activate or navigate:
+ *   1. An existing Workato app tab already open to `/recipes/<recipe_id>`.
+ *   2. Otherwise the first open Workato app tab (ignoring `args.tabId`, matching execution).
+ *   3. Otherwise `resolveTabId(args)`.
+ */
+export async function resolveOpenRecipeTargetTab(args: {
+  recipe_id?: unknown;
+  tabId?: number;
+  windowId?: number;
+}): Promise<{
+  targetTabId: number;
+  sameRecipeTab?: chrome.tabs.Tab;
+  originHost?: string;
+}> {
+  const allWorkatoTabs = await chrome.tabs.query({ url: WORKATO_URL_PATTERNS });
+  const workatoTabs = allWorkatoTabs.filter((t) => {
+    if (typeof t.id !== 'number' || typeof t.url !== 'string') return false;
+    const host = safeUrlHost(t.url);
+    return host !== '' && isWorkatoAppHost(host);
+  });
+  const matchPath =
+    typeof args?.recipe_id === 'number' && Number.isFinite(args.recipe_id)
+      ? `/recipes/${args.recipe_id}`
+      : null;
+  const sameRecipeTab = matchPath
+    ? workatoTabs.find((t) => typeof t.url === 'string' && t.url.includes(matchPath))
+    : undefined;
+  if (sameRecipeTab?.id !== undefined) {
+    const originHost = sameRecipeTab.url ? safeUrlHost(sameRecipeTab.url) || undefined : undefined;
+    return { targetTabId: sameRecipeTab.id, sameRecipeTab, originHost };
+  }
+  const anyWorkato = workatoTabs[0];
+  if (anyWorkato?.id !== undefined) {
+    const originHost = anyWorkato.url ? safeUrlHost(anyWorkato.url) || undefined : undefined;
+    return { targetTabId: anyWorkato.id, originHost };
+  }
+  const targetTabId = await resolveTabId(args);
+  return { targetTabId };
+}
+
 class WorkatoUiOpenRecipeImpl extends BaseBrowserToolExecutor {
   name = TOOL_NAMES.WORKATO_UI.OPEN_RECIPE;
 
@@ -84,25 +133,10 @@ class WorkatoUiOpenRecipeImpl extends BaseBrowserToolExecutor {
         );
       }
       const mode = args.mode === 'edit' ? 'edit' : 'view';
-
-      // Find any existing Workato tab on this same recipe. Restrict to
-      // session-bearing hosts (app.* subdomain); docs.workato.com / www etc
-      // would otherwise be picked as a navigation target.
-      const allWorkatoTabs = await chrome.tabs.query({ url: WORKATO_URL_PATTERNS });
-      const workatoTabs = allWorkatoTabs.filter(
-        (t) => typeof t.url === 'string' && isWorkatoAppHost(new URL(t.url).host),
-      );
       const matchPath = `/recipes/${args.recipe_id}`;
-      const sameRecipeTab = workatoTabs.find(
-        (t) => typeof t.url === 'string' && t.url.includes(matchPath),
-      );
-
-      let targetTabId: number;
-      let originHost: string | undefined;
+      const { targetTabId, sameRecipeTab, originHost } = await resolveOpenRecipeTargetTab(args);
 
       if (sameRecipeTab?.id) {
-        targetTabId = sameRecipeTab.id;
-        if (sameRecipeTab.url) originHost = new URL(sameRecipeTab.url).host;
         await chrome.tabs.update(targetTabId, { active: true });
         if (typeof sameRecipeTab.windowId === 'number') {
           await chrome.windows.update(sameRecipeTab.windowId, { focused: true });
@@ -117,15 +151,6 @@ class WorkatoUiOpenRecipeImpl extends BaseBrowserToolExecutor {
           });
         }
       } else {
-        // Use the active Workato tab as our nav target, otherwise fall back to
-        // active tab in current window.
-        const anyWorkato = workatoTabs.find((t) => typeof t.id === 'number');
-        if (anyWorkato?.id) {
-          targetTabId = anyWorkato.id;
-          if (anyWorkato.url) originHost = new URL(anyWorkato.url).host;
-        } else {
-          targetTabId = await resolveTabId(args);
-        }
         const origin = originHost ? `https://${originHost}` : 'https://app.workato.com';
         const url = `${origin}/recipes/${args.recipe_id}${mode === 'edit' ? '/edit' : ''}`;
         await chrome.tabs.update(targetTabId, { url, active: true });

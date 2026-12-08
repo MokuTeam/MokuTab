@@ -1293,7 +1293,14 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       let effectiveArgs: any = withSessionTarget(name, routed.args || {}, routingProfile);
       const allowedOnHeld = isAllowedOnHeldTab(name, effectiveArgs, installed);
       if (!allowedOnHeld && effectiveProfile) {
-        const directTabId = typeof effectiveArgs?.tabId === 'number' ? effectiveArgs.tabId : null;
+        const ownerNoteTabId =
+          name === 'chrome_owner_tabs' &&
+          effectiveArgs?.action === 'note' &&
+          typeof effectiveArgs?.tab_id === 'number'
+            ? effectiveArgs.tab_id
+            : null;
+        const directTabId =
+          typeof effectiveArgs?.tabId === 'number' ? effectiveArgs.tabId : ownerNoteTabId;
         if (directTabId !== null && viewerStreamManager.isHeld(effectiveProfile, directTabId)) {
           return heldByPersonResult();
         }

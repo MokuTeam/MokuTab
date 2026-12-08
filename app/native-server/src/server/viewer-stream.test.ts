@@ -497,11 +497,11 @@ describe('Viewer API phase 2 (WS /view/stream, input, takeover)', () => {
     const f1 = await viewer.nextMessage();
     expect(f1).toMatchObject({ type: 'frame', data: 'frame-1', ts: 1, source: 'screencast' });
 
-    // Unacked: ack with wrong ts is ignored; frame 2 is overwritten by frame 3 rather than queued.
+    // Unacked: ack with wrong ts is ignored (no frame delivered during wait); frame 2 is overwritten by frame 3.
     ext.pushMessage(NativeMessageType.VIEWER_FRAME, frame(2, 'screencast'));
     ext.pushMessage(NativeMessageType.VIEWER_FRAME, frame(3, 'screenshot'));
     viewer.sendJson({ type: 'ack', ts: 999 });
-    await new Promise((r) => setTimeout(r, 15));
+    await expect(viewer.nextMessage(60)).rejects.toThrow(/timed out/i);
     viewer.sendJson({ type: 'ack', ts: 1 });
 
     const f3 = await viewer.nextMessage();
@@ -637,7 +637,7 @@ describe('Viewer API phase 2 (WS /view/stream, input, takeover)', () => {
     router.close();
   });
 
-  test('enforces held_by_person on acting tools, leases, session pins, and browser functions while allowing read-only tools', async () => {
+  test('refuses acting tools on explicit tabId, lease, release, session pin, and chrome_owner_tabs note while held', async () => {
     const ext = connectProfile('work');
     const now = Date.now();
     bridgeLeases.add({
@@ -659,7 +659,6 @@ describe('Viewer API phase 2 (WS /view/stream, input, takeover)', () => {
     const router = createToolRouter({ sessionProfile: 'work' });
     const sentBefore = ext.sent.length;
 
-    // 1. Explicit tabId acting tool (chrome_javascript) refused.
     const jsRes = await router.handleToolCall('chrome_javascript', {
       tabId: 101,
       code: '1 + 1',
@@ -669,7 +668,6 @@ describe('Viewer API phase 2 (WS /view/stream, input, takeover)', () => {
       error: { code: 'held_by_person', message: 'a person has control of this tab; retry later' },
     });
 
-    // 2. Lease-targeted acting tool refused.
     const leaseClick = await router.handleToolCall('chrome_click_element', {
       lease: 'L1',
       selector: '#ok',
@@ -679,12 +677,21 @@ describe('Viewer API phase 2 (WS /view/stream, input, takeover)', () => {
       error: { code: 'held_by_person' },
     });
 
-    // 3. Releasing a held lease refused without deleting lease.
+    const noteRes = await router.handleToolCall('chrome_owner_tabs', {
+      action: 'note',
+      set: 'default',
+      tab_id: 101,
+      note: 'blocked',
+    });
+    expect(noteRes.isError).toBe(true);
+    expect(JSON.parse((noteRes.content[0] as any).text)).toMatchObject({
+      error: { code: 'held_by_person' },
+    });
+
     const relRes = await router.handleToolCall('chrome_release_tab', { lease: 'L1' });
     expect(relRes.isError).toBe(true);
     expect(bridgeLeases.get('L1')).toBeDefined();
 
-    // 4. Session-pinned call without explicit tabId refused (use tab 102, not leased to another session).
     const vPin = await connectViewer('profile=work&tab_id=102');
     await vPin.nextMessage();
     await vPin.nextMessage();
@@ -702,18 +709,38 @@ describe('Viewer API phase 2 (WS /view/stream, input, takeover)', () => {
     });
     vPin.close();
 
-    // Neither acting call reached the extension.
     expect(
       ext.sent.slice(sentBefore).filter((m) => m.type === NativeMessageType.CALL_TOOL),
     ).toEqual([]);
+    router.close();
+  });
 
-    // 5. Observe-only & read-only tools keep working on the held tab, while mutating variants stay refused.
-    // Hold tab 103 (no foreign lease) so explicit tabId observe calls do not hit foreign-lease guards.
+  test('allows read-only and observe-only calls on a held tab while refusing mutating variants', async () => {
+    const ext = connectProfile('work');
+    const now = Date.now();
+    bridgeLeases.add({
+      lease: 'L1',
+      profile: 'work',
+      tabId: 101,
+      windowId: 7,
+      owner: 'sess-1',
+      created_at: now,
+      last_used: now,
+    });
+
+    const viewer = await connectViewer('profile=work&tab_id=101');
+    await viewer.nextMessage();
+    await viewer.nextMessage();
+    viewer.sendJson({ type: 'take' });
+    await viewer.nextMessage();
+
     const vObs = await connectViewer('profile=work&tab_id=103');
     await vObs.nextMessage();
     await vObs.nextMessage();
     vObs.sendJson({ type: 'take' });
     await vObs.nextMessage();
+
+    const router = createToolRouter({ sessionProfile: 'work' });
 
     const observeCases: Array<[string, Record<string, unknown>]> = [
       ['chrome_read_page', { lease: 'L1' }],
@@ -745,7 +772,22 @@ describe('Viewer API phase 2 (WS /view/stream, input, takeover)', () => {
     }
     vObs.close();
 
-    // 5b. Tab hygiene & chrome_session_tabs close keep a held tab open.
+    // CALL_TOOL always attaches heldTabs (including []) and readOnly after release.
+    viewer.sendJson({ type: 'release' });
+    await viewer.nextMessage();
+    const afterRelease = await router.handleToolCall('chrome_read_page', { lease: 'L1' });
+    expect(afterRelease.isError).not.toBe(true);
+    const lastCallTool = ext.sent.filter((m) => m.type === NativeMessageType.CALL_TOOL).at(-1);
+    expect(lastCallTool?.payload).toMatchObject({
+      name: 'chrome_read_page',
+      heldTabs: [],
+      readOnly: true,
+    });
+    router.close();
+  });
+
+  test('keeps held tabs open across tab hygiene auto-close and chrome_session_tabs close', async () => {
+    const ext = connectProfile('work');
     const vHyg = await connectViewer('profile=work&tab_id=104');
     await vHyg.nextMessage();
     await vHyg.nextMessage();
@@ -780,9 +822,17 @@ describe('Viewer API phase 2 (WS /view/stream, input, takeover)', () => {
     ).toBe(false);
     vOwn.close();
     ownRouter.close();
+  });
 
-    // 6. Real chrome_fn_run through fnDeps().driverFor wrapper (no fake driver bypass):
-    //    refused with held_by_person, and a commit step leaves status as 'failed' (not 'unknown').
+  test('refuses chrome_fn_run on a held tab via driverFor and allows commit retry with same dedupe key after release', async () => {
+    const ext = connectProfile('work');
+    const viewer = await connectViewer('profile=work&tab_id=101');
+    await viewer.nextMessage();
+    await viewer.nextMessage();
+    viewer.sendJson({ type: 'take' });
+    await viewer.nextMessage();
+
+    const router = createToolRouter({ sessionProfile: 'work' });
     ext.nextOpenTabId = 101;
     try {
       const readFnRes = await router.handleToolCall('chrome_fn_run', {
@@ -804,16 +854,32 @@ describe('Viewer API phase 2 (WS /view/stream, input, takeover)', () => {
         },
       });
 
+      const commitDef = {
+        name: 'viewer.real.driver.commit',
+        description: 'Verify refused commit step does not block dedupe retry',
+        kind: 'write',
+        params: {
+          type: 'object',
+          properties: { key: { type: 'string' } },
+          required: ['key'],
+        },
+        dedupe_key: '{{args.key}}',
+        target: { url: 'https://example.com/', host: 'example.com' },
+        steps: [
+          {
+            id: 'c1',
+            type: 'tool',
+            tool: 'chrome_click_element',
+            commit: true,
+            args: { selector: '#send' },
+          },
+        ],
+      };
+
       const commitFnRes = await router.handleToolCall('chrome_fn_run', {
         confirm: true,
-        definition: {
-          name: 'viewer.real.driver.commit',
-          description: 'Verify refused commit step stays failed, not unknown',
-          kind: 'write',
-          params: { type: 'object', properties: {} },
-          target: { url: 'https://example.com/', host: 'example.com' },
-          steps: [{ id: 'c1', type: 'js', commit: true, code: 'return 1;' }],
-        },
+        params: { key: 'retry-k1' },
+        definition: commitDef,
       });
       expect(commitFnRes.isError).toBe(true);
       expect(JSON.parse((commitFnRes.content[0] as any).text)).toMatchObject({
@@ -823,23 +889,81 @@ describe('Viewer API phase 2 (WS /view/stream, input, takeover)', () => {
           message: 'a person has control of this tab; retry later',
         },
       });
+
+      // After release, retrying with the same dedupe key runs cleanly.
+      viewer.sendJson({ type: 'release' });
+      await viewer.nextMessage();
+      const retryRes = await router.handleToolCall('chrome_fn_run', {
+        confirm: true,
+        params: { key: 'retry-k1' },
+        definition: commitDef,
+      });
+      expect(retryRes.isError).not.toBe(true);
+      expect(JSON.parse((retryRes.content[0] as any).text)).toMatchObject({
+        status: 'ok',
+      });
     } finally {
       resetFnRuntime();
+      router.close();
     }
+  });
 
-    // 7. CALL_TOOL always sends heldTabs (even []) and readOnly after release.
-    viewer.sendJson({ type: 'release' });
-    await viewer.nextMessage();
-    const afterRelease = await router.handleToolCall('chrome_read_page', { lease: 'L1' });
-    expect(afterRelease.isError).not.toBe(true);
-    const lastCallTool = ext.sent.filter((m) => m.type === NativeMessageType.CALL_TOOL).at(-1);
-    expect(lastCallTool?.payload).toMatchObject({
-      name: 'chrome_read_page',
-      heldTabs: [],
-      readOnly: true,
+  test('ignores orphaned START continuation when last viewer leaves and another rejoins mid-start', async () => {
+    const ext = connectProfile('work');
+    const replies: Array<(data: any) => void> = [];
+    ext.onViewerStart = (_payload, reply) => {
+      replies.push(reply);
+    };
+
+    const p1 = connectViewer('profile=work&tab_id=101');
+    await new Promise((r) => setTimeout(r, 20));
+    expect(replies).toHaveLength(1);
+
+    // First viewer leaves while START #1 is still in flight -> detach sends VIEWER_STOP.
+    const c1 = await p1;
+    c1.close();
+    await new Promise((r) => setTimeout(r, 20));
+    const stopCountAfterDetach = ext.sent.filter(
+      (m) => m.type === NativeMessageType.VIEWER_STOP,
+    ).length;
+    expect(stopCountAfterDetach).toBe(1);
+
+    // Second viewer joins -> START #2 goes out.
+    const p2 = connectViewer('profile=work&tab_id=101');
+    await new Promise((r) => setTimeout(r, 20));
+    expect(replies).toHaveLength(2);
+
+    // Resolving orphaned START #1 must not send another VIEWER_STOP that kills START #2.
+    replies[0]({ ok: true, url: 'https://example.com/1', title: 'Stale' });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(ext.sent.filter((m) => m.type === NativeMessageType.VIEWER_STOP)).toHaveLength(
+      stopCountAfterDetach,
+    );
+
+    replies[1]({ ok: true, url: 'https://example.com/2', title: 'Fresh' });
+    const c2 = await p2;
+    expect(await c2.nextMessage()).toMatchObject({ type: 'meta', title: 'Fresh' });
+    expect(await c2.nextMessage()).toEqual({ type: 'control', holder: 'agent' });
+
+    ext.pushMessage(NativeMessageType.VIEWER_FRAME, {
+      tabId: 101,
+      data: 'alive-frame',
+      width: 640,
+      height: 400,
+      device_scale: 1,
+      viewport_width: 1280,
+      viewport_height: 800,
+      page_scale_factor: 1,
+      offset_top: 0,
+      ts: 55,
+      source: 'screencast',
     });
-
-    router.close();
+    expect(await c2.nextMessage()).toMatchObject({
+      type: 'frame',
+      data: 'alive-frame',
+      ts: 55,
+    });
+    c2.close();
   });
 
   test('serializes concurrent VIEWER_START, handles no_profile, no_tab, reconnect profile_gone, tab_closed, and max 8 streams', async () => {
@@ -1070,6 +1194,65 @@ describe('ViewerStreamManager timers (fake timers)', () => {
     expect(paintedSock.messages.some((m) => m.type === 'error' && m.code === 'not_painting')).toBe(
       true,
     );
+
+    mgr.resetForTests();
+    mgr.uninstall();
+  });
+
+  test('suppresses false not_painting on a visible static page when extension sends VIEWER_HEARTBEAT', async () => {
+    let frameHandler: ((profile: string, payload: any) => void) | null = null;
+    let heartbeatHandler: ((profile: string, payload: any) => void) | null = null;
+    const mockRegistry = {
+      onMessage: (type: string, fn: any) => {
+        if (type === NativeMessageType.VIEWER_FRAME) frameHandler = fn;
+        if (type === NativeMessageType.VIEWER_HEARTBEAT) heartbeatHandler = fn;
+        return () => undefined;
+      },
+      onRegister: () => () => undefined,
+      onDeregister: () => () => undefined,
+      getConnectionSerial: () => 1,
+      sendRequest: jest.fn(async () => ({
+        status: 'success',
+        data: { ok: true, url: 'https://example.com/', title: 'Static' },
+      })),
+    } as any;
+
+    const mgr = new ViewerStreamManager();
+    mgr.install(mockRegistry);
+
+    const sock = new FakeViewerSocket();
+    await mgr.attach(sock as unknown as ViewerWebSocket, {
+      profile: 'work',
+      tabId: 303,
+      maxWidth: 1280,
+      maxHeight: 800,
+      quality: 60,
+    });
+
+    frameHandler?.('work', {
+      tabId: 303,
+      data: 'initial',
+      width: 640,
+      height: 400,
+      device_scale: 1,
+      viewport_width: 1280,
+      viewport_height: 800,
+      page_scale_factor: 1,
+      offset_top: 0,
+      ts: 1000,
+      source: 'screencast',
+    });
+
+    for (let i = 0; i < 8; i++) {
+      jest.advanceTimersByTime(1500);
+      heartbeatHandler?.('work', { tabId: 303 });
+    }
+    expect(sock.messages.filter((m) => m.type === 'frame')).toHaveLength(1);
+    expect(sock.messages.some((m) => m.type === 'error' && m.code === 'not_painting')).toBe(false);
+
+    // Once heartbeats stop, 10 s later not_painting fires.
+    jest.advanceTimersByTime(NOT_PAINTING_TIMEOUT_MS);
+    expect(sock.messages.some((m) => m.type === 'error' && m.code === 'not_painting')).toBe(true);
 
     mgr.resetForTests();
     mgr.uninstall();

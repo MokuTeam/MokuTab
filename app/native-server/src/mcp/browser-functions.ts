@@ -702,6 +702,8 @@ async function runToEnd(
   const { deps } = opts;
   const started = deps.now();
   const runner = new FnRunner(driverWithBridgeTools(deps, profile), opts.signal, deps.vault, {
+    // Check held state before writing commit_start so a refused commit does not burn dedupe.
+    isTabHeld: (tabId) => deps.isTabHeld?.(profile, tabId) === true,
     // Written before the commit runs: a bridge that dies mid-commit still blocks a duplicate.
     onCommitStart: (s) => {
       appendQuietly(

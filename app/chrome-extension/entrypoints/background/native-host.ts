@@ -43,6 +43,7 @@ const viewerCapture = new ViewerCaptureManager({
   onFrame: (frame) => sendViewerPush(NativeMessageType.VIEWER_FRAME, frame),
   onMeta: (meta) => sendViewerPush(NativeMessageType.VIEWER_META, meta),
   onEvent: (event) => sendViewerPush(NativeMessageType.VIEWER_EVENT, event),
+  onHeartbeat: (heartbeat) => sendViewerPush(NativeMessageType.VIEWER_HEARTBEAT, heartbeat),
 });
 
 let nativePort: chrome.runtime.Port | null = null;

@@ -152,10 +152,23 @@ export class FnRunsLog {
   findDuplicate(fn: string, dedupe: string, since: number): FnRunRecord | null {
     // A commit_start line (status unknown) counts on its own: once a commit
     // has started, every final outcome (ok or unknown) blocks a repeat anyway,
-    // and without a final line the bridge died mid-commit.
+    // and without a final line the bridge died mid-commit. If the final run
+    // line came back failed without committing (for example held_by_person),
+    // release that run's commit_start marker so a retry is not blocked.
+    const records = this.recent({ fn, since });
+    const releasedRuns = new Set<string>();
+    for (const r of records) {
+      if (r.phase !== 'commit_start' && r.status === 'failed' && !r.committed) {
+        releasedRuns.add(r.run_id);
+      }
+    }
     return (
-      this.recent({ fn, since }).find(
-        (r) => r.dedupe === dedupe && r.committed && (r.status === 'ok' || r.status === 'unknown'),
+      records.find(
+        (r) =>
+          r.dedupe === dedupe &&
+          r.committed &&
+          !(r.phase === 'commit_start' && releasedRuns.has(r.run_id)) &&
+          (r.status === 'ok' || r.status === 'unknown'),
       ) ?? null
     );
   }

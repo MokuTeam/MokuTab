@@ -166,7 +166,7 @@ The extension attaches to the watched tab through its shared debugger session ma
 
 - **Visible tab (`document.visibilityState === "visible"`):** `Page.startScreencast` (`format: "jpeg"`, `quality`, `maxWidth`, `maxHeight`), capped at **10 fps** (each frame ack waits until at least `100 ms` after the previous ack batch, without dropping queued session IDs). Frames carry `"source": "screencast"`.
 - **Hidden tab (background tab, occluded window, or minimized window):** Chrome suspends screencast frames on hidden tabs, so the extension falls back to `Page.captureScreenshot` clipped to the viewport and scaled to fit `max_width x max_height` (accounting for device pixel ratio), polled at **2 fps** (`500 ms`) while watching and **5 fps** (`200 ms`) while held by a person. Frames carry `"source": "screenshot"`.
-- Visibility transitions switch automatically between screencast and screenshot polling via `Page.screencastVisibilityChanged` (with `tabs.onActivated`, a 1 s grace period ignoring trailing screencast frames after hiding, and a 1.5 s stalled-screencast visibility probe).
+- Visibility transitions switch automatically between screencast and screenshot polling via `Page.screencastVisibilityChanged` (with `tabs.onActivated`, a 1 s grace period ignoring trailing screencast frames after hiding, and a 1.5 s stalled-screencast visibility probe). On a healthy visible static page that has already painted at least one frame, the 1.5 s probe sees `document.visibilityState === "visible"`, re-arms the probe without sending duplicate frames to viewers, and sends an internal extension-to-bridge heartbeat so `not_painting` does not fire on idle static content.
 - The newest frame per tab is cached on the bridge, so a viewer joining a static tab receives the latest frame right away.
 
 ### Server to client messages
@@ -183,7 +183,7 @@ The extension attaches to the watched tab through its shared debugger session ma
   - `held_by_other_viewer`: returned if `take` is sent while another viewer already holds control; leaves current control unchanged.
   - `not_holder`: returned if input (`mouse`, `wheel`, `key`, `text`) is sent by a viewer that does not currently hold control; nothing is sent to the browser.
   - `too_many_streams`: returned when opening a 9th concurrent stream on the bridge, followed by closing the socket.
-  - `not_painting`: sent whenever 10 s elapse without a frame from either capture source (on initial attach or mid-stream).
+  - `not_painting`: sent whenever 10 s elapse without a frame from either capture source (on initial attach or mid-stream, unless suppressed after initial paint by the internal probe heartbeat confirming a live visible static page).
   - `input_failed`: sent with fixed text (never echoing client payload) if delivering a holder's input event to the browser fails.
   - `tab_closed`: sent if the watched tab is closed mid-stream, followed by closing the WebSocket.
   - `profile_gone`: sent if the Chrome profile disconnects or reconnects mid-stream (or disconnects during start), followed by closing the WebSocket.
@@ -206,6 +206,8 @@ Phase 2 (built). While a person holds control of a tab (`holder.kind === "person
 - Acting agent calls targeting that tab (explicit `tabId`, leases, session pins, browser functions, owner set `close`, URL/id-resolved tabless calls, and tabless `chrome_navigate` while the active tab is held) are refused with error code `held_by_person` and message `"a person has control of this tab; retry later"`.
 - Calls waiting in a tab's execution queue re-check `held_by_person` right before running; a call already executing when `take` arrives finishes without cancellation.
 - Auto-close and session-close cleanup leave held tabs open.
+- `chrome_network_capture` with `action: "stop"` stays refused on a held tab because stopping tears down active capture listeners and buffers, mutating capture state.
+- Plain `chrome_screenshot` (no `fullPage` or `selector`) uses CDP viewport capture on hidden tabs without moving them; if CDP capture fails on a hidden held tab, the extension refuses the hidden-tab window-move fallback with `held_by_person` instead of moving the tab.
 - Read-only and observe-only calls stay allowed while a tab is held:
   - Every tool declared with `readOnlyHint: true` (for example `chrome_read_page`, `chrome_snapshot`, `chrome_search_page`, `chrome_find_elements`, `get_windows_and_tabs`).
   - `chrome_screenshot` without `fullPage` or `selector` (plain viewport screenshot).

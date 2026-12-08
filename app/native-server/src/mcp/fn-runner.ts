@@ -172,6 +172,8 @@ export interface RunnerHooks {
    * leaves a record that blocks a duplicate.
    */
   onCommitStart?(state: RunState, step: FnStep): void;
+  /** True when a viewer currently controls this run's tab. */
+  isTabHeld?(tabId: number): boolean;
 }
 
 class StepError extends Error {
@@ -384,6 +386,9 @@ export class FnRunner {
         if (step.commit) {
           const hostError = await this.hostMismatch(state);
           if (hostError) throw new StepError(hostError);
+          if (state.tabId !== null && this.hooks.isTabHeld?.(state.tabId)) {
+            throw new StepError('a person has control of this tab; retry later', 'held_by_person');
+          }
           commitStarted = true;
           this.hooks.onCommitStart?.(state, step);
         }

@@ -5,6 +5,7 @@ import {
   type ViewerEventPayload,
   type ViewerFramePayload,
   type ViewerFrameSource,
+  type ViewerHeartbeatPayload,
   type ViewerInputPayload,
   type ViewerMetaPayload,
   type ViewerMouseButton,
@@ -355,6 +356,9 @@ export class ViewerStreamManager {
       registry.onMessage(NativeMessageType.VIEWER_EVENT, (profile, payload) => {
         this.handleEvent(profile, payload as ViewerEventPayload);
       }),
+      registry.onMessage(NativeMessageType.VIEWER_HEARTBEAT, (profile, payload) => {
+        this.handleHeartbeat(profile, payload as ViewerHeartbeatPayload);
+      }),
       registry.onRegister((profile) => {
         this.handleProfileRegister(profile);
       }),
@@ -659,25 +663,17 @@ export class ViewerStreamManager {
           group.captureCeiling = prev;
           return res;
         }
+        // Detach already sent VIEWER_STOP when the last viewer left; never send a
+        // duplicate STOP from this continuation or we could kill a newer group's START.
+        if (this.tabGroups.get(group.key) !== group || group.viewerIds.size === 0) {
+          return res;
+        }
         group.lastMeta = {
           url: res.url,
           title: res.title,
           ...(res.width !== undefined ? { width: res.width } : {}),
           ...(res.height !== undefined ? { height: res.height } : {}),
         };
-        if (group.viewerIds.size === 0) {
-          if (this.registry.getConnectionSerial(group.profile) !== null) {
-            void this.registry
-              .sendRequest(
-                group.profile,
-                { tabId: group.tabId },
-                NativeMessageType.VIEWER_STOP,
-                VIEWER_INPUT_TIMEOUT_MS,
-              )
-              .catch(() => {});
-          }
-          return res;
-        }
         if (group.holder && this.registry.getConnectionSerial(group.profile) !== null) {
           void this.registry
             .sendRequest(
@@ -786,6 +782,19 @@ export class ViewerStreamManager {
     const group = this.tabGroups.get(groupKey(profile, payload.tabId));
     if (!group) return;
     this.closeGroupWithError(group, payload.code, payload.message);
+  }
+
+  private handleHeartbeat(profile: string, payload: ViewerHeartbeatPayload): void {
+    if (!payload || typeof payload.tabId !== 'number') return;
+    const group = this.tabGroups.get(groupKey(profile, payload.tabId));
+    if (!group) return;
+    for (const viewerId of group.viewerIds) {
+      const viewer = this.viewers.get(viewerId);
+      if (!viewer || viewer.closed || viewer.notPaintingSent || viewer.lastSentFrameTs === null) {
+        continue;
+      }
+      this.armNotPaintingTimer(viewer);
+    }
   }
 
   private handleProfileRegister(profile: string): void {
