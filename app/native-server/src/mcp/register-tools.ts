@@ -117,6 +117,7 @@ function fnDeps(): FnDeps {
           const p = payload as Record<string, any> | undefined;
           if (
             (type === NativeMessageType.AGENT_TAB_NAVIGATE ||
+              type === NativeMessageType.AGENT_TAB_PASTE ||
               type === NativeMessageType.AGENT_TAB_CLOSE) &&
             typeof p?.tabId === 'number' &&
             viewerStreamManager.isHeld(target, p.tabId)
@@ -149,11 +150,20 @@ function fnDeps(): FnDeps {
       activeProfile: () => profileRegistry.getActiveProfile(),
       now: () => Date.now(),
       isTabHeld: (profile, tabId) => viewerStreamManager.isHeld(profile, tabId),
+      onTabHoldEnd: (profile, tabId, cb) => viewerStreamManager.onHoldEnd(profile, tabId, cb),
       callBridgeTool: (name, args, profile, timeoutMs) =>
         callModuleToolForFunction(name, args, profile, timeoutMs),
     };
   }
   return fnDepsInstance;
+}
+
+/**
+ * @internal
+ * Test hook: drop the cached fnDeps instance so env overrides take effect.
+ */
+export function resetFnDepsForTest(): void {
+  fnDepsInstance = null;
 }
 
 /**

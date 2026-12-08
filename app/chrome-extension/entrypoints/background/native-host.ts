@@ -18,6 +18,7 @@ import {
   groupAgentTabs,
   navigateAgentTab,
   openAgentTab,
+  pasteAgentTab,
 } from './agent-tabs';
 import { runWatchProbe } from './watch-probe';
 import { applyBridgeModulesState, clearModuleStates, moduleExplicitlyOn } from './extension-module';
@@ -569,6 +570,7 @@ async function connectWebSocket(port: number): Promise<boolean> {
             message.type === NativeMessageType.AGENT_TAB_CLOSE ||
             message.type === NativeMessageType.AGENT_TAB_INFO ||
             message.type === NativeMessageType.AGENT_TAB_NAVIGATE ||
+            message.type === NativeMessageType.AGENT_TAB_PASTE ||
             message.type === NativeMessageType.AGENT_TAB_GROUP) &&
           message.requestId
         ) {
@@ -581,12 +583,14 @@ async function connectWebSocket(port: number): Promise<boolean> {
                   ? await agentTabInfo(message.payload ?? {})
                   : message.type === NativeMessageType.AGENT_TAB_NAVIGATE
                     ? await navigateAgentTab(message.payload ?? {})
-                    : message.type === NativeMessageType.AGENT_TAB_GROUP
-                      ? await groupAgentTabs(message.payload ?? {})
-                      : await closeAgentTab(message.payload?.tabId, {
-                          skipIfFocused: message.payload?.skip_if_focused === true,
-                          skipIfKept: message.payload?.skip_if_kept === true,
-                        });
+                    : message.type === NativeMessageType.AGENT_TAB_PASTE
+                      ? await pasteAgentTab(message.payload ?? {})
+                      : message.type === NativeMessageType.AGENT_TAB_GROUP
+                        ? await groupAgentTabs(message.payload ?? {})
+                        : await closeAgentTab(message.payload?.tabId, {
+                            skipIfFocused: message.payload?.skip_if_focused === true,
+                            skipIfKept: message.payload?.skip_if_kept === true,
+                          });
             payload = { status: 'success', data };
           } catch (error) {
             payload = {

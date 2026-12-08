@@ -22,6 +22,7 @@ import {
   HELPER_PREFIX,
   isFunctionName,
   isHelperName,
+  usesFocusOrPaste,
   validateDefinition,
   validateHelper,
   type FnDefinition,
@@ -336,6 +337,13 @@ export class FnRegistry {
           `(git -C "${this.dir}" commit); only a person-made commit lets it run.`,
       );
     }
+    if (usesFocusOrPaste(input as FnDefinition)) {
+      throw new SaveRefused(
+        `functions that use focus or paste are never saved by chrome_fn_save. Write ` +
+          `${this.fileFor(name)} by hand (bump version) and commit it yourself ` +
+          `(git -C "${this.dir}" commit); only a person-made commit lets it run.`,
+      );
+    }
 
     // Initialized under the lock: two first saves at once must not both run git init.
     return this.withLock(async () => {
@@ -354,6 +362,12 @@ export class FnRegistry {
         if ((current.definition as any)?.vault !== undefined) {
           throw new SaveRefused(
             `"${name}" types vault values and is maintained by hand; chrome_fn_save does not replace it. ` +
+              `Edit ${file} and commit it yourself.`,
+          );
+        }
+        if (usesFocusOrPaste(current.definition as FnDefinition)) {
+          throw new SaveRefused(
+            `"${name}" uses focus or paste and is maintained by hand; chrome_fn_save does not replace it. ` +
               `Edit ${file} and commit it yourself.`,
           );
         }

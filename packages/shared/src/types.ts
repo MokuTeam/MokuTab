@@ -31,6 +31,8 @@ export enum NativeMessageType {
   // only, so they work on pages CDP cannot attach to.
   AGENT_TAB_INFO = 'agent_tab_info',
   AGENT_TAB_NAVIGATE = 'agent_tab_navigate',
+  // Focuses an element and dispatches a CDP paste command in a function tab, returning only the new value length.
+  AGENT_TAB_PASTE = 'agent_tab_paste',
   // Bridge -> extension: run a chrome_watch_start script in its tabs (one tick)
   WATCH_PROBE = 'watch_probe',
   // Module switch, one per machine, kept in the bridge. Extension -> bridge

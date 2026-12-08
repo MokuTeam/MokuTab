@@ -203,9 +203,20 @@ interface TabWatchGroup {
     viewerId: string;
     since: string;
     idleTimer: ReturnType<typeof setTimeout>;
+    onEnd: Set<() => void>;
   } | null;
   lastMeta: { url: string; title: string; width?: number; height?: number } | null;
   lastFrame: ViewerFrameWire | null;
+}
+
+function fireHoldEnd(callbacks: Iterable<() => void>): void {
+  for (const cb of callbacks) {
+    try {
+      cb();
+    } catch {
+      // Ignore teardown listener failures.
+    }
+  }
 }
 
 const VALID_MOUSE_BUTTONS = new Set<ViewerMouseButton>(['left', 'middle', 'right', 'none']);
@@ -391,6 +402,20 @@ export class ViewerStreamManager {
     return Boolean(group?.holder);
   }
 
+  /** Run `cb` once the current person holding this tab releases control; if not held, runs immediately. */
+  public onHoldEnd(profile: string, tabId: number, cb: () => void): () => void {
+    const group = this.tabGroups.get(groupKey(profile, tabId));
+    const holder = group?.holder;
+    if (!holder) {
+      fireHoldEnd([cb]);
+      return () => {};
+    }
+    holder.onEnd.add(cb);
+    return () => {
+      holder.onEnd.delete(cb);
+    };
+  }
+
   public heldTabIdsIn(profile: string): number[] {
     const ids: number[] = [];
     for (const group of this.tabGroups.values()) {
@@ -519,6 +544,9 @@ export class ViewerStreamManager {
   }
 
   public closeAll(): void {
+    for (const group of this.tabGroups.values()) {
+      if (group.holder) group.holder.onEnd.clear();
+    }
     const allViewers = [...this.viewers.values()];
     for (const viewer of allViewers) {
       closeSocketQuietly(viewer.socket, 1001, 'server stopping');
@@ -822,8 +850,11 @@ export class ViewerStreamManager {
   }
 
   private closeGroupWithError(group: TabWatchGroup, code: string, message: string): void {
+    let heldEnded: Array<() => void> = [];
     if (group.holder) {
       clearTimeout(group.holder.idleTimer);
+      heldEnded = [...group.holder.onEnd];
+      group.holder.onEnd.clear();
       group.holder = null;
     }
     this.tabGroups.delete(group.key);
@@ -842,6 +873,9 @@ export class ViewerStreamManager {
         sendJson(viewer.socket, { type: 'error', code, message });
         closeSocketQuietly(viewer.socket, 1000, code);
       }
+    }
+    if (heldEnded.length > 0 && code !== 'tab_closed' && code !== 'profile_gone') {
+      fireHoldEnd(heldEnded);
     }
   }
 
@@ -883,6 +917,7 @@ export class ViewerStreamManager {
       viewerId: viewer.id,
       since,
       idleTimer: this.createIdleTimer(group),
+      onEnd: new Set(),
     };
 
     if (this.registry.getConnectionSerial(group.profile) !== null) {
@@ -904,13 +939,20 @@ export class ViewerStreamManager {
     }
   }
 
-  private releaseHold(group: TabWatchGroup, notifyExtension = true): void {
-    if (!group.holder) return;
+  private releaseHold(
+    group: TabWatchGroup,
+    notifyExtension = true,
+    fireEnd = true,
+  ): Array<() => void> {
+    if (!group.holder) return [];
     clearTimeout(group.holder.idleTimer);
+    const onEnd = [...group.holder.onEnd];
+    group.holder.onEnd.clear();
     group.holder = null;
 
+    let extDone: Promise<unknown> | null = null;
     if (notifyExtension && this.registry.getConnectionSerial(group.profile) !== null) {
-      void this.registry
+      extDone = this.registry
         .sendRequest(
           group.profile,
           { tabId: group.tabId, held: false },
@@ -926,6 +968,12 @@ export class ViewerStreamManager {
         sendJson(v.socket, { type: 'control', holder: 'agent' });
       }
     }
+
+    if (fireEnd && onEnd.length > 0) {
+      if (extDone) void extDone.finally(() => fireHoldEnd(onEnd));
+      else fireHoldEnd(onEnd);
+    }
+    return onEnd;
   }
 
   private detachViewer(viewer: ViewerConnection): void {
@@ -943,14 +991,16 @@ export class ViewerStreamManager {
     if (!group) return;
 
     group.viewerIds.delete(viewer.id);
+    const isLastViewer = group.viewerIds.size === 0;
+    let deferredHoldEnd: Array<() => void> = [];
     if (group.holder?.viewerId === viewer.id) {
-      this.releaseHold(group, group.viewerIds.size > 0);
+      deferredHoldEnd = this.releaseHold(group, !isLastViewer, !isLastViewer);
     }
 
-    if (group.viewerIds.size === 0) {
+    if (isLastViewer) {
       this.tabGroups.delete(key);
       if (this.registry.getConnectionSerial(group.profile) !== null) {
-        void this.registry
+        const stopDone = this.registry
           .sendRequest(
             group.profile,
             { tabId: group.tabId },
@@ -958,6 +1008,11 @@ export class ViewerStreamManager {
             VIEWER_INPUT_TIMEOUT_MS,
           )
           .catch(() => {});
+        if (deferredHoldEnd.length > 0) {
+          void stopDone.finally(() => fireHoldEnd(deferredHoldEnd));
+        }
+      } else if (deferredHoldEnd.length > 0) {
+        fireHoldEnd(deferredHoldEnd);
       }
     }
   }

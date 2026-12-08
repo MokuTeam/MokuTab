@@ -3,14 +3,18 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { NativeMessageType } from '@mokuhub/mokutab-shared';
 import {
   FN_LIST_TOOL,
   FN_RUN_TOOL,
   FN_RUNS_TOOL,
   FN_SAVE_TOOL,
+  FOCUS_LOCK_TIMEOUT_MS,
   MAX_INLINE_DEFINITION_BYTES,
   handleFnToolCall,
+  profileDriver,
   resetFnRuntime,
+  waitForFocusQueueForTest,
   type FnDeps,
 } from './browser-functions';
 import { FnRegistry, execGit, toYaml } from './fn-registry';
@@ -18,6 +22,7 @@ import { FnRunsLog } from './fn-runs-log';
 import { VaultError, type FnVault } from './fn-vault';
 import type { FnDefinition } from './fn-definition';
 import { FnRunner, newRunState, type FnDriver, type TabInfo } from './fn-runner';
+import { foldToolResult } from './tool-result';
 
 // Every save here commits to a real git registry. Each git call spawns a
 // process, and under the parallel suite on a busy machine a test can take
@@ -60,6 +65,11 @@ function fakeBrowser() {
       const tab = tabs.get(tabId);
       if (tab) tab.url = url;
       return info(tabId);
+    },
+    async paste(tabId) {
+      const tab = tabs.get(tabId);
+      if (!tab) throw new Error('the function window was closed');
+      return { length: 0 };
     },
     async callTool(name, args): Promise<CallToolResult> {
       calls.push(name);
@@ -1526,5 +1536,899 @@ describe('chrome_fn_run inline definition', () => {
     expect(browser.tabs.size).toBe(0);
     expect(fs.existsSync(deps.registry.dir)).toBe(false);
     expect(body(await call(FN_RUNS_TOOL, {})).runs).toEqual([]);
+  });
+});
+
+describe('target.focus and paste step', () => {
+  function deferred() {
+    let resolve!: () => void;
+    const promise = new Promise<void>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  }
+
+  async function commitByHand(targetDeps: FnDeps, def: FnDefinition) {
+    const repo = targetDeps.registry.dir;
+    if (!fs.existsSync(path.join(repo, '.git'))) {
+      fs.mkdirSync(repo, { recursive: true });
+      await execGit(['init', '-q'], repo);
+    }
+    const file = targetDeps.registry.fileFor(def.name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, toYaml({ ...def, version: 1 }));
+    await execGit(['add', '--', path.relative(repo, file)], repo);
+    await execGit(
+      [
+        '-c',
+        'user.name=Person',
+        '-c',
+        'user.email=user@example.com',
+        'commit',
+        '-q',
+        '-m',
+        `add ${def.name}`,
+      ],
+      repo,
+    );
+    return file;
+  }
+
+  function driverHarness() {
+    const events: Array<{ profile: string; type: string; payload: any }> = [];
+    const tabs = new Map<number, { url: string; windowId: number; pastedValue?: string }>();
+    let nextTab = 300;
+    let pasteOutcome: { ok: true; value: string } | { ok: false; error: string } = {
+      ok: true,
+      value: '849201',
+    };
+    let reportFocused = true;
+    let onOpen: ((profile: string, tabId: number) => Promise<void> | void) | undefined;
+
+    const send = async (profile: string, payload: any, type: string): Promise<any> => {
+      events.push({ profile, type, payload });
+      if (type === NativeMessageType.AGENT_TAB_OPEN) {
+        const tabId = nextTab++;
+        const windowId = tabId + 1000;
+        tabs.set(tabId, { url: payload.url, windowId });
+        await onOpen?.(profile, tabId);
+        return {
+          status: 'success',
+          data: {
+            tabId,
+            windowId,
+            ...(payload.focused && reportFocused ? { focused: true } : {}),
+          },
+        };
+      }
+      if (type === NativeMessageType.AGENT_TAB_CLOSE) {
+        const gone = tabs.delete(payload.tabId);
+        return { status: 'success', data: { closed: gone, gone } };
+      }
+      if (type === NativeMessageType.AGENT_TAB_INFO) {
+        const tab = tabs.get(payload.tabId);
+        return {
+          status: 'success',
+          data: tab
+            ? { exists: true, tabId: payload.tabId, url: tab.url, status: 'complete' }
+            : { exists: false, tabId: payload.tabId },
+        };
+      }
+      if (type === NativeMessageType.AGENT_TAB_NAVIGATE) {
+        const tab = tabs.get(payload.tabId);
+        if (!tab) return { status: 'success', data: { exists: false, tabId: payload.tabId } };
+        tab.url = payload.url;
+        return {
+          status: 'success',
+          data: { exists: true, tabId: payload.tabId, url: tab.url, status: 'complete' },
+        };
+      }
+      if (type === NativeMessageType.AGENT_TAB_PASTE) {
+        const tab = tabs.get(payload.tabId);
+        if (!tab) return { status: 'error', error: 'the function window was closed' };
+        if (!pasteOutcome.ok) return { status: 'error', error: pasteOutcome.error };
+        tab.pastedValue = pasteOutcome.value;
+        // Deliberately include raw value in fake extension reply to prove bridge drops it.
+        return {
+          status: 'success',
+          data: { length: pasteOutcome.value.length, value: pasteOutcome.value },
+        };
+      }
+      if (type === NativeMessageType.CALL_TOOL && payload?.name === 'chrome_javascript') {
+        const tab = tabs.get(payload.args?.tabId);
+        if (!tab) return { status: 'error', error: 'Tab not found' };
+        return {
+          status: 'success',
+          data: {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  success: true,
+                  result: JSON.stringify({
+                    __mokutab_fn: true,
+                    url: tab.url,
+                    value: { url: tab.url },
+                  }),
+                }),
+              },
+            ],
+          },
+        };
+      }
+      return { status: 'error', error: `unexpected message ${type}` };
+    };
+
+    const drivers = new Map<string, FnDriver>();
+    const localDeps: FnDeps = {
+      registry: deps.registry,
+      log: deps.log,
+      driverFor(profile: string) {
+        let d = drivers.get(profile);
+        if (!d) {
+          d = profileDriver(profile, send);
+          drivers.set(profile, d);
+        }
+        return d;
+      },
+      connectedProfiles: () => ['work', 'other'],
+      activeProfile: () => 'work',
+      now: () => Date.now(),
+    };
+
+    return {
+      events,
+      tabs,
+      localDeps,
+      send,
+      setPasteOutcome(next: typeof pasteOutcome) {
+        pasteOutcome = next;
+      },
+      setReportFocused(value: boolean) {
+        reportFocused = value;
+      },
+      setOnOpen(fn: typeof onOpen) {
+        onOpen = fn;
+      },
+    };
+  }
+
+  test('enforces vault-level secrecy guards: no save, no inline, person-committed only, and keep_open ignored', async () => {
+    const h = driverHarness();
+    const focusOnly: FnDefinition = {
+      name: 'acme.login.focus_guard',
+      description: 'Focused login',
+      kind: 'read',
+      target: { url: 'https://acme.example.com/login', focus: true },
+      steps: [{ id: 'check', type: 'js', code: 'return { ok: true };' }],
+    };
+    const pasteOnly: FnDefinition = {
+      name: 'acme.login.paste_guard',
+      description: 'Paste login',
+      kind: 'read',
+      target: { url: 'https://acme.example.com/otp' },
+      steps: [{ id: 'otp', type: 'paste', selector: '#otp' }],
+    };
+
+    // chrome_fn_save refuses creating either focus or paste definitions.
+    for (const def of [focusOnly, pasteOnly]) {
+      const saved = await handleFnToolCall(
+        FN_SAVE_TOOL,
+        { name: def.name, definition: def, changelog: 'try' },
+        ctx,
+        h.localDeps,
+      );
+      expect(saved.isError).toBe(true);
+      expect(body(saved)).toMatch(/functions that use focus or paste are never saved/);
+    }
+
+    // Inline chrome_fn_run refuses both focus: true and paste steps.
+    for (const def of [focusOnly, pasteOnly]) {
+      const inlineRes = await handleFnToolCall(FN_RUN_TOOL, { definition: def }, ctx, h.localDeps);
+      expect(inlineRes.isError).toBe(true);
+      expect(body(inlineRes)).toMatch(/functions that use focus or paste cannot run inline/);
+      expect(h.events).toEqual([]);
+    }
+
+    // chrome_fn_save refuses overwriting an existing hand-committed focus or paste function.
+    const focusFile = await commitByHand(h.localDeps, focusOnly);
+    const pasteFile = await commitByHand(h.localDeps, pasteOnly);
+    const overwriteRes = await handleFnToolCall(
+      FN_SAVE_TOOL,
+      {
+        name: pasteOnly.name,
+        definition: {
+          name: pasteOnly.name,
+          description: 'replaced',
+          kind: 'read',
+          target: { url: 'https://acme.example.com/x' },
+          steps: [{ id: 's', type: 'js', code: 'return 1;' }],
+        },
+        base_version: 1,
+        changelog: 'overwrite',
+      },
+      ctx,
+      h.localDeps,
+    );
+    expect(overwriteRes.isError).toBe(true);
+    expect(body(overwriteRes)).toMatch(/uses focus or paste and is maintained by hand/);
+
+    // Dirty working-tree edits are refused.
+    fs.appendFileSync(focusFile, '# dirty\n');
+    const dirtyRes = await handleFnToolCall(
+      FN_RUN_TOOL,
+      { name: focusOnly.name },
+      ctx,
+      h.localDeps,
+    );
+    expect(dirtyRes.isError).toBe(true);
+    expect(body(dirtyRes)).toMatch(/runs only exactly as a person committed it/);
+    await execGit(
+      ['checkout', '--', path.relative(h.localDeps.registry.dir, focusFile)],
+      h.localDeps.registry.dir,
+    );
+
+    // Machine-committed (mokutab) focus/paste function is refused.
+    fs.appendFileSync(pasteFile, '# machine commit\n');
+    await execGit(
+      ['add', '--', path.relative(h.localDeps.registry.dir, pasteFile)],
+      h.localDeps.registry.dir,
+    );
+    await execGit(
+      [
+        '-c',
+        'user.name=mokutab',
+        '-c',
+        'user.email=mokutab@localhost',
+        'commit',
+        '-q',
+        '-m',
+        'bot',
+      ],
+      h.localDeps.registry.dir,
+    );
+    const machineRes = await handleFnToolCall(
+      FN_RUN_TOOL,
+      { name: pasteOnly.name },
+      ctx,
+      h.localDeps,
+    );
+    expect(machineRes.isError).toBe(true);
+    expect(body(machineRes)).toMatch(/its last commit was made by chrome_fn_save/);
+
+    // keep_open: true is ignored for a valid person-committed focus function (window still closes).
+    const okRes = await handleFnToolCall(
+      FN_RUN_TOOL,
+      { name: focusOnly.name, keep_open: true },
+      ctx,
+      h.localDeps,
+    );
+    expect(okRes.isError).toBeFalsy();
+    expect(body(okRes).window).toBeUndefined();
+    expect(h.tabs.size).toBe(0);
+    expect(h.events.some((e) => e.type === NativeMessageType.AGENT_TAB_CLOSE)).toBe(true);
+  });
+
+  test('forwards focused/focus/windowId flags, strips raw value from reply/errors/logs, and drops extra driver fields', async () => {
+    const h = driverHarness();
+    const secretCode = '849201';
+    h.setPasteOutcome({ ok: true, value: secretCode });
+
+    // profileDriver.paste must strip extra properties such as `value` returned by a fake/buggy peer.
+    const driver = h.localDeps.driverFor('work');
+    const opened = await driver.openTab('https://acme.example.com/login', true, true);
+    const directPaste = await driver.paste(opened.tabId, '#otp', 1000, true, opened.windowId);
+    expect(directPaste).toEqual({ length: 6 });
+    expect(Object.keys(directPaste)).toEqual(['length']);
+    await driver.closeTab(opened.tabId);
+    h.events.length = 0;
+
+    const def: FnDefinition = {
+      name: 'acme.login.autofill',
+      description: 'Paste one-time code through focused run',
+      kind: 'read',
+      target: { url: 'https://acme.example.com/login', focus: true },
+      steps: [
+        { id: 'go_otp', type: 'navigate', url: 'https://acme.example.com/otp' },
+        { id: 'otp', type: 'paste', selector: '#otp-input', timeout_ms: 4000 },
+        { id: 'done', type: 'finish', value: { otp: '{prev.otp}' } },
+      ],
+    };
+    await commitByHand(h.localDeps, def);
+
+    const res = await handleFnToolCall(FN_RUN_TOOL, { name: def.name }, ctx, h.localDeps);
+    expect(res.isError).toBeFalsy();
+    const out = body(res);
+    expect(out.status).toBe('ok');
+    expect(out.result).toEqual({ otp: { length: 6 } });
+    expect(JSON.stringify(out)).not.toContain(secretCode);
+
+    const runs = body(await handleFnToolCall(FN_RUNS_TOOL, {}, ctx, h.localDeps)).runs;
+    expect(JSON.stringify(runs)).not.toContain(secretCode);
+
+    const openEvent = h.events.find((e) => e.type === NativeMessageType.AGENT_TAB_OPEN);
+    expect(openEvent?.payload).toEqual({
+      url: 'https://acme.example.com/login',
+      own_window: true,
+      focused: true,
+    });
+    const navEvent = h.events.find((e) => e.type === NativeMessageType.AGENT_TAB_NAVIGATE);
+    expect(navEvent?.payload).toMatchObject({
+      url: 'https://acme.example.com/otp',
+      focus: true,
+      windowId: 1301,
+    });
+    const pasteEvent = h.events.find((e) => e.type === NativeMessageType.AGENT_TAB_PASTE);
+    expect(pasteEvent?.payload).toMatchObject({
+      selector: '#otp-input',
+      timeout_ms: 4000,
+      focus: true,
+      windowId: 1301,
+    });
+
+    // Error messages echoing the pasted value (quoted or unquoted) are sanitized in driver and runner.
+    const openedErr = await driver.openTab('https://acme.example.com/login', true, true);
+    h.setPasteOutcome({
+      ok: false,
+      error: `unexpected paste failure with ${secretCode} and "${secretCode}"`,
+    });
+    await expect(
+      driver.paste(openedErr.tabId, '#otp', 1000, true, openedErr.windowId),
+    ).rejects.toThrow('paste failed');
+    // CDP timeout details survive both driver and runner sanitization passes intact.
+    h.setPasteOutcome({
+      ok: false,
+      error: `CDP Input.dispatchKeyEvent on tab ${openedErr.tabId} got no answer within 5000 ms`,
+    });
+    await expect(
+      driver.paste(openedErr.tabId, '#otp', 1000, true, openedErr.windowId),
+    ).rejects.toThrow('debugger paste timed out after 5000 ms');
+    await driver.closeTab(openedErr.tabId);
+    const timeoutErrRes = await handleFnToolCall(FN_RUN_TOOL, { name: def.name }, ctx, h.localDeps);
+    expect(timeoutErrRes.isError).toBe(true);
+    expect(body(timeoutErrRes).error).toMatchObject({
+      step: 'otp',
+      message: 'debugger paste timed out after 5000 ms',
+    });
+
+    h.setPasteOutcome({
+      ok: false,
+      error: `unexpected paste failure with ${secretCode} and "${secretCode}"`,
+    });
+    const errRes = await handleFnToolCall(FN_RUN_TOOL, { name: def.name }, ctx, h.localDeps);
+    expect(errRes.isError).toBe(true);
+    expect(body(errRes).error).toMatchObject({ step: 'otp', message: 'paste failed' });
+    expect(JSON.stringify(body(errRes))).not.toContain(secretCode);
+  });
+
+  test('paste without focus leaves focus and windowId unset, keeps selector in element errors, and tolerates promoted windows', async () => {
+    const h = driverHarness();
+    h.setPasteOutcome({
+      ok: false,
+      error: 'element matching "#missing" could not take focus (saw 849201)',
+    });
+
+    const def: FnDefinition = {
+      name: 'acme.login.paste_plain',
+      description: 'Paste without focus',
+      kind: 'read',
+      target: { url: 'https://acme.example.com/otp' },
+      steps: [
+        { id: 'go', type: 'navigate', url: 'https://acme.example.com/next' },
+        { id: 'otp', type: 'paste', selector: '#missing' },
+      ],
+    };
+    await commitByHand(h.localDeps, def);
+
+    const res = await handleFnToolCall(FN_RUN_TOOL, { name: def.name }, ctx, h.localDeps);
+    expect(res.isError).toBe(true);
+    const out = body(res);
+    expect(out.status).toBe('failed');
+    expect(out.error).toMatchObject({
+      step: 'otp',
+      message: 'element matching #missing could not take focus',
+    });
+    expect(JSON.stringify(out)).not.toContain('849201');
+
+    const openEvent = h.events.find((e) => e.type === NativeMessageType.AGENT_TAB_OPEN);
+    expect(openEvent?.payload).toEqual({
+      url: 'https://acme.example.com/otp',
+      own_window: true,
+    });
+    const navEvent = h.events.find((e) => e.type === NativeMessageType.AGENT_TAB_NAVIGATE);
+    expect(navEvent?.payload.focus).toBeUndefined();
+    expect(navEvent?.payload.windowId).toBeUndefined();
+    const pasteEvent = h.events.find((e) => e.type === NativeMessageType.AGENT_TAB_PASTE);
+    expect(pasteEvent?.payload.focus).toBeUndefined();
+    expect(pasteEvent?.payload.windowId).toBeUndefined();
+
+    // Missing-element error also keeps selector from definition while dropping echoed secrets.
+    h.setPasteOutcome({
+      ok: false,
+      error: 'no element matched selector "#missing" (leaked 849201)',
+    });
+    const missingRes = await handleFnToolCall(FN_RUN_TOOL, { name: def.name }, ctx, h.localDeps);
+    expect(missingRes.isError).toBe(true);
+    expect(body(missingRes).error).toMatchObject({
+      step: 'otp',
+      message: 'no element matched selector #missing',
+    });
+    expect(JSON.stringify(body(missingRes))).not.toContain('849201');
+
+    // A non-focus own_window: false function whose tab was promoted to a new window still navigates.
+    const promotedDriver = h.localDeps.driverFor('work');
+    const nonFocusFn: FnDefinition = {
+      name: 'acme.read.promoted',
+      description: 'Non-focus navigation after window promotion',
+      kind: 'read',
+      target: { url: 'https://acme.example.com/start', own_window: false },
+      steps: [{ id: 'go', type: 'navigate', url: 'https://acme.example.com/after' }],
+    };
+    const nonFocusSend = async (profile: string, payload: any, type: string) => {
+      const reply = await h.send(profile, payload, type);
+      if (type === NativeMessageType.AGENT_TAB_NAVIGATE) {
+        expect(payload.windowId).toBeUndefined();
+      }
+      return reply;
+    };
+    const runner = new FnRunner(profileDriver('work', nonFocusSend));
+    const state = newRunState('Rpromoted', nonFocusFn, [], {});
+    expect(await runner.open(state)).toBeNull();
+    // Simulate promoteToOwnWindow moving the tab to another window id before navigate.
+    h.tabs.get(state.tabId!)!.windowId = 9999;
+    const navOutcome = await runner.run(state);
+    expect(navOutcome).toMatchObject({
+      status: 'done',
+      value: null,
+    });
+    await promotedDriver.closeTab(state.tabId!);
+  });
+
+  test('fails fast when an older extension ignores focused open or does not know AGENT_TAB_PASTE', async () => {
+    const h = driverHarness();
+    const focusDef: FnDefinition = {
+      name: 'acme.login.old_ext_focus',
+      description: 'Old extension on focus open',
+      kind: 'read',
+      target: { url: 'https://acme.example.com/login', focus: true },
+      steps: [{ id: 'check', type: 'js', code: 'return true;' }],
+    };
+    await commitByHand(h.localDeps, focusDef);
+
+    h.setReportFocused(false);
+    const oldOpenRes = await handleFnToolCall(
+      FN_RUN_TOOL,
+      { name: focusDef.name },
+      ctx,
+      h.localDeps,
+    );
+    expect(oldOpenRes.isError).toBe(true);
+    expect(body(oldOpenRes).error).toMatchObject({
+      step: 'open',
+      message: 'the extension is too old for focus or paste, update it',
+    });
+    expect(h.tabs.size).toBe(0);
+
+    h.setReportFocused(true);
+    const pasteDef: FnDefinition = {
+      name: 'acme.login.old_ext_paste',
+      description: 'Old extension on paste',
+      kind: 'read',
+      target: { url: 'https://acme.example.com/otp' },
+      steps: [{ id: 'otp', type: 'paste', selector: '#otp' }],
+    };
+    await commitByHand(h.localDeps, pasteDef);
+    h.setPasteOutcome({ ok: false, error: 'unknown request type agent_tab_paste' });
+
+    const oldPasteRes = await handleFnToolCall(
+      FN_RUN_TOOL,
+      { name: pasteDef.name },
+      ctx,
+      h.localDeps,
+    );
+    expect(oldPasteRes.isError).toBe(true);
+    expect(body(oldPasteRes).error).toMatchObject({
+      step: 'otp',
+      message: 'the extension is too old for focus or paste, update it',
+    });
+  });
+
+  test('refuses a hand-edited saved definition combining focus: true with own_window: false', async () => {
+    const h = driverHarness();
+    const badDef: FnDefinition = {
+      name: 'acme.login.bad_combo',
+      description: 'Bad hand edit',
+      kind: 'read',
+      target: { url: 'https://acme.example.com/login', own_window: false, focus: true },
+      steps: [{ id: 'otp', type: 'paste', selector: '#otp' }],
+    };
+    await commitByHand(h.localDeps, badDef);
+
+    const res = await handleFnToolCall(FN_RUN_TOOL, { name: badDef.name }, ctx, h.localDeps);
+    expect(res.isError).toBe(true);
+    expect(body(res)).toMatch(/target\.focus: cannot be combined with own_window: false/);
+    expect(h.events).toEqual([]);
+  });
+
+  test('serializes focused runs per profile in FIFO order while another profile runs in parallel', async () => {
+    const h = driverHarness();
+    const openedOrder: string[] = [];
+    const firstOpen = deferred();
+    const firstGate = deferred();
+    let firstHeld = false;
+
+    h.setOnOpen(async (profile) => {
+      openedOrder.push(profile);
+      if (profile === 'work' && !firstHeld) {
+        firstHeld = true;
+        firstOpen.resolve();
+        await firstGate.promise;
+      }
+    });
+
+    const defs: FnDefinition[] = [];
+    for (const suffix of ['one', 'two', 'three', 'four', 'other']) {
+      const def: FnDefinition = {
+        name: `acme.login.${suffix}`,
+        description: 'Focused run',
+        kind: 'read',
+        target: { url: `https://acme.example.com/${suffix}`, focus: true },
+        steps: [{ id: 'otp', type: 'paste', selector: '#otp' }],
+      };
+      await commitByHand(h.localDeps, def);
+      defs.push(def);
+    }
+
+    const first = handleFnToolCall(
+      FN_RUN_TOOL,
+      { name: 'acme.login.one' },
+      { callProfile: 'work', sessionProfile: null },
+      h.localDeps,
+    );
+    await firstOpen.promise;
+    expect(openedOrder).toEqual(['work']);
+
+    // Queue three runs on 'work' behind 'one', waiting for each to enter the queue in order.
+    const second = handleFnToolCall(
+      FN_RUN_TOOL,
+      { name: 'acme.login.two' },
+      { callProfile: 'work', sessionProfile: null },
+      h.localDeps,
+    );
+    await waitForFocusQueueForTest('work', 1);
+    const third = handleFnToolCall(
+      FN_RUN_TOOL,
+      { name: 'acme.login.three' },
+      { callProfile: 'work', sessionProfile: null },
+      h.localDeps,
+    );
+    await waitForFocusQueueForTest('work', 2);
+    const fourth = handleFnToolCall(
+      FN_RUN_TOOL,
+      { name: 'acme.login.four' },
+      { callProfile: 'work', sessionProfile: null },
+      h.localDeps,
+    );
+    await waitForFocusQueueForTest('work', 3);
+
+    // Another profile runs immediately without waiting for work's lock.
+    const otherRes = await handleFnToolCall(
+      FN_RUN_TOOL,
+      { name: 'acme.login.other' },
+      { callProfile: 'other', sessionProfile: null },
+      h.localDeps,
+    );
+    expect(otherRes.isError).toBeFalsy();
+    expect(openedOrder).toEqual(['work', 'other']);
+
+    firstGate.resolve();
+    const results = await Promise.all([first, second, third, fourth]);
+    for (const r of results) expect(r.isError).toBeFalsy();
+
+    const workOpens = h.events
+      .filter((e) => e.profile === 'work' && e.type === NativeMessageType.AGENT_TAB_OPEN)
+      .map((e) => e.payload.url);
+    expect(workOpens).toEqual([
+      'https://acme.example.com/one',
+      'https://acme.example.com/two',
+      'https://acme.example.com/three',
+      'https://acme.example.com/four',
+    ]);
+  });
+
+  test('releases the lock after a failed run, mid-run abort, queued abort, and resetFnRuntime', async () => {
+    const h = driverHarness();
+    const def: FnDefinition = {
+      name: 'acme.login.release',
+      description: 'Lock release cases',
+      kind: 'read',
+      target: { url: 'https://acme.example.com/login', focus: true },
+      steps: [{ id: 'otp', type: 'paste', selector: '#otp' }],
+    };
+    await commitByHand(h.localDeps, def);
+
+    // 1. Failed run releases lock.
+    h.setPasteOutcome({ ok: false, error: 'no element matched selector "#otp"' });
+    const failedRes = await handleFnToolCall(FN_RUN_TOOL, { name: def.name }, ctx, h.localDeps);
+    expect(failedRes.isError).toBe(true);
+    h.setPasteOutcome({ ok: true, value: '112233' });
+    const afterFail = await handleFnToolCall(FN_RUN_TOOL, { name: def.name }, ctx, h.localDeps);
+    expect(afterFail.isError).toBeFalsy();
+
+    // 2. Aborted in-flight run releases lock, and queued abort removes its waiter cleanly.
+    const firstOpened = deferred();
+    const firstGate = deferred();
+    let holdFirst = true;
+    h.setOnOpen(async () => {
+      if (holdFirst) {
+        holdFirst = false;
+        firstOpened.resolve();
+        await firstGate.promise;
+      }
+    });
+
+    const holderCtrl = new AbortController();
+    const holder = handleFnToolCall(
+      FN_RUN_TOOL,
+      { name: def.name },
+      { ...ctx, signal: holderCtrl.signal },
+      h.localDeps,
+    );
+    await firstOpened.promise;
+
+    const queuedAbortCtrl = new AbortController();
+    const queuedAborted = handleFnToolCall(
+      FN_RUN_TOOL,
+      { name: def.name },
+      { ...ctx, signal: queuedAbortCtrl.signal },
+      h.localDeps,
+    );
+    const queuedSurvivor = handleFnToolCall(FN_RUN_TOOL, { name: def.name }, ctx, h.localDeps);
+    await waitForFocusQueueForTest('work', 2);
+
+    queuedAbortCtrl.abort();
+    const abortedQueuedRes = await queuedAborted;
+    expect(abortedQueuedRes.isError).toBe(true);
+    expect(body(abortedQueuedRes).error).toMatchObject({
+      step: 'open',
+      message: 'the call was cancelled',
+    });
+
+    holderCtrl.abort();
+    firstGate.resolve();
+    const holderRes = await holder;
+    expect(holderRes.isError).toBe(true);
+    const survivorRes = await queuedSurvivor;
+    expect(survivorRes.isError).toBeFalsy();
+
+    // 3. resetFnRuntime settles queued waiters instead of leaving them pending forever.
+    const resetOpened = deferred();
+    const resetGate = deferred();
+    let holdReset = true;
+    h.setOnOpen(async () => {
+      if (holdReset) {
+        holdReset = false;
+        resetOpened.resolve();
+        await resetGate.promise;
+      }
+    });
+    const activeBeforeReset = handleFnToolCall(FN_RUN_TOOL, { name: def.name }, ctx, h.localDeps);
+    await resetOpened.promise;
+    const queuedBeforeReset = handleFnToolCall(FN_RUN_TOOL, { name: def.name }, ctx, h.localDeps);
+    await waitForFocusQueueForTest('work', 1);
+    resetFnRuntime();
+    const settledQueued = await queuedBeforeReset;
+    expect(settledQueued.isError).toBe(true);
+    expect(body(settledQueued).error).toMatchObject({
+      step: 'open',
+      message: 'the call was cancelled',
+    });
+    resetGate.resolve();
+    await activeBeforeReset;
+  });
+
+  test('fails with error code focus_busy after waiting 300 s using fake timers and cleans up waiter', async () => {
+    expect(FOCUS_LOCK_TIMEOUT_MS).toBe(300_000);
+    const h = driverHarness();
+    const firstOpened = deferred();
+    const firstGate = deferred();
+    let openCount = 0;
+    h.setOnOpen(async () => {
+      openCount += 1;
+      if (openCount === 1) {
+        firstOpened.resolve();
+        await firstGate.promise;
+      }
+    });
+
+    const def: FnDefinition = {
+      name: 'acme.login.busy',
+      description: 'Focused run',
+      kind: 'read',
+      target: { url: 'https://acme.example.com/login', focus: true },
+      steps: [{ id: 'otp', type: 'paste', selector: '#otp' }],
+    };
+    await commitByHand(h.localDeps, def);
+
+    jest.useFakeTimers();
+    try {
+      const first = handleFnToolCall(
+        FN_RUN_TOOL,
+        { name: def.name },
+        { callProfile: 'work', sessionProfile: null },
+        h.localDeps,
+      );
+      await firstOpened.promise;
+
+      const second = handleFnToolCall(
+        FN_RUN_TOOL,
+        { name: def.name },
+        { callProfile: 'work', sessionProfile: null },
+        h.localDeps,
+      );
+      await waitForFocusQueueForTest('work', 1);
+
+      // 60 s is no longer enough to time out: waiter stays queued until 300 s.
+      let settledEarly = false;
+      void second.then(() => {
+        settledEarly = true;
+      });
+      await jest.advanceTimersByTimeAsync(60_000);
+      expect(settledEarly).toBe(false);
+
+      await jest.advanceTimersByTimeAsync(FOCUS_LOCK_TIMEOUT_MS - 60_000);
+
+      const secondRes = await second;
+      expect(secondRes.isError).toBe(true);
+      expect(body(secondRes)).toMatchObject({
+        status: 'failed',
+        error: { code: 'focus_busy', message: expect.stringContaining('300 s') },
+      });
+      const folded = foldToolResult(secondRes);
+      expect(body(folded)).toMatchObject({
+        status: 'failed',
+        error: { code: 'focus_busy', message: expect.stringContaining('300 s') },
+      });
+      // Second run never opened a window.
+      expect(openCount).toBe(1);
+
+      firstGate.resolve();
+      const firstRes = await first;
+      expect(firstRes.isError).toBeFalsy();
+
+      // Waiter was cleaned up: only one more open occurs for the third run.
+      const thirdRes = await handleFnToolCall(
+        FN_RUN_TOOL,
+        { name: def.name },
+        { callProfile: 'work', sessionProfile: null },
+        h.localDeps,
+      );
+      expect(thirdRes.isError).toBeFalsy();
+      expect(openCount).toBe(2);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test('refuses paste step with held_by_person via isTabHeld and preserves held_by_person from driver', async () => {
+    const h = driverHarness();
+    let held = true;
+    h.setPasteOutcome({ ok: true, value: '246810' });
+
+    const def: FnDefinition = {
+      name: 'acme.login.paste_held',
+      description: 'Focused paste gated by held_by_person',
+      kind: 'read',
+      target: { url: 'https://acme.example.com/otp', focus: true },
+      steps: [{ id: 'otp', type: 'paste', selector: '#otp' }],
+    };
+    await commitByHand(h.localDeps, def);
+
+    const depsWithHeld = {
+      ...h.localDeps,
+      isTabHeld: (_profile: string, _tabId: number) => held,
+    };
+
+    const heldRes = await handleFnToolCall(FN_RUN_TOOL, { name: def.name }, ctx, depsWithHeld);
+    expect(heldRes.isError).toBe(true);
+    expect(body(heldRes)).toMatchObject({
+      status: 'failed',
+      error: {
+        code: 'held_by_person',
+        step: 'otp',
+        message: 'a person has control of this tab; retry later',
+      },
+    });
+    expect(h.events.some((e) => e.type === NativeMessageType.AGENT_TAB_PASTE)).toBe(false);
+
+    // Focus lock was released and held_by_person from the extension/driver is not collapsed to "paste failed".
+    held = false;
+    h.setPasteOutcome({
+      ok: false,
+      error: JSON.stringify({
+        error: {
+          code: 'held_by_person',
+          message: 'a person has control of this tab; retry later',
+        },
+      }),
+    });
+    const driverHeldRes = await handleFnToolCall(
+      FN_RUN_TOOL,
+      { name: def.name },
+      ctx,
+      depsWithHeld,
+    );
+    expect(driverHeldRes.isError).toBe(true);
+    expect(body(driverHeldRes)).toMatchObject({
+      status: 'failed',
+      error: {
+        code: 'held_by_person',
+        step: 'otp',
+        message: 'a person has control of this tab; retry later',
+      },
+    });
+
+    // Next focused run succeeds cleanly once released and extension succeeds.
+    h.setPasteOutcome({ ok: true, value: '246810' });
+    const okRes = await handleFnToolCall(FN_RUN_TOOL, { name: def.name }, ctx, depsWithHeld);
+    expect(okRes.isError).toBeFalsy();
+    expect(body(okRes)).toMatchObject({
+      status: 'ok',
+      result: { length: 6 },
+    });
+  });
+
+  test('keeps a function window open while held and closes it when the hold ends', async () => {
+    let held = true;
+    const holdListeners = new Set<() => void>();
+
+    const heldDeps: FnDeps = {
+      ...deps,
+      isTabHeld: (_profile, tabId) => held && tabId === 100,
+      onTabHoldEnd: (_profile, tabId, cb) => {
+        if (!held || tabId !== 100) {
+          cb();
+          return () => {};
+        }
+        holdListeners.add(cb);
+        return () => holdListeners.delete(cb);
+      },
+    };
+
+    const inlineDef = {
+      name: 'acme.read.held_window',
+      description: 'Read while a viewer holds the tab',
+      kind: 'read',
+      target: { url: 'https://acme.example.com/item' },
+      steps: [{ id: 'done', type: 'finish', value: { ok: true } }],
+    };
+
+    const heldRes = await handleFnToolCall(FN_RUN_TOOL, { definition: inlineDef }, ctx, heldDeps);
+    expect(heldRes.isError).toBeFalsy();
+    expect(body(heldRes)).toMatchObject({
+      status: 'ok',
+      window: {
+        tabId: 100,
+        profile: 'work',
+        kept: true,
+        note: 'Left open for the person holding it; it closes when they hand it back.',
+      },
+    });
+    expect(browser.closed).toEqual([]);
+
+    // Handing the tab back closes it immediately.
+    held = false;
+    for (const cb of [...holdListeners]) {
+      holdListeners.delete(cb);
+      cb();
+    }
+    await Promise.resolve();
+    expect(browser.closed).toEqual([100]);
+
+    // A run that ends unheld closes immediately as before.
+    const unheldRes = await handleFnToolCall(FN_RUN_TOOL, { definition: inlineDef }, ctx, heldDeps);
+    expect(unheldRes.isError).toBeFalsy();
+    expect(body(unheldRes).window).toBeUndefined();
+    expect(browser.closed).toEqual([100, 101]);
   });
 });

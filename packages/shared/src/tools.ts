@@ -852,7 +852,7 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
   {
     name: CORE_TOOL_NAMES.BROWSER.FN_GET,
     description:
-      'Read a browser function definition (current, or version N), with history:true its versions and changelogs. out_file writes it as YAML to edit and save back with chrome_fn_save(source_path). Definition: {name, description, tags, kind, params (JSON Schema), target {url template, profile, host}, helpers, steps [{id, type: navigate | wait_for | js | verify | tool | pause | finish | fail, when, commit, ...}], preview, result, dedupe_key, verify_hint}.',
+      'Read a browser function definition (current, or version N), with history:true its versions and changelogs. out_file writes it as YAML to edit and save back with chrome_fn_save(source_path). Definition: {name, description, tags, kind, params (JSON Schema), target {url template, profile, host, own_window, focus}, helpers, steps [{id, type: navigate | wait_for | js | verify | tool | paste | pause | finish | fail, when, commit, ...}], preview, result, dedupe_key, verify_hint}.',
     inputSchema: {
       type: 'object',
       properties: {

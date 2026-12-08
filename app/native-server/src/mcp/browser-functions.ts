@@ -31,6 +31,7 @@ import {
   pausedParams,
   renderTemplate,
   stableJson,
+  usesFocusOrPaste,
   validateDefinition,
   type FnDefinition,
   type HelperDefinition,
@@ -40,7 +41,10 @@ import { FnRunsLog, type FnRunPhase, type FnRunRecord, type FnRunStatus } from '
 import { scrubSecrets, type FnVault } from './fn-vault';
 import {
   FnRunner,
+  PasteDriverError,
+  heldStepError,
   newRunState,
+  sanitizePasteError,
   type FnDriver,
   type RunState,
   type StepsOutcome,
@@ -74,6 +78,8 @@ export const PENDING_TTL_MS = 10 * 60 * 1000;
 export const DEDUPE_WINDOW_MS = 24 * 60 * 60 * 1000;
 /** Maximum serialized UTF-8 size of an inline definition passed to chrome_fn_run. */
 export const MAX_INLINE_DEFINITION_BYTES = 64 * 1024;
+/** Maximum time a focused function waits for another focused run in the same profile. */
+export const FOCUS_LOCK_TIMEOUT_MS = 300_000;
 const MAX_INLINE_BYTES = 100 * 1024;
 
 export interface FnDeps {
@@ -98,6 +104,8 @@ export interface FnDeps {
   ): Promise<CallToolResult>;
   /** True when a viewer currently controls this tab in the profile. */
   isTabHeld?(profile: string, tabId: number): boolean;
+  /** Run `cb` once the person holding this tab hands it back; if not held, runs immediately. */
+  onTabHoldEnd?(profile: string, tabId: number, cb: () => void): () => void;
 }
 
 /** The profile's driver, plus bridge tools when the deps can run them. */
@@ -123,6 +131,116 @@ const pending = new Map<string, PendingRun>();
 const inFlightDedupe = new Set<string>();
 let sweepTimer: NodeJS.Timeout | null = null;
 
+interface FocusWaiter {
+  resolve: (release: () => void) => void;
+  reject: (err: Error) => void;
+  timer: NodeJS.Timeout;
+  cleanupAbort?: () => void;
+}
+
+const focusLocks = new Map<string, FocusWaiter[]>();
+const focusQueueListeners = new Map<string, Array<() => void>>();
+
+/**
+ * @internal
+ * Test hook: resolves once at least `count` callers are queued on `profile`'s focus lock.
+ */
+export function waitForFocusQueueForTest(profile: string, count = 1): Promise<void> {
+  if ((focusLocks.get(profile)?.length ?? 0) >= count) return Promise.resolve();
+  return new Promise((resolve) => {
+    const list = focusQueueListeners.get(profile) ?? [];
+    const check = () => {
+      if ((focusLocks.get(profile)?.length ?? 0) >= count) {
+        const cur = focusQueueListeners.get(profile);
+        if (cur) {
+          const idx = cur.indexOf(check);
+          if (idx !== -1) cur.splice(idx, 1);
+          if (cur.length === 0) focusQueueListeners.delete(profile);
+        }
+        resolve();
+      }
+    };
+    list.push(check);
+    focusQueueListeners.set(profile, list);
+  });
+}
+
+class FocusBusyError extends Error {
+  constructor(profile: string) {
+    super(
+      `Another focused function is running in profile "${profile}" and did not finish within ` +
+        `${FOCUS_LOCK_TIMEOUT_MS / 1000} s. Nothing was run.`,
+    );
+  }
+}
+
+class FocusCancelledError extends Error {
+  constructor() {
+    super('the call was cancelled');
+  }
+}
+
+function makeFocusReleaser(profile: string): () => void {
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const waiters = focusLocks.get(profile);
+    if (!waiters) return;
+    const next = waiters.shift();
+    if (next) {
+      clearTimeout(next.timer);
+      next.cleanupAbort?.();
+      next.resolve(makeFocusReleaser(profile));
+      return;
+    }
+    focusLocks.delete(profile);
+  };
+}
+
+function acquireFocusLock(profile: string, signal?: AbortSignal): Promise<() => void> {
+  if (signal?.aborted) return Promise.reject(new FocusCancelledError());
+  const waiters = focusLocks.get(profile);
+  if (!waiters) {
+    focusLocks.set(profile, []);
+    return Promise.resolve(makeFocusReleaser(profile));
+  }
+  return new Promise<() => void>((resolve, reject) => {
+    const waiter: FocusWaiter = {
+      resolve,
+      reject,
+      timer: setTimeout(() => {
+        const current = focusLocks.get(profile);
+        if (current) {
+          const idx = current.indexOf(waiter);
+          if (idx !== -1) current.splice(idx, 1);
+        }
+        waiter.cleanupAbort?.();
+        reject(new FocusBusyError(profile));
+      }, FOCUS_LOCK_TIMEOUT_MS),
+    };
+    waiter.timer.unref?.();
+    if (signal) {
+      const onAbort = () => {
+        clearTimeout(waiter.timer);
+        const current = focusLocks.get(profile);
+        if (current) {
+          const idx = current.indexOf(waiter);
+          if (idx !== -1) current.splice(idx, 1);
+        }
+        reject(new FocusCancelledError());
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      waiter.cleanupAbort = () => signal.removeEventListener('abort', onAbort);
+    }
+    waiters.push(waiter);
+    const listeners = focusQueueListeners.get(profile);
+    if (listeners) {
+      for (const listener of [...listeners]) listener();
+    }
+  });
+}
+
 function newRunId(): string {
   return `R${randomBytes(6).toString('hex')}`;
 }
@@ -145,6 +263,19 @@ function safeResult(body: unknown, isError = false): CallToolResult {
   return { content: [{ type: 'text', text }], isError };
 }
 
+const HELD_WINDOW_NOTE = 'Left open for the person holding it; it closes when they hand it back.';
+
+function heldWindowNote(tabId: number, profile: string): Record<string, unknown> {
+  return {
+    window: {
+      tabId,
+      profile,
+      kept: true,
+      note: HELD_WINDOW_NOTE,
+    },
+  };
+}
+
 /** Close a run's window; true only when the tab is really gone. */
 function closeQuietly(deps: FnDeps, profile: string, tabId: number | null): Promise<boolean> {
   if (tabId === null) return Promise.resolve(false);
@@ -154,6 +285,24 @@ function closeQuietly(deps: FnDeps, profile: string, tabId: number | null): Prom
     .catch(() => false);
 }
 
+const pendingHoldCloses = new Map<string, () => void>();
+
+function scheduleCloseOnHoldEnd(deps: FnDeps, profile: string, tabId: number): void {
+  const key = `${profile}\0${tabId}`;
+  if (pendingHoldCloses.has(key) || !deps.onTabHoldEnd) return;
+  let fired = false;
+  const cancel = deps.onTabHoldEnd(profile, tabId, () => {
+    fired = true;
+    pendingHoldCloses.delete(key);
+    if (deps.isTabHeld?.(profile, tabId)) {
+      scheduleCloseOnHoldEnd(deps, profile, tabId);
+      return;
+    }
+    void closeQuietly(deps, profile, tabId);
+  });
+  if (!fired) pendingHoldCloses.set(key, cancel);
+}
+
 function ensureSweep(deps: FnDeps): void {
   if (sweepTimer) return;
   sweepTimer = setInterval(() => {
@@ -161,7 +310,11 @@ function ensureSweep(deps: FnDeps): void {
     for (const [id, run] of pending) {
       if (run.expires_at > now) continue;
       pending.delete(id);
-      void closeQuietly(deps, run.profile, run.state.tabId);
+      if (run.state.tabId !== null && deps.isTabHeld?.(run.profile, run.state.tabId)) {
+        scheduleCloseOnHoldEnd(deps, run.profile, run.state.tabId);
+      } else {
+        void closeQuietly(deps, run.profile, run.state.tabId);
+      }
     }
     if (pending.size === 0 && sweepTimer) {
       clearInterval(sweepTimer);
@@ -171,10 +324,29 @@ function ensureSweep(deps: FnDeps): void {
   sweepTimer.unref();
 }
 
-/** Test hook: forget pending runs and stop the sweep. */
+/** Test hook: forget pending runs, pending hold closes, focus locks and stop the sweep. */
 export function resetFnRuntime(): void {
   pending.clear();
   inFlightDedupe.clear();
+  for (const cancel of pendingHoldCloses.values()) {
+    try {
+      cancel();
+    } catch {
+      // Ignore cleanup failure.
+    }
+  }
+  pendingHoldCloses.clear();
+  const pendingWaiters: FocusWaiter[] = [];
+  for (const waiters of focusLocks.values()) {
+    pendingWaiters.push(...waiters);
+  }
+  focusLocks.clear();
+  focusQueueListeners.clear();
+  for (const waiter of pendingWaiters) {
+    clearTimeout(waiter.timer);
+    waiter.cleanupAbort?.();
+    waiter.reject(new FocusCancelledError());
+  }
   if (sweepTimer) clearInterval(sweepTimer);
   sweepTimer = null;
 }
@@ -624,6 +796,12 @@ async function handleRun(
           'registry by hand so only a person-committed function reads the vault. Nothing was run.',
       );
     }
+    if (usesFocusOrPaste(def)) {
+      return errorResult(
+        'functions that use focus or paste cannot run inline; commit the definition in the ' +
+          'registry by hand so only a person-committed function uses focus or paste. Nothing was run.',
+      );
+    }
   } else {
     const name = typeof args.name === 'string' ? args.name.trim() : '';
     if (!name) {
@@ -643,12 +821,19 @@ async function handleRun(
         `${name} v${def.version} does not validate (edited by hand?):\n- ${problems.join('\n- ')}`,
       );
     }
-    // A function that types vault values runs only as a person committed it.
+    // Functions that type vault values or use focus/paste run only as a person committed them.
     if (def.vault !== undefined) {
       const why = await deps.registry.handCommitted(name);
       if (why) {
         return errorResult(
           `${name} types vault values, so it runs only exactly as a person committed it: ${why}. Nothing was run.`,
+        );
+      }
+    } else if (usesFocusOrPaste(def)) {
+      const why = await deps.registry.handCommitted(name);
+      if (why) {
+        return errorResult(
+          `${name} uses focus or paste, so it runs only exactly as a person committed it: ${why}. Nothing was run.`,
         );
       }
     }
@@ -688,6 +873,20 @@ interface RunOptions {
   dedupe?: { key: string; slot: string };
 }
 
+function failedBeforeRun(state: RunState, error: Record<string, unknown>): CallToolResult {
+  return textResult(
+    {
+      function: state.def.name,
+      ...(state.inline ? { inline: true } : { version: state.def.version ?? 0 }),
+      run_id: state.run_id,
+      status: 'failed',
+      error,
+      note: 'Nothing was committed.',
+    },
+    true,
+  );
+}
+
 /**
  * Open the window (new runs), run the steps, and settle the window and log.
  * An unexpected error still closes the window: it must not outlive its run.
@@ -700,26 +899,47 @@ async function runToEnd(
   opts: RunOptions,
 ): Promise<CallToolResult> {
   const { deps } = opts;
-  const started = deps.now();
-  const runner = new FnRunner(driverWithBridgeTools(deps, profile), opts.signal, deps.vault, {
-    // Check held state before writing commit_start so a refused commit does not burn dedupe.
-    isTabHeld: (tabId) => deps.isTabHeld?.(profile, tabId) === true,
-    // Written before the commit runs: a bridge that dies mid-commit still blocks a duplicate.
-    onCommitStart: (s) => {
-      appendQuietly(
-        deps,
-        runRecord(s, profile, 'commit_start', 'unknown', opts, started, { committed: true }),
-      );
-    },
-  });
+  let releaseFocus: (() => void) | undefined;
   try {
+    if (state.def.target.focus === true) {
+      try {
+        releaseFocus = await acquireFocusLock(profile, opts.signal);
+      } catch (err: any) {
+        if (err instanceof FocusBusyError) {
+          return failedBeforeRun(state, { code: 'focus_busy', message: err.message });
+        }
+        if (err instanceof FocusCancelledError) {
+          return failedBeforeRun(state, { step: 'open', message: err.message });
+        }
+        throw err;
+      }
+    }
+    const started = deps.now();
+    const runner = new FnRunner(driverWithBridgeTools(deps, profile), opts.signal, deps.vault, {
+      // Check held state before writing commit_start so a refused commit does not burn dedupe.
+      isTabHeld: (tabId) => deps.isTabHeld?.(profile, tabId) === true,
+      // Written before the commit runs: a bridge that dies mid-commit still blocks a duplicate.
+      onCommitStart: (s) => {
+        appendQuietly(
+          deps,
+          runRecord(s, profile, 'commit_start', 'unknown', opts, started, { committed: true }),
+        );
+      },
+    });
     const opened = first === 'open' ? await runner.open(state) : null;
     const outcome = opened ?? (await runner.run(state));
     return await finishRun(state, profile, outcome, phase, started, opts);
   } catch (err) {
-    if (!pending.has(state.run_id)) await closeQuietly(deps, profile, state.tabId);
+    if (!pending.has(state.run_id) && state.tabId !== null) {
+      if (deps.isTabHeld?.(profile, state.tabId)) {
+        scheduleCloseOnHoldEnd(deps, profile, state.tabId);
+      } else {
+        await closeQuietly(deps, profile, state.tabId);
+      }
+    }
     throw err;
   } finally {
+    releaseFocus?.();
     if (opts.dedupe) inFlightDedupe.delete(opts.dedupe.slot);
   }
 }
@@ -751,8 +971,13 @@ async function finishRun(
     });
     ensureSweep(deps);
     windowNote = { window: { tabId: state.tabId, profile, kept_for_s: PENDING_TTL_MS / 1000 } };
-    // keep_open is ignored for a vault function: a window a secret was typed into always closes.
-  } else if (opts.keepOpen && state.tabId !== null && def.vault === undefined) {
+    // keep_open is ignored for vault or focus/paste functions: a window a secret entered always closes.
+  } else if (
+    opts.keepOpen &&
+    state.tabId !== null &&
+    def.vault === undefined &&
+    !usesFocusOrPaste(def)
+  ) {
     windowNote = {
       window: {
         tabId: state.tabId,
@@ -761,15 +986,25 @@ async function finishRun(
         note: 'Left open for inspection (chrome_javascript with this tabId); close it with chrome_close_tabs.',
       },
     };
-  } else if (state.tabId !== null && !(await closeQuietly(deps, profile, state.tabId))) {
-    windowNote = {
-      window: {
-        tabId: state.tabId,
-        profile,
-        kept: true,
-        note: 'The window did not close (a leave-page prompt?); close it with chrome_close_tabs.',
-      },
-    };
+  } else if (state.tabId !== null) {
+    if (deps.isTabHeld?.(profile, state.tabId)) {
+      scheduleCloseOnHoldEnd(deps, profile, state.tabId);
+      windowNote = heldWindowNote(state.tabId, profile);
+    } else if (!(await closeQuietly(deps, profile, state.tabId))) {
+      if (deps.isTabHeld?.(profile, state.tabId)) {
+        scheduleCloseOnHoldEnd(deps, profile, state.tabId);
+        windowNote = heldWindowNote(state.tabId, profile);
+      } else {
+        windowNote = {
+          window: {
+            tabId: state.tabId,
+            profile,
+            kept: true,
+            note: 'The window did not close (a leave-page prompt?); close it with chrome_close_tabs.',
+          },
+        };
+      }
+    }
   }
 
   const logWarning = appendQuietly(
@@ -909,13 +1144,19 @@ export function profileDriver(profile: string, send: SendRequest): FnDriver {
     return reply.data;
   };
   return {
-    async openTab(url, ownWindow) {
+    async openTab(url, ownWindow, focused) {
       const data = await ask(
-        { url, own_window: ownWindow },
+        { url, own_window: ownWindow, ...(focused ? { focused: true } : {}) },
         NativeMessageType.AGENT_TAB_OPEN,
         20_000,
       );
       if (typeof data?.tabId !== 'number') throw new Error('the extension returned no tab id');
+      if (focused && data?.focused !== true) {
+        await ask({ tabId: data.tabId }, NativeMessageType.AGENT_TAB_CLOSE, 15_000).catch(
+          () => undefined,
+        );
+        throw new Error('the extension is too old for focus or paste, update it');
+      }
       return {
         tabId: data.tabId,
         windowId: typeof data.windowId === 'number' ? data.windowId : null,
@@ -933,12 +1174,47 @@ export function profileDriver(profile: string, send: SendRequest): FnDriver {
         waitCompleteMs + 10_000,
       );
     },
-    async navigate(tabId, url, timeoutMs) {
+    async navigate(tabId, url, timeoutMs, focus, windowId) {
       return ask(
-        { tabId, url, timeout_ms: timeoutMs },
+        {
+          tabId,
+          url,
+          timeout_ms: timeoutMs,
+          ...(focus ? { focus: true, ...(typeof windowId === 'number' ? { windowId } : {}) } : {}),
+        },
         NativeMessageType.AGENT_TAB_NAVIGATE,
         timeoutMs + 10_000,
       );
+    },
+    async paste(tabId, selector, timeoutMs, focus, windowId) {
+      let data: any;
+      try {
+        data = await ask(
+          {
+            tabId,
+            selector,
+            timeout_ms: timeoutMs,
+            ...(focus
+              ? { focus: true, ...(typeof windowId === 'number' ? { windowId } : {}) }
+              : {}),
+          },
+          NativeMessageType.AGENT_TAB_PASTE,
+          timeoutMs + 10_000,
+        );
+      } catch (err: any) {
+        const raw = err?.message || String(err);
+        if (heldStepError(raw)) {
+          throw new PasteDriverError(
+            'a person has control of this tab; retry later',
+            'held_by_person',
+          );
+        }
+        throw new PasteDriverError(sanitizePasteError(raw, selector));
+      }
+      if (typeof data?.length !== 'number' || !Number.isFinite(data.length)) {
+        throw new PasteDriverError('paste returned no value length');
+      }
+      return { length: data.length };
     },
     async callTool(name, toolArgs, timeoutMs) {
       const reply = await send(

@@ -9,9 +9,11 @@ import {
   jest,
   test,
 } from '@jest/globals';
+import { execFile } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { promisify } from 'node:util';
 import supertest from 'supertest';
 import { NativeMessageType } from '@mokuhub/mokutab-shared';
 import { Server as ServerClass } from './index';
@@ -25,12 +27,22 @@ import {
   parseStreamQuery,
   viewerStreamManager,
 } from './viewer-stream';
-import { createToolRouter } from '../mcp/register-tools';
+import { createToolRouter, resetFnDepsForTest } from '../mcp/register-tools';
 import { bridgeLeases, bridgeTrackedTabs } from '../mcp/tab-leases';
 import { resetBridgeTabHygiene, safeAutoCloseTab } from '../mcp/tab-hygiene';
 import { watchManager } from '../mcp/watch-instance';
-import { resetFnRuntime } from '../mcp/browser-functions';
+import {
+  resetFnRuntime,
+  handleFnToolCall,
+  FN_RUN_TOOL,
+  type FnDeps,
+} from '../mcp/browser-functions';
+import { FnRegistry, toYaml } from '../mcp/fn-registry';
+import { FnRunsLog } from '../mcp/fn-runs-log';
+import type { FnDefinition } from '../mcp/fn-definition';
 import type { ViewerWebSocket } from './viewer-stream';
+
+const execFileAsync = promisify(execFile);
 
 class FakeProfileSocket extends EventEmitter {
   public sent: any[] = [];
@@ -83,7 +95,14 @@ class FakeProfileSocket extends EventEmitter {
     }
 
     if (msg.type === NativeMessageType.AGENT_TAB_OPEN) {
-      reply({ status: 'success', data: { tabId: this.nextOpenTabId, windowId: 7 } });
+      reply({
+        status: 'success',
+        data: {
+          tabId: this.nextOpenTabId,
+          windowId: 7,
+          ...(msg.payload?.focused === true ? { focused: true } : {}),
+        },
+      });
       return;
     }
 
@@ -116,6 +135,11 @@ class FakeProfileSocket extends EventEmitter {
 
     if (msg.type === NativeMessageType.AGENT_TAB_CLOSE) {
       reply({ status: 'success', data: { closed: true, gone: true } });
+      return;
+    }
+
+    if (msg.type === NativeMessageType.AGENT_TAB_PASTE) {
+      reply({ status: 'success', data: { length: 6 } });
       return;
     }
 
@@ -928,6 +952,212 @@ describe('Viewer API phase 2 (WS /view/stream, input, takeover)', () => {
     }
   });
 
+  test('refuses paste step on a held tab with held_by_person and succeeds after release', async () => {
+    const ext = connectProfile('work');
+    const viewer = await connectViewer('profile=work&tab_id=101');
+    await viewer.nextMessage();
+    await viewer.nextMessage();
+    viewer.sendJson({ type: 'take' });
+    await viewer.nextMessage();
+
+    const pasteRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mokutab-viewer-paste-'));
+    const registryDir = path.join(pasteRoot, 'fns');
+    const stateDir = path.join(pasteRoot, 'state');
+    const prevFn = process.env.MOKUTAB_FN_DIR;
+    const prevState = process.env.MOKUTAB_FN_STATE_DIR;
+    process.env.MOKUTAB_FN_DIR = registryDir;
+    process.env.MOKUTAB_FN_STATE_DIR = stateDir;
+    resetFnDepsForTest();
+
+    const router = createToolRouter({ sessionProfile: 'work' });
+    ext.nextOpenTabId = 101;
+    try {
+      const def: FnDefinition = {
+        name: 'viewer.real.driver.paste',
+        description: 'Verify paste step held_by_person refusal',
+        kind: 'read',
+        target: { url: 'https://example.com/', focus: true },
+        steps: [
+          { id: 'otp', type: 'paste', selector: '#otp' },
+          { id: 'done', type: 'finish', value: { len: '{prev.otp.length}' } },
+        ],
+      };
+      const file = path.join(registryDir, 'viewer', 'real.driver.paste.yaml');
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, toYaml({ ...def, version: 1 }));
+      await execFileAsync('git', ['init', '-q'], { cwd: registryDir });
+      await execFileAsync('git', ['add', '.'], { cwd: registryDir });
+      await execFileAsync(
+        'git',
+        [
+          '-c',
+          'user.name=Person',
+          '-c',
+          'user.email=user@example.com',
+          'commit',
+          '-q',
+          '-m',
+          'add paste fn',
+        ],
+        { cwd: registryDir },
+      );
+
+      const heldPasteRes = await router.handleToolCall('chrome_fn_run', {
+        name: def.name,
+      });
+      expect(heldPasteRes.isError).toBe(true);
+      expect(JSON.parse((heldPasteRes.content[0] as any).text)).toMatchObject({
+        status: 'failed',
+        error: {
+          code: 'held_by_person',
+          step: 'otp',
+          message: 'a person has control of this tab; retry later',
+        },
+      });
+      expect(ext.sent.some((m) => m.type === NativeMessageType.AGENT_TAB_PASTE)).toBe(false);
+
+      viewer.sendJson({ type: 'release' });
+      await viewer.nextMessage();
+
+      const releasedPasteRes = await router.handleToolCall('chrome_fn_run', {
+        name: def.name,
+      });
+      expect(releasedPasteRes.isError).not.toBe(true);
+      expect(JSON.parse((releasedPasteRes.content[0] as any).text)).toMatchObject({
+        status: 'ok',
+        result: { len: 6 },
+      });
+      expect(ext.sent.some((m) => m.type === NativeMessageType.AGENT_TAB_PASTE)).toBe(true);
+    } finally {
+      resetFnRuntime();
+      router.close();
+      resetFnDepsForTest();
+      if (prevFn === undefined) delete process.env.MOKUTAB_FN_DIR;
+      else process.env.MOKUTAB_FN_DIR = prevFn;
+      if (prevState === undefined) delete process.env.MOKUTAB_FN_STATE_DIR;
+      else process.env.MOKUTAB_FN_STATE_DIR = prevState;
+      fs.rmSync(pasteRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('keeps held function window open until release, closes unheld runs immediately, and closes on socket close', async () => {
+    const ext = connectProfile('work');
+    const router = createToolRouter({ sessionProfile: 'work' });
+    ext.nextOpenTabId = 101;
+
+    try {
+      // 1. Run ends while held -> kept for the person, then closed on release after VIEWER_SET_HELD(false).
+      const viewer1 = await connectViewer('profile=work&tab_id=101');
+      await viewer1.nextMessage();
+      await viewer1.nextMessage();
+      viewer1.sendJson({ type: 'take' });
+      await viewer1.nextMessage();
+
+      const nonFocusFinishDef = {
+        name: 'viewer.real.driver.held_finish',
+        description: 'Finish while tab is held',
+        kind: 'read',
+        params: { type: 'object', properties: {} },
+        target: { url: 'https://example.com/' },
+        steps: [{ id: 's1', type: 'finish', value: { ok: true } }],
+      };
+
+      const heldRes = await router.handleToolCall('chrome_fn_run', {
+        definition: nonFocusFinishDef,
+      });
+      expect(heldRes.isError).not.toBe(true);
+      expect(JSON.parse((heldRes.content[0] as any).text)).toMatchObject({
+        status: 'ok',
+        window: {
+          tabId: 101,
+          profile: 'work',
+          kept: true,
+          note: 'Left open for the person holding it; it closes when they hand it back.',
+        },
+      });
+      expect(
+        ext.sent.some(
+          (m) => m.type === NativeMessageType.AGENT_TAB_CLOSE && m.payload?.tabId === 101,
+        ),
+      ).toBe(false);
+
+      const sentBeforeRelease = ext.sent.length;
+      viewer1.sendJson({ type: 'release' });
+      await viewer1.nextMessage(); // control: agent
+      await new Promise((r) => setTimeout(r, 20));
+      const releaseSlice = ext.sent.slice(sentBeforeRelease);
+      const releaseIdx = releaseSlice.findIndex(
+        (m) => m.type === NativeMessageType.VIEWER_SET_HELD && m.payload?.held === false,
+      );
+      const closeIdx = releaseSlice.findIndex(
+        (m) => m.type === NativeMessageType.AGENT_TAB_CLOSE && m.payload?.tabId === 101,
+      );
+      expect(releaseIdx).toBeGreaterThanOrEqual(0);
+      expect(closeIdx).toBeGreaterThan(releaseIdx);
+
+      // Unheld run closes immediately as before.
+      const sentBeforeUnheld = ext.sent.length;
+      const unheldRes = await router.handleToolCall('chrome_fn_run', {
+        definition: nonFocusFinishDef,
+      });
+      expect(unheldRes.isError).not.toBe(true);
+      expect(JSON.parse((unheldRes.content[0] as any).text).window).toBeUndefined();
+      expect(
+        ext.sent
+          .slice(sentBeforeUnheld)
+          .some((m) => m.type === NativeMessageType.AGENT_TAB_CLOSE && m.payload?.tabId === 101),
+      ).toBe(true);
+
+      // 2. Run ends while held -> viewer socket closing stops capture and closes the held window.
+      viewer1.sendJson({ type: 'take' });
+      await viewer1.nextMessage();
+
+      const sentBeforeSocketRun = ext.sent.length;
+      const heldJsRes = await router.handleToolCall('chrome_fn_run', {
+        definition: {
+          name: 'viewer.real.driver.held_socket',
+          description: 'Refused step leaves window while held',
+          kind: 'read',
+          params: { type: 'object', properties: {} },
+          target: { url: 'https://example.com/' },
+          steps: [{ id: 's1', type: 'js', code: 'return 1;' }],
+        },
+      });
+      expect(heldJsRes.isError).toBe(true);
+      expect(JSON.parse((heldJsRes.content[0] as any).text)).toMatchObject({
+        status: 'failed',
+        error: { code: 'held_by_person' },
+        window: {
+          tabId: 101,
+          profile: 'work',
+          kept: true,
+          note: 'Left open for the person holding it; it closes when they hand it back.',
+        },
+      });
+      expect(
+        ext.sent
+          .slice(sentBeforeSocketRun)
+          .some((m) => m.type === NativeMessageType.AGENT_TAB_CLOSE && m.payload?.tabId === 101),
+      ).toBe(false);
+
+      const sentBeforeSocketClose = ext.sent.length;
+      viewer1.close();
+      await new Promise((r) => setTimeout(r, 20));
+      const socketCloseSlice = ext.sent.slice(sentBeforeSocketClose);
+      const stopIdx = socketCloseSlice.findIndex(
+        (m) => m.type === NativeMessageType.VIEWER_STOP && m.payload?.tabId === 101,
+      );
+      const closeAfterStopIdx = socketCloseSlice.findIndex(
+        (m) => m.type === NativeMessageType.AGENT_TAB_CLOSE && m.payload?.tabId === 101,
+      );
+      expect(stopIdx).toBeGreaterThanOrEqual(0);
+      expect(closeAfterStopIdx).toBeGreaterThan(stopIdx);
+    } finally {
+      resetFnRuntime();
+      router.close();
+    }
+  });
+
   test('ignores orphaned START continuation when last viewer leaves and another rejoins mid-start', async () => {
     const ext = connectProfile('work');
     const replies: Array<(data: any) => void> = [];
@@ -1276,5 +1506,103 @@ describe('ViewerStreamManager timers (fake timers)', () => {
 
     mgr.resetForTests();
     mgr.uninstall();
+  });
+
+  test('10-minute idle timeout ends hold and closes deferred function window', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mokutab-idle-close-'));
+    const mockRegistry = {
+      onMessage: () => () => undefined,
+      onRegister: () => () => undefined,
+      onDeregister: () => () => undefined,
+      getConnectionSerial: () => 1,
+      sendRequest: jest.fn(async () => ({
+        status: 'success',
+        data: { ok: true, url: 'https://example.com/', title: 'Example' },
+      })),
+    } as any;
+
+    const mgr = new ViewerStreamManager();
+    mgr.install(mockRegistry);
+    const closeTab = jest.fn(async () => true);
+
+    try {
+      const sock = new FakeViewerSocket();
+      await mgr.attach(sock as unknown as ViewerWebSocket, {
+        profile: 'work',
+        tabId: 101,
+        maxWidth: 1280,
+        maxHeight: 800,
+        quality: 60,
+      });
+      sock.pushClient({ type: 'take' });
+      expect(mgr.isHeld('work', 101)).toBe(true);
+
+      const deps: FnDeps = {
+        registry: new FnRegistry(path.join(tmpDir, 'fns')),
+        log: new FnRunsLog(path.join(tmpDir, 'runs')),
+        driverFor: () => ({
+          openTab: async () => ({ tabId: 101, windowId: 7 }),
+          closeTab,
+          tabInfo: async (tabId) => ({
+            exists: true,
+            tabId,
+            url: 'https://example.com/',
+            status: 'complete',
+            title: 'Example',
+          }),
+          navigate: async () => ({
+            exists: true,
+            tabId: 101,
+            url: 'https://example.com/',
+            status: 'complete',
+          }),
+          paste: async () => ({ length: 6 }),
+          callTool: async () => ({ content: [{ type: 'text', text: '{}' }] }),
+          sleep: async () => undefined,
+          now: () => Date.now(),
+        }),
+        connectedProfiles: () => ['work'],
+        activeProfile: () => 'work',
+        now: () => Date.now(),
+        isTabHeld: (profile, tabId) => mgr.isHeld(profile, tabId),
+        onTabHoldEnd: (profile, tabId, cb) => mgr.onHoldEnd(profile, tabId, cb),
+      };
+
+      const res = await handleFnToolCall(
+        FN_RUN_TOOL,
+        {
+          definition: {
+            name: 'viewer.timer.held_close',
+            description: 'Deferred close on idle timeout',
+            kind: 'read',
+            target: { url: 'https://example.com/' },
+            steps: [{ id: 'done', type: 'finish', value: { ok: true } }],
+          },
+        },
+        { callProfile: 'work', sessionProfile: null },
+        deps,
+      );
+      expect(res.isError).toBeFalsy();
+      expect(JSON.parse((res.content[0] as any).text).window).toEqual({
+        tabId: 101,
+        profile: 'work',
+        kept: true,
+        note: 'Left open for the person holding it; it closes when they hand it back.',
+      });
+      expect(closeTab).not.toHaveBeenCalled();
+
+      jest.advanceTimersByTime(HOLD_IDLE_TIMEOUT_MS);
+      for (let i = 0; i < 6; i++) {
+        await Promise.resolve();
+      }
+
+      expect(mgr.isHeld('work', 101)).toBe(false);
+      expect(closeTab).toHaveBeenCalledWith(101);
+    } finally {
+      resetFnRuntime();
+      mgr.resetForTests();
+      mgr.uninstall();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

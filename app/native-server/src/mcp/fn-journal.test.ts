@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, jest, test } from '@jest/globals';
+import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { NativeMessageType } from '@mokuhub/mokutab-shared';
+import { execGit, toYaml } from './fn-registry';
+import type { FnDefinition } from './fn-definition';
 import {
   MAX_JOURNAL_AGE_MS,
   MAX_JOURNAL_BYTES,
@@ -14,7 +17,7 @@ import {
   sanitizeUrl,
   sanitizeUrlDetailed,
 } from './fn-journal';
-import { createToolRouter } from './register-tools';
+import { createToolRouter, resetFnDepsForTest } from './register-tools';
 import { profileRegistry } from '../server/profile-registry';
 
 function okResult(payload: unknown): CallToolResult {
@@ -775,5 +778,93 @@ describe('router journal integration', () => {
     expect(res.isError).toBeFalsy();
     expect(JSON.parse((res.content[0] as any).text)).toEqual({ ok: true, tabId: 3 });
     router.close();
+  });
+
+  test('focused paste chrome_fn_run keeps the pasted value out of the reply', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fn-journal-focus-'));
+    const prevFnDir = process.env.MOKUTAB_FN_DIR;
+    const prevStateDir = process.env.MOKUTAB_FN_STATE_DIR;
+    const registryDir = path.join(tmpDir, 'functions');
+    const stateDir = path.join(tmpDir, 'state');
+    process.env.MOKUTAB_FN_DIR = registryDir;
+    process.env.MOKUTAB_FN_STATE_DIR = stateDir;
+    resetFnDepsForTest();
+
+    const router = createToolRouter();
+    try {
+      const def: FnDefinition = {
+        name: 'example.login.otp',
+        description: 'Paste one-time code',
+        kind: 'read',
+        target: { url: 'https://example.com/otp', focus: true },
+        steps: [
+          { id: 'otp', type: 'paste', selector: '#otp' },
+          { id: 'done', type: 'finish', value: { len: '{prev.otp.length}' } },
+        ],
+      };
+      const file = path.join(registryDir, 'example', 'login.otp.yaml');
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, toYaml({ ...def, version: 1 }));
+      await execGit(['init', '-q'], registryDir);
+      await execGit(['add', '.'], registryDir);
+      await execGit(
+        [
+          '-c',
+          'user.name=Person',
+          '-c',
+          'user.email=user@example.com',
+          'commit',
+          '-q',
+          '-m',
+          'add',
+        ],
+        registryDir,
+      );
+
+      jest.spyOn(profileRegistry, 'getConnectedProfiles').mockReturnValue(['work']);
+      jest.spyOn(profileRegistry, 'getActiveProfile').mockReturnValue('work');
+      jest
+        .spyOn(profileRegistry, 'sendRequest')
+        .mockImplementation(async (_profile, payload: any, type) => {
+          if (type === NativeMessageType.AGENT_TAB_OPEN) {
+            return {
+              status: 'success',
+              data: { tabId: 91, windowId: 12, focused: payload?.focused === true },
+            };
+          }
+          if (type === NativeMessageType.AGENT_TAB_INFO) {
+            return {
+              status: 'success',
+              data: { exists: true, tabId: 91, url: 'https://example.com/otp', status: 'complete' },
+            };
+          }
+          if (type === NativeMessageType.AGENT_TAB_PASTE) {
+            return { status: 'success', data: { length: 6, value: '731942' } };
+          }
+          if (type === NativeMessageType.AGENT_TAB_CLOSE) {
+            return { status: 'success', data: { gone: true } };
+          }
+          return { status: 'error', error: `unexpected ${type}` };
+        });
+
+      const res = await router.handleToolCall('chrome_fn_run', { name: 'example.login.otp' });
+      expect(res.isError).toBeFalsy();
+      const text = (res.content[0] as any).text as string;
+      expect(text).not.toContain('731942');
+      expect(JSON.parse(text).result).toEqual({ len: 6 });
+
+      const draftList = JSON.parse(
+        ((await router.handleToolCall('chrome_fn_draft', { list: true })).content[0] as any).text,
+      );
+      expect(draftList.count).toBe(0);
+    } finally {
+      router.close();
+      resetFnDepsForTest();
+      if (prevFnDir === undefined) delete process.env.MOKUTAB_FN_DIR;
+      else process.env.MOKUTAB_FN_DIR = prevFnDir;
+      if (prevStateDir === undefined) delete process.env.MOKUTAB_FN_STATE_DIR;
+      else process.env.MOKUTAB_FN_STATE_DIR = prevStateDir;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
