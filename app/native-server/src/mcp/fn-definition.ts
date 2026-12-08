@@ -24,6 +24,7 @@ export type FnStepType =
   | 'js'
   | 'verify'
   | 'tool'
+  | 'paste'
   | 'pause'
   | 'finish'
   | 'fail';
@@ -33,6 +34,7 @@ const STEP_TYPES: readonly FnStepType[] = [
   'js',
   'verify',
   'tool',
+  'paste',
   'pause',
   'finish',
   'fail',
@@ -102,6 +104,8 @@ export interface FnStep {
   /** tool: an allowlisted browser or bridge tool and its arguments (string values are templates). */
   tool?: string;
   args?: Record<string, unknown>;
+  /** paste: CSS selector of the element to focus and paste into. */
+  selector?: string;
   /**
    * tool, navigate, wait_for: a failure becomes the step value
    * {state: 'error', error} instead of failing the run.
@@ -136,6 +140,8 @@ export interface FnTarget {
   profile?: string;
   /** Own unfocused window (default) or a tab in the shared agents window. */
   own_window?: boolean;
+  /** Open focused with its tab active, hold a per-profile focus lock, and refocus before navigate/paste. Implies own_window. */
+  focus?: boolean;
   /**
    * Host template the page must be on when the window opens and before every
    * commit step (catches a logged-out redirect before anything is written).
@@ -193,6 +199,15 @@ export function isVaultFillStep(step: FnStep): boolean {
 export function vaultRef(value: unknown): string | null {
   const match = typeof value === 'string' ? /^\{vault\.([a-z_][a-z0-9_]*)\}$/.exec(value) : null;
   return match ? match[1] : null;
+}
+
+/** Whether a function opens a focused window or pastes clipboard contents. */
+export function usesFocusOrPaste(
+  def: Partial<Pick<FnDefinition, 'target' | 'steps'>> | undefined,
+): boolean {
+  if (!def) return false;
+  if (def.target?.focus === true) return true;
+  return Array.isArray(def.steps) && def.steps.some((step) => step?.type === 'paste');
 }
 
 export interface HelperDefinition {
@@ -604,7 +619,7 @@ const TOP_KEYS = [
   'verify_hint',
   'notes',
 ] as const;
-const TARGET_KEYS = ['url', 'profile', 'own_window', 'host'] as const;
+const TARGET_KEYS = ['url', 'profile', 'own_window', 'focus', 'host'] as const;
 const SCHEMA_KEYS = [
   'type',
   'description',
@@ -626,6 +641,7 @@ const STEP_KEYS: Record<FnStepType, readonly string[]> = {
   js: [...STEP_COMMON_KEYS, 'code'],
   verify: [...STEP_COMMON_KEYS, 'code'],
   tool: [...STEP_COMMON_KEYS, 'tool', 'args', 'optional'],
+  paste: [...STEP_COMMON_KEYS, 'selector'],
   pause: [...STEP_COMMON_KEYS, 'needs', 'message'],
   finish: [...STEP_COMMON_KEYS, 'value'],
   fail: [...STEP_COMMON_KEYS, 'message'],
@@ -812,6 +828,14 @@ export function validateDefinition(def: unknown): string[] {
     if (d.target.own_window !== undefined && typeof d.target.own_window !== 'boolean') {
       errors.push('target.own_window: true or false');
     }
+    if (d.target.focus !== undefined && typeof d.target.focus !== 'boolean') {
+      errors.push('target.focus: true or false');
+    }
+    if (d.target.focus === true && d.target.own_window === false) {
+      errors.push(
+        'target.focus: cannot be combined with own_window: false (focus runs in a window of its own)',
+      );
+    }
   }
 
   if (d.helpers !== undefined) {
@@ -946,6 +970,13 @@ export function validateDefinition(def: unknown): string[] {
             checkRefs(text, `${at}.args`, params, earlier, errors);
         }
         break;
+      case 'paste':
+        if (typeof step.selector !== 'string' || step.selector.trim() === '') {
+          errors.push(`${at}.selector: a CSS selector`);
+        } else {
+          checkRefs(step.selector, `${at}.selector`, params, earlier, errors);
+        }
+        break;
       case 'pause':
         if (!Array.isArray(step.needs) || step.needs.length === 0) {
           errors.push(`${at}.needs: the params the caller supplies on resume`);
@@ -1032,6 +1063,24 @@ export function validateDefinition(def: unknown): string[] {
           errors.push(`vault.${key}.name: only allowed when field is custom`);
         }
       }
+    }
+  }
+
+  if (usesFocusOrPaste(d)) {
+    if (d.kind !== 'read') {
+      errors.push('focus or paste: a function that uses focus or paste is kind read');
+    }
+    if (d.helpers?.length) {
+      errors.push('focus or paste: a function that uses focus or paste loads no helpers');
+    }
+    if (steps.some((step) => step?.type === 'pause')) {
+      errors.push('focus or paste: a function that uses focus or paste has no pause step');
+    }
+    if (d.preview !== undefined) {
+      errors.push('focus or paste: a function that uses focus or paste has no preview');
+    }
+    if (d.target?.own_window === false && d.target?.focus !== true) {
+      errors.push('focus or paste: runs in a window of its own');
     }
   }
 

@@ -46,11 +46,28 @@ export interface TabInfo {
 
 /** The browser, as one profile sees it. */
 export interface FnDriver {
-  openTab(url: string, ownWindow: boolean): Promise<{ tabId: number; windowId: number | null }>;
+  openTab(
+    url: string,
+    ownWindow: boolean,
+    focused?: boolean,
+  ): Promise<{ tabId: number; windowId: number | null }>;
   /** True when the tab is gone afterwards. */
   closeTab(tabId: number): Promise<boolean>;
   tabInfo(tabId: number, waitCompleteMs?: number): Promise<TabInfo>;
-  navigate(tabId: number, url: string, timeoutMs: number): Promise<TabInfo>;
+  navigate(
+    tabId: number,
+    url: string,
+    timeoutMs: number,
+    focus?: boolean,
+    windowId?: number | null,
+  ): Promise<TabInfo>;
+  paste(
+    tabId: number,
+    selector: string,
+    timeoutMs: number,
+    focus?: boolean,
+    windowId?: number | null,
+  ): Promise<{ length: number }>;
   callTool(name: string, args: Record<string, unknown>, timeoutMs: number): Promise<CallToolResult>;
   /**
    * A bridge tool (FN_BRIDGE_TOOL_ALLOWLIST), run in this run's profile but not
@@ -122,6 +139,7 @@ const DEFAULT_WAIT_MS = 30_000;
 const DEFAULT_JS_MS = 60_000;
 const DEFAULT_TOOL_MS = 60_000;
 const DEFAULT_NAVIGATE_MS = 60_000;
+const DEFAULT_PASTE_MS = 10_000;
 const PROBE_JS_MS = 8_000;
 const RESULT_MARK = '__mokutab_fn';
 
@@ -185,7 +203,7 @@ class StepError extends Error {
   }
 }
 
-function heldStepError(value: unknown): StepError | null {
+export function heldStepError(value: unknown): StepError | null {
   let obj: unknown = value;
   if (typeof obj === 'string') {
     try {
@@ -209,6 +227,16 @@ function heldStepError(value: unknown): StepError | null {
 /** A verify or fail step of the function said no: the check did its job. */
 class CheckRefused extends StepError {}
 
+/** A paste error already collapsed by the driver; FnRunner forwards it without re-sanitizing. */
+export class PasteDriverError extends Error {
+  constructor(
+    message: string,
+    public readonly code?: string,
+  ) {
+    super(message);
+  }
+}
+
 function firstText(result: CallToolResult): string {
   const first: any = Array.isArray(result?.content) ? result.content[0] : undefined;
   return first && first.type === 'text' && typeof first.text === 'string' ? first.text : '';
@@ -220,6 +248,52 @@ function parseMaybeJson(text: string): unknown {
   } catch {
     return text;
   }
+}
+
+/**
+ * Collapse a paste failure to a known diagnostic so an error message from a
+ * page or extension can never echo a clipboard value. `selector` comes from the
+ * definition (never from the page).
+ */
+export function sanitizePasteError(raw: string, selector?: string): string {
+  if (/unknown request type|too old for focus or paste/i.test(raw)) {
+    return 'the extension is too old for focus or paste, update it';
+  }
+  if (/the function window was closed/i.test(raw)) return 'the function window was closed';
+  if (/no longer in its window/i.test(raw)) return 'the function tab is no longer in its window';
+  if (/could not inspect function window/i.test(raw)) return 'could not inspect function window';
+  if (/invalid CSS selector/i.test(raw)) {
+    return selector ? `invalid CSS selector: ${selector}` : 'invalid CSS selector';
+  }
+  if (/no element matched selector/i.test(raw)) {
+    return selector ? `no element matched selector ${selector}` : 'no element matched selector';
+  }
+  if (/disabled and cannot take focus/i.test(raw)) {
+    return selector
+      ? `element matching ${selector} is disabled and cannot take focus`
+      : 'element is disabled and cannot take focus';
+  }
+  if (/could not take focus/i.test(raw)) {
+    return selector
+      ? `element matching ${selector} could not take focus`
+      : 'element could not take focus';
+  }
+  if (/disappeared while waiting for paste/i.test(raw)) {
+    return selector
+      ? `element matching ${selector} disappeared while waiting for paste`
+      : 'element disappeared while waiting for paste';
+  }
+  const timeoutMatch = /did not change (?:its |the element )?value within (\d+) ms/i.exec(raw);
+  if (timeoutMatch) return `paste did not change the element value within ${timeoutMatch[1]} ms`;
+  if (/Debugger is already attached/i.test(raw)) {
+    return 'debugger is already attached to the function tab';
+  }
+  const cdpTimeout = /(?:got no answer within|debugger paste timed out after) (\d+) ms/i.exec(raw);
+  if (cdpTimeout) return `debugger paste timed out after ${cdpTimeout[1]} ms`;
+  if (/returned no (?:pasted )?value length/i.test(raw)) return 'paste returned no value length';
+  if (/tabId must be a number/i.test(raw)) return 'tabId must be a number';
+  if (/selector must be/i.test(raw)) return 'selector must be a non-empty CSS selector';
+  return 'paste failed';
 }
 
 /**
@@ -296,7 +370,9 @@ export class FnRunner {
     const refusal = unloadableUrl(url);
     if (refusal) return this.fail(state, 'open', 'open', started, refusal);
     try {
-      const tab = await this.driver.openTab(url, state.def.target.own_window !== false);
+      const focused = state.def.target.focus === true;
+      const ownWindow = focused || state.def.target.own_window !== false;
+      const tab = await this.driver.openTab(url, ownWindow, focused ? true : undefined);
       state.tabId = tab.tabId;
       state.windowId = tab.windowId;
       const info = await this.driver.tabInfo(tab.tabId, DEFAULT_NAVIGATE_MS);
@@ -464,10 +540,13 @@ export class FnRunner {
         const url = renderTemplate(step.url as string, this.scope(state), true);
         const refusal = unloadableUrl(url);
         if (refusal) throw new StepError(refusal);
+        const focus = state.def.target.focus === true;
         const info = await this.driver.navigate(
           this.tab(state),
           url,
           timeout || DEFAULT_NAVIGATE_MS,
+          focus ? true : undefined,
+          focus ? state.windowId : undefined,
         );
         if (!info.exists) throw new StepError('the function window was closed');
         state.url = info.url;
@@ -540,6 +619,18 @@ export class FnRunner {
           result = redactVaultStepValue(result, vaultTyped);
         }
         state.prev[step.id] = scrubSecrets(result, state.secrets);
+        state.last_value_step = step.id;
+        return null;
+      }
+      case 'paste': {
+        const selector = renderTemplate(step.selector as string, this.scope(state), false);
+        const res = await this.paste(
+          state,
+          selector,
+          timeout || DEFAULT_PASTE_MS,
+          state.def.target.focus === true,
+        );
+        state.prev[step.id] = { length: res.length };
         state.last_value_step = step.id;
         return null;
       }
@@ -633,6 +724,38 @@ export class FnRunner {
   private tab(state: RunState): number {
     if (state.tabId === null) throw new StepError('the run has no window');
     return state.tabId;
+  }
+
+  private async paste(
+    state: RunState,
+    selector: string,
+    timeoutMs: number,
+    focus: boolean,
+  ): Promise<{ length: number }> {
+    const tabId = this.tab(state);
+    if (this.hooks.isTabHeld?.(tabId)) {
+      throw new StepError('a person has control of this tab; retry later', 'held_by_person');
+    }
+    let res: { length: number };
+    try {
+      res = await this.driver.paste(
+        tabId,
+        selector,
+        timeoutMs,
+        focus ? true : undefined,
+        focus ? state.windowId : undefined,
+      );
+    } catch (err: any) {
+      if (err instanceof PasteDriverError) throw new StepError(err.message, err.code);
+      if (heldStepError(err?.message || String(err))) {
+        throw new StepError('a person has control of this tab; retry later', 'held_by_person');
+      }
+      throw new StepError(sanitizePasteError(err?.message || String(err), selector));
+    }
+    if (typeof res?.length !== 'number' || !Number.isFinite(res.length)) {
+      throw new StepError('paste returned no value length');
+    }
+    return { length: res.length };
   }
 
   private async callTool(

@@ -510,3 +510,150 @@ describe('vault custom fields', () => {
     expect(errors).toMatch(/a vault value only goes into a fill/);
   });
 });
+
+describe('target.focus and paste step', () => {
+  const focusFn = (overrides: Partial<FnDefinition> = {}): FnDefinition => ({
+    name: 'acme.login.autofill',
+    description: 'Log in through a password manager extension',
+    kind: 'read',
+    params: {
+      type: 'object',
+      properties: { field: { type: 'string' } },
+    },
+    target: { url: 'https://acme.example.com/login', focus: true },
+    steps: [
+      { id: 'totp', type: 'paste', selector: '#otp' },
+      { id: 'done', type: 'finish', value: { code_length: '{prev.totp.length}' } },
+    ],
+    ...overrides,
+  });
+
+  test('accepts target.focus standalone or with own_window: true, and refuses non-boolean or own_window: false', () => {
+    expect(validateDefinition(focusFn())).toEqual([]);
+    expect(
+      validateDefinition(
+        focusFn({
+          target: { url: 'https://acme.example.com/login', own_window: true, focus: true },
+        }),
+      ),
+    ).toEqual([]);
+    expect(
+      validateDefinition(
+        focusFn({
+          target: { url: 'https://acme.example.com/login', own_window: false, focus: false },
+          steps: [{ id: 'check', type: 'js', code: 'return 1;' }],
+        }),
+      ),
+    ).toEqual([]);
+
+    const badType = validateDefinition(
+      focusFn({ target: { url: 'https://acme.example.com/login', focus: 'yes' as any } }),
+    ).join('\n');
+    expect(badType).toMatch(/target\.focus: true or false/);
+
+    const conflict = validateDefinition(
+      focusFn({
+        target: { url: 'https://acme.example.com/login', own_window: false, focus: true },
+      }),
+    ).join('\n');
+    expect(conflict).toMatch(/target\.focus: cannot be combined with own_window: false/);
+  });
+
+  test('validates paste step keys, required selector, templates, vault refusal and secrecy shape guards', () => {
+    expect(
+      validateDefinition(
+        focusFn({
+          steps: [
+            {
+              id: 'totp',
+              type: 'paste',
+              selector: '#{field}',
+              when: { exists: '#otp' },
+              timeout_ms: 5000,
+            },
+          ],
+        }),
+      ),
+    ).toEqual([]);
+
+    const badSteps = validateDefinition(
+      focusFn({
+        steps: [
+          { id: 'a', type: 'paste' },
+          { id: 'b', type: 'paste', selector: '   ' },
+          { id: 'c', type: 'paste', selector: '#x', optional: true } as any,
+          { id: 'd', type: 'paste', selector: '#x', value: 'secret' } as any,
+          { id: 'e', type: 'paste', selector: '{missing_param}' },
+          { id: 'f', type: 'paste', selector: '{vault.secret}' },
+          { id: 'g', type: 'paste', selector: '#otp', commit: true },
+        ],
+      }),
+    ).join('\n');
+    expect(badSteps).toMatch(/steps\[0\] \(a\)\.selector: a CSS selector/);
+    expect(badSteps).toMatch(/steps\[1\] \(b\)\.selector: a CSS selector/);
+    expect(badSteps).toMatch(/steps\[2\] \(c\)\.optional: unknown key/);
+    expect(badSteps).toMatch(/steps\[3\] \(d\)\.value: unknown key/);
+    expect(badSteps).toMatch(/steps\[4\] \(e\)\.selector: \{missing_param\} is not a param/);
+    expect(badSteps).toMatch(/steps\[5\] \(f\)\.selector: \{vault\.secret\} can only be/);
+    expect(badSteps).toMatch(/steps\[6\] \(g\)\.commit: only a js or tool step commits/);
+
+    // Both focus-only and paste-only enforce the vault-equivalent secrecy shape guards.
+    const focusShapeErrors = validateDefinition({
+      name: 'acme.login.focus_only',
+      description: 'Focus only',
+      kind: 'write',
+      helpers: ['dom'],
+      target: { url: 'https://acme.example.com/login', host: 'acme.example.com', focus: true },
+      steps: [
+        { id: 'wait', type: 'pause', needs: ['field'] },
+        { id: 'go', type: 'js', commit: true, code: 'return 1;' },
+      ],
+      params: { type: 'object', properties: { field: { type: 'string' } } },
+      preview: 'go',
+    }).join('\n');
+    expect(focusShapeErrors).toMatch(
+      /focus or paste: a function that uses focus or paste is kind read/,
+    );
+    expect(focusShapeErrors).toMatch(
+      /focus or paste: a function that uses focus or paste loads no helpers/,
+    );
+    expect(focusShapeErrors).toMatch(
+      /focus or paste: a function that uses focus or paste has no pause step/,
+    );
+    expect(focusShapeErrors).toMatch(
+      /focus or paste: a function that uses focus or paste has no preview/,
+    );
+
+    const pasteShapeErrors = validateDefinition({
+      name: 'acme.login.paste_only',
+      description: 'Paste only',
+      kind: 'send',
+      helpers: ['dom'],
+      target: {
+        url: 'https://acme.example.com/login',
+        host: 'acme.example.com',
+        own_window: false,
+      },
+      steps: [
+        { id: 'wait', type: 'pause', needs: ['field'] },
+        { id: 'otp', type: 'paste', selector: '#otp' },
+        { id: 'go', type: 'js', commit: true, code: 'return 1;' },
+      ],
+      params: { type: 'object', properties: { field: { type: 'string' } } },
+      preview: 'otp',
+    }).join('\n');
+    expect(pasteShapeErrors).toMatch(
+      /focus or paste: a function that uses focus or paste is kind read/,
+    );
+    expect(pasteShapeErrors).toMatch(
+      /focus or paste: a function that uses focus or paste loads no helpers/,
+    );
+    expect(pasteShapeErrors).toMatch(
+      /focus or paste: a function that uses focus or paste has no pause step/,
+    );
+    expect(pasteShapeErrors).toMatch(
+      /focus or paste: a function that uses focus or paste has no preview/,
+    );
+    expect(pasteShapeErrors).toMatch(/focus or paste: runs in a window of its own/);
+  });
+});

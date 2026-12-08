@@ -17,6 +17,7 @@ import {
 } from '@mokuhub/mokutab-shared';
 import { STORAGE_KEYS } from '@/common/constants';
 import { readTabKeepPatterns } from '@/common/tab-hygiene';
+import { cdpSessionManager } from '@/utils/cdp-session-manager';
 import { heldByPersonErrorPayload, isHeldTab } from './held-tabs';
 
 const AGENT_WINDOW_KEY = 'agentWindowId';
@@ -25,11 +26,13 @@ const DEFAULT_URL = 'about:blank';
 export interface AgentTabOpenArgs {
   url?: unknown;
   own_window?: unknown;
+  focused?: unknown;
 }
 
 export interface AgentTab {
   tabId: number;
   windowId: number;
+  focused?: boolean;
 }
 
 // Survives a service-worker restart via storage.session; verified before use.
@@ -67,18 +70,28 @@ async function rememberAgentWindow(id: number): Promise<void> {
   }
 }
 
-async function openWindow(url: string): Promise<AgentTab> {
-  const win = await chrome.windows.create({ url, focused: false });
+async function openWindow(url: string, focused = false): Promise<AgentTab> {
+  const win = await chrome.windows.create({ url, focused });
   const tab = win?.tabs?.[0];
   if (!win || typeof win.id !== 'number' || typeof tab?.id !== 'number') {
     throw new Error('Chrome did not return the new window and its tab.');
   }
-  return { tabId: tab.id, windowId: win.id };
+  if (focused && win.focused === false) {
+    await chrome.windows.update(win.id, { focused: true });
+  }
+  if (focused && tab.active !== true) {
+    await chrome.tabs.update(tab.id, { active: true });
+  }
+  return { tabId: tab.id, windowId: win.id, ...(focused ? { focused: true } : {}) };
 }
 
 export async function openAgentTab(args: AgentTabOpenArgs): Promise<AgentTab> {
   const url = typeof args?.url === 'string' && args.url.trim() !== '' ? args.url : DEFAULT_URL;
-  if (args?.own_window === true) return openWindow(url);
+  const focused = args?.focused === true;
+  if (focused && args?.own_window === false) {
+    throw new Error('focused requires own_window (cannot focus a shared agents window).');
+  }
+  if (args?.own_window === true || focused) return openWindow(url, focused);
 
   const windowId = await rememberedAgentWindow();
   if (windowId !== null) {
@@ -309,6 +322,42 @@ export async function agentTabInfo(args: {
 }
 
 /**
+ * Bring this function tab's own window to the front and make this tab active
+ * inside it if something else took focus. When `expectedWindowId` is given,
+ * refuse if the tab is no longer in that window instead of focusing another.
+ * Never activates, moves or focuses any other tab or window.
+ */
+export async function focusAgentTab(
+  tabId: number,
+  expectedWindowId?: unknown,
+): Promise<chrome.tabs.Tab | null> {
+  const tab = await getTabOrNull(tabId);
+  if (!tab) return null;
+  if (typeof expectedWindowId === 'number' && tab.windowId !== expectedWindowId) {
+    throw new Error('the function tab is no longer in its window');
+  }
+  const targetWindowId = typeof expectedWindowId === 'number' ? expectedWindowId : tab.windowId;
+  if (typeof targetWindowId === 'number') {
+    let win: chrome.windows.Window;
+    try {
+      win = await chrome.windows.get(targetWindowId);
+    } catch (err) {
+      if ((await getTabOrNull(tabId)) === null) return null;
+      throw new Error(
+        `could not inspect function window: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    if (!win?.focused) {
+      await chrome.windows.update(targetWindowId, { focused: true });
+    }
+  }
+  if (!tab.active) {
+    await chrome.tabs.update(tabId, { active: true });
+  }
+  return tab;
+}
+
+/**
  * Load a URL in a tab and wait for the new page to finish loading. The tab
  * must exist: unlike chrome_navigate there is no fallback to another tab.
  */
@@ -316,6 +365,8 @@ export async function navigateAgentTab(args: {
   tabId?: unknown;
   url?: unknown;
   timeout_ms?: unknown;
+  focus?: unknown;
+  windowId?: unknown;
 }): Promise<AgentTabInfo> {
   const tabId = args?.tabId;
   const url = args?.url;
@@ -326,7 +377,8 @@ export async function navigateAgentTab(args: {
   if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) {
     throw new Error('url must be an http(s) URL.');
   }
-  const current = await getTabOrNull(tabId);
+  const current =
+    args?.focus === true ? await focusAgentTab(tabId, args?.windowId) : await getTabOrNull(tabId);
   if (!current) return describeTab(tabId, null);
   // A change of the hash alone loads nothing, so there is no load to wait for.
   const withoutHash = (u: string) => u.replace(/#.*$/, '');
@@ -337,6 +389,228 @@ export async function navigateAgentTab(args: {
   return waitTabComplete(tabId, waitMs(args?.timeout_ms, 60_000), () =>
     chrome.tabs.update(tabId, { url }),
   );
+}
+
+const PASTE_POLL_MS = 50;
+
+export interface AgentTabPasteArgs {
+  tabId?: unknown;
+  selector?: unknown;
+  timeout_ms?: unknown;
+  focus?: unknown;
+  windowId?: unknown;
+}
+
+/**
+ * In-page helper (serialized into ISOLATED world; must stay plain synchronous
+ * JS with no outer closures): scrolls selector into view, focuses it, verifies
+ * it took focus, and stores only length + hash of its pre-paste value under a
+ * per-call token.
+ */
+export function focusPasteTargetInPage(
+  selector: string,
+  token: string,
+): { ok: boolean; error?: string } {
+  let el: Element | null = null;
+  try {
+    el = document.querySelector(selector);
+  } catch {
+    return { ok: false, error: 'invalid CSS selector: ' + selector };
+  }
+  if (!el) {
+    return { ok: false, error: 'no element matched selector "' + selector + '"' };
+  }
+  const anyEl = el as HTMLElement & { value?: unknown; disabled?: boolean };
+  if (anyEl.disabled === true) {
+    return {
+      ok: false,
+      error: 'element matching "' + selector + '" is disabled and cannot take focus',
+    };
+  }
+  if (typeof anyEl.scrollIntoView === 'function') {
+    anyEl.scrollIntoView({ block: 'center', inline: 'center' });
+  }
+  if (typeof anyEl.focus === 'function') {
+    anyEl.focus();
+  }
+  const active = document.activeElement;
+  const shadowActive = (anyEl as { shadowRoot?: ShadowRoot | null }).shadowRoot?.activeElement;
+  if (active !== el && !shadowActive) {
+    return {
+      ok: false,
+      error: 'element matching "' + selector + '" could not take focus',
+    };
+  }
+  const before =
+    typeof anyEl.value === 'string'
+      ? anyEl.value
+      : anyEl.isContentEditable
+        ? String(anyEl.textContent ?? '')
+        : '';
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < before.length; i += 1) {
+    const c = before.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+  }
+  const fp = before.length + ':' + h1.toString(16) + ':' + h2.toString(16);
+  const root = globalThis as Record<string, unknown>;
+  let store = root.__mokutabPasteBefore as Record<string, string> | undefined;
+  if (!store || typeof store !== 'object') {
+    store = Object.create(null) as Record<string, string>;
+    root.__mokutabPasteBefore = store;
+  }
+  store[token] = fp;
+  return { ok: true };
+}
+
+/**
+ * In-page helper (plain synchronous JS): compares a length + hash fingerprint
+ * of the target's current value against the stored pre-paste fingerprint and
+ * returns only existence, change flag and character length (never the value).
+ */
+export function checkPasteValueInPage(
+  selector: string,
+  token: string,
+): { exists: boolean; changed: boolean; length: number } {
+  const el = document.querySelector(selector);
+  if (!el) {
+    return { exists: false, changed: false, length: 0 };
+  }
+  const anyEl = el as HTMLElement & { value?: unknown };
+  const now =
+    typeof anyEl.value === 'string'
+      ? anyEl.value
+      : anyEl.isContentEditable
+        ? String(anyEl.textContent ?? '')
+        : '';
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < now.length; i += 1) {
+    const c = now.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+  }
+  const fp = now.length + ':' + h1.toString(16) + ':' + h2.toString(16);
+  const root = globalThis as Record<string, unknown>;
+  const store = root.__mokutabPasteBefore as Record<string, string> | undefined;
+  const before = store && typeof store[token] === 'string' ? store[token] : '';
+  const changed = fp !== before;
+  if (changed && store) {
+    delete store[token];
+    if (Object.keys(store).length === 0) {
+      delete root.__mokutabPasteBefore;
+    }
+  }
+  return { exists: true, changed, length: now.length };
+}
+
+/** In-page helper (plain synchronous JS): removes an unused pre-paste fingerprint. */
+export function clearPasteSnapshotInPage(token: string): void {
+  const root = globalThis as Record<string, unknown>;
+  const store = root.__mokutabPasteBefore as Record<string, string> | undefined;
+  if (store && Object.prototype.hasOwnProperty.call(store, token)) {
+    delete store[token];
+    if (Object.keys(store).length === 0) {
+      delete root.__mokutabPasteBefore;
+    }
+  }
+}
+
+/**
+ * Focus the element matching `selector` in the function tab, send a CDP paste
+ * command, wait for the value to change, and return only the new length.
+ */
+export async function pasteAgentTab(args: AgentTabPasteArgs): Promise<{ length: number }> {
+  const tabId = args?.tabId;
+  const selector = typeof args?.selector === 'string' ? args.selector.trim() : '';
+  if (typeof tabId !== 'number') throw new Error('tabId must be a number.');
+  if (isHeldTab(tabId)) {
+    throw new Error(JSON.stringify(heldByPersonErrorPayload()));
+  }
+  if (!selector) throw new Error('selector must be a non-empty CSS selector.');
+  const timeoutMs = waitMs(args?.timeout_ms, 10_000);
+
+  const tab =
+    args?.focus === true ? await focusAgentTab(tabId, args?.windowId) : await getTabOrNull(tabId);
+  if (!tab) throw new Error('the function window was closed');
+
+  const token =
+    typeof crypto?.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random()}`;
+
+  const [focusInj] =
+    (await chrome.scripting.executeScript({
+      target: { tabId },
+      func: focusPasteTargetInPage as any,
+      args: [selector, token],
+      world: 'ISOLATED',
+    } as any)) ?? [];
+  const focusRes = (focusInj as { result?: { ok?: boolean; error?: string } } | undefined)?.result;
+  if (!focusRes?.ok) {
+    throw new Error(focusRes?.error || `element matching "${selector}" could not take focus`);
+  }
+
+  let cleaned = false;
+  try {
+    await cdpSessionManager.withSession(tabId, 'agent-paste', async () => {
+      await cdpSessionManager.sendCommand(tabId, 'Input.dispatchKeyEvent', {
+        type: 'keyDown',
+        key: 'v',
+        code: 'KeyV',
+        windowsVirtualKeyCode: 86,
+        modifiers: 2,
+        commands: ['paste'],
+      });
+      await cdpSessionManager.sendCommand(tabId, 'Input.dispatchKeyEvent', {
+        type: 'keyUp',
+        key: 'v',
+        code: 'KeyV',
+        windowsVirtualKeyCode: 86,
+        modifiers: 2,
+      });
+    });
+
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const [checkInj] =
+        (await chrome.scripting.executeScript({
+          target: { tabId },
+          func: checkPasteValueInPage as any,
+          args: [selector, token],
+          world: 'ISOLATED',
+        } as any)) ?? [];
+      const check = (
+        checkInj as
+          | { result?: { exists?: boolean; changed?: boolean; length?: number } }
+          | undefined
+      )?.result;
+      if (!check || !check.exists) {
+        throw new Error(`element matching "${selector}" disappeared while waiting for paste`);
+      }
+      if (check.changed) {
+        cleaned = true;
+        return { length: typeof check.length === 'number' ? check.length : 0 };
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`paste into "${selector}" did not change its value within ${timeoutMs} ms`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, PASTE_POLL_MS));
+    }
+  } finally {
+    if (!cleaned) {
+      await chrome.scripting
+        .executeScript({
+          target: { tabId },
+          func: clearPasteSnapshotInPage as any,
+          args: [token],
+          world: 'ISOLATED',
+        } as any)
+        .catch(() => undefined);
+    }
+  }
 }
 
 /**
