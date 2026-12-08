@@ -74,6 +74,9 @@ interface TabCaptureEntry {
   lastUrl: string;
   lastTitle: string;
   hasFrame: boolean;
+  lastFrameHash: string | null;
+  screencastFrameSeq: number;
+  probeInFlight: boolean;
   lastWidth?: number;
   lastHeight?: number;
   lastScreencastAckAt: number | null;
@@ -84,6 +87,20 @@ interface TabCaptureEntry {
   hiddenSince: number | null;
   stallTimer: ReturnType<typeof setTimeout> | null;
   stopped: boolean;
+}
+
+export function hashFrameData(data: string): string {
+  // Dual 32-bit FNV-1a over full base64 payload + length avoids storing/comparing large strings.
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  for (let i = 0; i < data.length; i++) {
+    const code = data.charCodeAt(i);
+    h1 ^= code;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= code;
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${data.length}:${h1 >>> 0}:${h2 >>> 0}`;
 }
 
 /**
@@ -304,6 +321,9 @@ export class ViewerCaptureManager {
       lastUrl: tab.url || tab.pendingUrl || '',
       lastTitle: tab.title || '',
       hasFrame: false,
+      lastFrameHash: null,
+      screencastFrameSeq: 0,
+      probeInFlight: false,
       lastScreencastAckAt: null,
       pendingAckSessionIds: [],
       ackTimer: null,
@@ -559,20 +579,148 @@ export class ViewerCaptureManager {
     if (entry.stopped || entry.mode !== 'screencast') return;
     entry.stallTimer = setTimeout(() => {
       entry.stallTimer = null;
-      if (entry.stopped || entry.mode !== 'screencast') return;
-      void this.probeInitialState(entry.tabId, true).then((state) => {
-        if (entry.stopped || entry.mode !== 'screencast') return;
-        entry.deviceScale = state.dpr;
-        if (!state.visible) {
-          this.switchToScreenshot(entry);
-        } else {
-          if (state.alive && entry.hasFrame) {
-            this.callbacks.onHeartbeat?.({ tabId: entry.tabId });
-          }
-          this.armStallTimer(entry);
-        }
-      });
+      void this.runStallProbe(entry);
     }, SCREENCAST_STALL_PROBE_MS);
+  }
+
+  private async runStallProbe(entry: TabCaptureEntry): Promise<void> {
+    if (entry.stopped || entry.mode !== 'screencast' || entry.probeInFlight) return;
+    entry.probeInFlight = true;
+    const seq = entry.screencastFrameSeq;
+    try {
+      const state = await this.probeInitialState(entry.tabId, true);
+      if (entry.stopped || entry.mode !== 'screencast' || entry.screencastFrameSeq !== seq) {
+        return;
+      }
+      entry.deviceScale = state.dpr;
+      if (!state.visible) {
+        this.switchToScreenshot(entry);
+        return;
+      }
+      if (!state.alive) return;
+
+      // Confirm actual paint liveness on visible silent tabs via one viewport screenshot.
+      let shot: Awaited<ReturnType<ViewerCaptureManager['captureViewportScreenshot']>> = null;
+      try {
+        shot = await this.captureViewportScreenshot(entry);
+      } catch {
+        // Failed screenshot proves nothing; leave not_painting timer running.
+        return;
+      }
+      if (entry.stopped || entry.mode !== 'screencast' || entry.screencastFrameSeq !== seq) {
+        return;
+      }
+      if (!shot) return;
+
+      const shotHash = hashFrameData(shot.data);
+      if (entry.lastFrameHash !== null && shotHash === entry.lastFrameHash) {
+        this.callbacks.onHeartbeat?.({ tabId: entry.tabId });
+        return;
+      }
+
+      // Screencast wedged while the page changed: deliver the fresh frame and restart screencast.
+      entry.lastWidth = shot.width;
+      entry.lastHeight = shot.height;
+      entry.hasFrame = true;
+      entry.lastFrameHash = shotHash;
+      this.callbacks.onFrame({
+        tabId: entry.tabId,
+        data: shot.data,
+        width: shot.width,
+        height: shot.height,
+        device_scale: entry.deviceScale,
+        viewport_width: shot.vw,
+        viewport_height: shot.vh,
+        page_scale_factor: shot.pageScaleFactor,
+        offset_top: 0,
+        ts: Date.now(),
+        source: 'screenshot',
+      });
+      await this.restartScreencast(entry);
+    } catch {
+      // Transient failures leave not_painting armed rather than faking liveness.
+    } finally {
+      entry.probeInFlight = false;
+      if (!entry.stopped && entry.mode === 'screencast' && entry.stallTimer === null) {
+        this.armStallTimer(entry);
+      }
+    }
+  }
+
+  private async restartScreencast(entry: TabCaptureEntry): Promise<void> {
+    entry.pendingAckSessionIds.length = 0;
+    if (entry.ackTimer !== null) {
+      clearTimeout(entry.ackTimer);
+      entry.ackTimer = null;
+    }
+    entry.lastScreencastAckAt = null;
+    try {
+      await cdpSessionManager.sendCommand(entry.tabId, 'Page.stopScreencast');
+    } catch {
+      // Ignore stop errors if screencast was already stopped.
+    }
+    if (entry.stopped || entry.mode !== 'screencast') return;
+    try {
+      await cdpSessionManager.sendCommand(entry.tabId, 'Page.startScreencast', {
+        format: 'jpeg',
+        quality: entry.quality,
+        maxWidth: entry.maxWidth,
+        maxHeight: entry.maxHeight,
+        everyNthFrame: 1,
+      });
+    } catch {
+      // Next probe or lifecycle event handles recovery or failure.
+    }
+  }
+
+  private async captureViewportScreenshot(entry: TabCaptureEntry): Promise<{
+    data: string;
+    width: number;
+    height: number;
+    vw: number;
+    vh: number;
+    pageScaleFactor: number;
+  } | null> {
+    const metrics = await cdpSessionManager.sendCommand(entry.tabId, 'Page.getLayoutMetrics');
+    if (entry.stopped) return null;
+
+    const vp = metrics?.cssVisualViewport || metrics?.visualViewport || metrics?.layoutViewport;
+    const pageX = typeof vp?.pageX === 'number' ? vp.pageX : 0;
+    const pageY = typeof vp?.pageY === 'number' ? vp.pageY : 0;
+    const vw =
+      typeof vp?.clientWidth === 'number' && vp.clientWidth > 0
+        ? vp.clientWidth
+        : DEFAULT_VIEWPORT_WIDTH;
+    const vh =
+      typeof vp?.clientHeight === 'number' && vp.clientHeight > 0
+        ? vp.clientHeight
+        : DEFAULT_VIEWPORT_HEIGHT;
+    const pageScaleFactor = typeof vp?.scale === 'number' && vp.scale > 0 ? vp.scale : 1;
+
+    const fitted = fitDimensions(vw, vh, entry.maxWidth, entry.maxHeight, entry.deviceScale);
+    const shot = await cdpSessionManager.sendCommand(entry.tabId, 'Page.captureScreenshot', {
+      format: 'jpeg',
+      quality: entry.quality,
+      clip: {
+        x: pageX,
+        y: pageY,
+        width: vw,
+        height: vh,
+        scale: fitted.scale,
+      },
+    });
+    if (!shot || typeof shot.data !== 'string' || shot.data.length === 0) {
+      return null;
+    }
+    const parsed = parseJpegDimensions(shot.data);
+    return {
+      data: shot.data,
+      width: parsed?.width ?? fitted.width,
+      height: parsed?.height ?? fitted.height,
+      vw,
+      vh,
+      pageScaleFactor,
+    };
   }
 
   private stopScreenshotLoop(entry: TabCaptureEntry): void {
@@ -616,52 +764,23 @@ export class ViewerCaptureManager {
     entry.pollInFlight = true;
     const startedAt = Date.now();
     try {
-      const metrics = await cdpSessionManager.sendCommand(entry.tabId, 'Page.getLayoutMetrics');
+      const shot = await this.captureViewportScreenshot(entry);
       if (entry.stopped || entry.mode !== 'screenshot') return;
 
-      const vp = metrics?.cssVisualViewport || metrics?.visualViewport || metrics?.layoutViewport;
-      const pageX = typeof vp?.pageX === 'number' ? vp.pageX : 0;
-      const pageY = typeof vp?.pageY === 'number' ? vp.pageY : 0;
-      const vw =
-        typeof vp?.clientWidth === 'number' && vp.clientWidth > 0
-          ? vp.clientWidth
-          : DEFAULT_VIEWPORT_WIDTH;
-      const vh =
-        typeof vp?.clientHeight === 'number' && vp.clientHeight > 0
-          ? vp.clientHeight
-          : DEFAULT_VIEWPORT_HEIGHT;
-      const pageScaleFactor = typeof vp?.scale === 'number' && vp.scale > 0 ? vp.scale : 1;
-
-      const fitted = fitDimensions(vw, vh, entry.maxWidth, entry.maxHeight, entry.deviceScale);
-      const shot = await cdpSessionManager.sendCommand(entry.tabId, 'Page.captureScreenshot', {
-        format: 'jpeg',
-        quality: entry.quality,
-        clip: {
-          x: pageX,
-          y: pageY,
-          width: vw,
-          height: vh,
-          scale: fitted.scale,
-        },
-      });
-      if (entry.stopped || entry.mode !== 'screenshot') return;
-
-      if (shot && typeof shot.data === 'string' && shot.data.length > 0) {
-        const parsed = parseJpegDimensions(shot.data);
-        const width = parsed?.width ?? fitted.width;
-        const height = parsed?.height ?? fitted.height;
-        entry.lastWidth = width;
-        entry.lastHeight = height;
+      if (shot) {
+        entry.lastWidth = shot.width;
+        entry.lastHeight = shot.height;
         entry.hasFrame = true;
+        entry.lastFrameHash = hashFrameData(shot.data);
         this.callbacks.onFrame({
           tabId: entry.tabId,
           data: shot.data,
-          width,
-          height,
+          width: shot.width,
+          height: shot.height,
           device_scale: entry.deviceScale,
-          viewport_width: vw,
-          viewport_height: vh,
-          page_scale_factor: pageScaleFactor,
+          viewport_width: shot.vw,
+          viewport_height: shot.vh,
+          page_scale_factor: shot.pageScaleFactor,
           offset_top: 0,
           ts: Date.now(),
           source: 'screenshot',
@@ -748,6 +867,7 @@ export class ViewerCaptureManager {
       ) {
         return;
       }
+      entry.screencastFrameSeq += 1;
       this.switchToScreencast(entry);
       this.armStallTimer(entry);
 
@@ -782,6 +902,7 @@ export class ViewerCaptureManager {
       entry.lastWidth = width;
       entry.lastHeight = height;
       entry.hasFrame = true;
+      entry.lastFrameHash = hashFrameData(data);
 
       this.callbacks.onFrame({
         tabId,

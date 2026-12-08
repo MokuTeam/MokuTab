@@ -577,9 +577,16 @@ describe('ViewerCaptureManager', () => {
     expect(acks().map((call) => call[2])).toEqual([{ sessionId: 40 }]);
   });
 
-  test('emits heartbeat without extra frames when stall probe sees a visible static page', async () => {
+  test('emits heartbeat without extra frames when stall probe screenshot matches last frame on static visible page', async () => {
     const heartbeats: any[] = [];
     const staticFrames: any[] = [];
+    const baseImpl = sendCommandMock.getMockImplementation()!;
+    sendCommandMock.mockImplementation(async (target: any, method: string, params?: any) => {
+      if (method === 'Page.captureScreenshot') {
+        return { data: makeMinimalJpeg(640, 400) };
+      }
+      return baseImpl(target, method, params);
+    });
     const localMgr = new ViewerCaptureManager({
       onFrame: (f) => staticFrames.push(f),
       onMeta: () => {},
@@ -602,8 +609,91 @@ describe('ViewerCaptureManager', () => {
       'Runtime.evaluate',
       expect.any(Object),
     );
+    expect(sendCommandMock).toHaveBeenCalledWith(
+      { tabId: 42 },
+      'Page.captureScreenshot',
+      expect.any(Object),
+    );
+    expect(sendCommandMock).not.toHaveBeenCalledWith(
+      { tabId: 42 },
+      'Page.stopScreencast',
+      undefined,
+    );
     expect(heartbeats).toEqual([{ tabId: 42 }]);
     expect(staticFrames).toHaveLength(1);
+    await localMgr.stopAll();
+  });
+
+  test('forwards screenshot frame and restarts wedged screencast when visible page changed', async () => {
+    const heartbeats: any[] = [];
+    const wedgedFrames: any[] = [];
+    const baseImpl = sendCommandMock.getMockImplementation()!;
+    sendCommandMock.mockImplementation(async (target: any, method: string, params?: any) => {
+      if (method === 'Page.captureScreenshot') {
+        return { data: makeMinimalJpeg(800, 500) };
+      }
+      return baseImpl(target, method, params);
+    });
+    const localMgr = new ViewerCaptureManager({
+      onFrame: (f) => wedgedFrames.push(f),
+      onMeta: () => {},
+      onEvent: () => {},
+      onHeartbeat: (hb) => heartbeats.push(hb),
+    });
+
+    await localMgr.start({ tabId: 42, maxWidth: 1280, maxHeight: 800, quality: 60 });
+    emitDebuggerEvent(42, 'Page.screencastFrame', {
+      sessionId: 51,
+      data: makeMinimalJpeg(640, 400),
+      metadata: { deviceWidth: 1280, deviceHeight: 800, pageScaleFactor: 1, offsetTop: 0 },
+    });
+    expect(wedgedFrames).toHaveLength(1);
+
+    sendCommandMock.mockClear();
+    await vi.advanceTimersByTimeAsync(SCREENCAST_STALL_PROBE_MS);
+    expect(heartbeats).toEqual([]);
+    expect(wedgedFrames).toHaveLength(2);
+    expect(wedgedFrames[1]).toMatchObject({
+      width: 800,
+      height: 500,
+      source: 'screenshot',
+    });
+    expect(sendCommandMock).toHaveBeenCalledWith({ tabId: 42 }, 'Page.stopScreencast', undefined);
+    expect(sendCommandMock).toHaveBeenCalledWith(
+      { tabId: 42 },
+      'Page.startScreencast',
+      expect.objectContaining({ format: 'jpeg', everyNthFrame: 1 }),
+    );
+    await localMgr.stopAll();
+  });
+
+  test('sends no heartbeat when visible stall probe screenshot fails so not_painting fires', async () => {
+    const heartbeats: any[] = [];
+    const stuckFrames: any[] = [];
+    const baseImpl = sendCommandMock.getMockImplementation()!;
+    sendCommandMock.mockImplementation(async (target: any, method: string, params?: any) => {
+      if (method === 'Page.captureScreenshot') {
+        throw new Error('screenshot failed');
+      }
+      return baseImpl(target, method, params);
+    });
+    const localMgr = new ViewerCaptureManager({
+      onFrame: (f) => stuckFrames.push(f),
+      onMeta: () => {},
+      onEvent: () => {},
+      onHeartbeat: (hb) => heartbeats.push(hb),
+    });
+
+    await localMgr.start({ tabId: 42, maxWidth: 1280, maxHeight: 800, quality: 60 });
+    emitDebuggerEvent(42, 'Page.screencastFrame', {
+      sessionId: 52,
+      data: makeMinimalJpeg(640, 400),
+      metadata: { deviceWidth: 1280, deviceHeight: 800, pageScaleFactor: 1, offsetTop: 0 },
+    });
+
+    await vi.advanceTimersByTimeAsync(SCREENCAST_STALL_PROBE_MS * 2);
+    expect(heartbeats).toEqual([]);
+    expect(stuckFrames).toHaveLength(1);
     await localMgr.stopAll();
   });
 
@@ -829,9 +919,8 @@ describe('ViewerCaptureManager', () => {
     });
   });
 
-  test('enforces held gate for owner_tabs close, queue transitions, url-resolved calls, and observe-only screenshot', async () => {
+  test('refuses chrome_owner_tabs close and note on a held tab while allowing list', async () => {
     vi.useRealTimers();
-    // 1. chrome_owner_tabs: close targeting a set with held tab 42 is refused; list is allowed.
     (chrome.storage.local.get as any).mockImplementation(async (key: string) => {
       if (key === OWNER_TABS_KEY) {
         return {
@@ -855,6 +944,15 @@ describe('ViewerCaptureManager', () => {
     expect(closeBlocked.isError).toBe(true);
     expect(JSON.parse((closeBlocked.content[0] as any).text).error.code).toBe('held_by_person');
 
+    const noteBlocked = await handleCallTool({
+      name: 'chrome_owner_tabs',
+      args: { action: 'note', set: 'default', tab_id: 42, note: 'hi' },
+      heldTabs: [42],
+      readOnly: false,
+    });
+    expect(noteBlocked.isError).toBe(true);
+    expect(JSON.parse((noteBlocked.content[0] as any).text).error.code).toBe('held_by_person');
+
     const listAllowed = await handleCallTool({
       name: 'chrome_owner_tabs',
       args: { action: 'list' },
@@ -862,8 +960,10 @@ describe('ViewerCaptureManager', () => {
       readOnly: true,
     });
     expect((listAllowed.content?.[0] as any)?.text || '').not.toContain('held_by_person');
+  });
 
-    // 2. Queue re-check: tab becomes held while call waits behind an in-flight tool on tab 42.
+  test('re-checks held_by_person inside the per-tab execution queue', async () => {
+    vi.useRealTimers();
     clearHeldTabs();
     let releaseSlowTool!: () => void;
     let markSlowStarted!: () => void;
@@ -900,22 +1000,13 @@ describe('ViewerCaptureManager', () => {
     const [, queuedRes] = await Promise.all([firstCall, queuedCall]);
     expect(queuedRes.isError).toBe(true);
     expect(JSON.parse((queuedRes.content[0] as any).text).error.code).toBe('held_by_person');
-    sendCommandMock.mockImplementation(baseImpl);
+  });
 
-    // 3. URL and id-resolved tabless calls when active tab (99) is unheld and resolved tab (42) is held.
+  test('refuses URL-resolved tabless browser calls when the resolved tab is held', async () => {
+    vi.useRealTimers();
     (chrome.tabs.query as any).mockImplementation(async (query: any) => {
       if (query?.active) {
         return [{ id: 99, windowId: 10, active: true, url: 'https://other.example.com/' }];
-      }
-      if (Array.isArray(query?.url) && query.url.some((p: string) => p.includes('workato.com'))) {
-        return [
-          {
-            id: 42,
-            windowId: 10,
-            active: false,
-            url: 'https://app.workato.com/recipes/555-demo',
-          },
-        ];
       }
       return [
         { id: 42, windowId: 10, active: false, url: 'https://example.com/page' },
@@ -931,13 +1022,6 @@ describe('ViewerCaptureManager', () => {
         name: 'chrome_network_capture',
         args: { action: 'start', url: 'https://example.com/page' },
       },
-      {
-        name: 'chrome_owner_tabs',
-        args: { action: 'note', set: 'default', tab_id: 42, note: 'hi' },
-      },
-      { name: 'workato_ui_enter_edit_mode', args: {} },
-      { name: 'workato_ui_open_recipe', args: { recipe_id: 555 } },
-      { name: 'workato_ui_open_recipe', args: { recipe_id: 555, tabId: 99 } },
     ];
     for (const tc of tablessCases) {
       const res = await handleCallTool({
@@ -949,9 +1033,78 @@ describe('ViewerCaptureManager', () => {
       expect(res.isError).toBe(true);
       expect(JSON.parse((res.content[0] as any).text).error.code).toBe('held_by_person');
     }
+  });
 
-    // 4. Observe-only chrome_screenshot is allowed on a held tab; if CDP fails on a hidden held tab,
-    //    it refuses the window-move fallback instead of moving the tab.
+  test('matches each Workato tool family resolver for held gates including windowId', async () => {
+    vi.useRealTimers();
+    const workatoTabs = [
+      {
+        id: 42,
+        windowId: 10,
+        active: false,
+        url: 'https://app.workato.com/recipes/555-demo/edit',
+      },
+      {
+        id: 43,
+        windowId: 20,
+        active: false,
+        url: 'https://app.workato.com/recipes/777-other/edit',
+      },
+    ];
+    (chrome.tabs.query as any).mockImplementation(async (query: any) => {
+      if (query?.active) {
+        return [{ id: 99, windowId: 10, active: true, url: 'https://other.example.com/' }];
+      }
+      if (Array.isArray(query?.url) && query.url.some((p: string) => p.includes('workato.com'))) {
+        return typeof query.windowId === 'number'
+          ? workatoTabs.filter((t) => t.windowId === query.windowId)
+          : workatoTabs;
+      }
+      return workatoTabs;
+    });
+
+    // Tabless workato_ui write when Workato tab 42 is inactive + held and active tab 99 is unheld.
+    const uiTabless = await handleCallTool({
+      name: 'workato_ui_enter_edit_mode',
+      args: {},
+      heldTabs: [42],
+      readOnly: false,
+    });
+    expect(uiTabless.isError).toBe(true);
+    expect(JSON.parse((uiTabless.content[0] as any).text).error.code).toBe('held_by_person');
+
+    // workato_ui_open_recipe ignores unheld explicit tabId and still activates recipe 555's held tab.
+    const openRecipe = await handleCallTool({
+      name: 'workato_ui_open_recipe',
+      args: { recipe_id: 555, tabId: 99 },
+      heldTabs: [42],
+      readOnly: false,
+    });
+    expect(openRecipe.isError).toBe(true);
+    expect(JSON.parse((openRecipe.content[0] as any).text).error.code).toBe('held_by_person');
+
+    // Core workato_* (findWorkatoTab) ignores windowId, so tab 42 in window 10 is still blocked.
+    const coreWithWindow = await handleCallTool({
+      name: 'workato_rename_recipe',
+      args: { recipe_id: 555, name: 'renamed', windowId: 20 },
+      heldTabs: [42],
+      readOnly: false,
+    });
+    expect(coreWithWindow.isError).toBe(true);
+    expect(JSON.parse((coreWithWindow.content[0] as any).text).error.code).toBe('held_by_person');
+
+    // workato_ui_* (resolveTabId) honors windowId 20 and targets unheld tab 43 instead of held 42.
+    const uiWithWindow = await handleCallTool({
+      name: 'workato_ui_enter_edit_mode',
+      args: { windowId: 20 },
+      heldTabs: [42],
+      readOnly: false,
+    });
+    expect((uiWithWindow.content?.[0] as any)?.text || '').not.toContain('held_by_person');
+  });
+
+  test('allows plain chrome_screenshot on a held tab and refuses hidden-tab move fallback on CDP failure', async () => {
+    vi.useRealTimers();
     (chrome.tabs as any).captureVisibleTab = vi.fn(
       async () => 'data:image/png;base64,iVBORw0KGgo=',
     );

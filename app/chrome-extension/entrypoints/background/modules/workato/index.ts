@@ -17,21 +17,38 @@ import * as workatoLcapTools from './tools/workato-lcap';
 import * as workatoDataTableTools from './tools/workato-data-table';
 import * as workatoSessionTools from './tools/workato-session';
 import { maybeAppendContextBlock } from './tools/workato/session-context';
+import { findWorkatoTab } from './tools/workato/tab-dispatch';
 import { resolveTabId } from './tools/workato-ui/dom-helpers';
 import { resolveOpenRecipeTargetTab } from './tools/workato-ui/handlers';
 
-const executors = Object.values({
-  ...workatoTools,
-  ...workatoUiTools,
-  ...workatoLookupTools,
-  ...workatoLcapTools,
-  ...workatoDataTableTools,
-  ...workatoSessionTools,
-} as Record<string, unknown>).filter(
-  (value): value is ModuleToolExecutor =>
-    !!value &&
-    typeof (value as ModuleToolExecutor).name === 'string' &&
-    typeof (value as ModuleToolExecutor).execute === 'function',
+function collectExecutors(...namespaces: Record<string, unknown>[]): ModuleToolExecutor[] {
+  return namespaces.flatMap((ns) =>
+    Object.values(ns).filter(
+      (value): value is ModuleToolExecutor =>
+        !!value &&
+        typeof (value as ModuleToolExecutor).name === 'string' &&
+        typeof (value as ModuleToolExecutor).execute === 'function',
+    ),
+  );
+}
+
+const executors = collectExecutors(
+  workatoTools,
+  workatoUiTools,
+  workatoLookupTools,
+  workatoLcapTools,
+  workatoDataTableTools,
+  workatoSessionTools,
+);
+
+// Families that honor windowId via resolveTabId; core workato_* and workato_lcap_* use findWorkatoTab.
+const RESOLVE_TAB_ID_TOOLS = new Set(
+  collectExecutors(
+    workatoUiTools,
+    workatoLookupTools,
+    workatoDataTableTools,
+    workatoSessionTools,
+  ).map((e) => e.name),
 );
 
 const TAB_SHARED = new Set(WORKATO_TAB_SHARED_TOOL_NAMES);
@@ -67,7 +84,11 @@ async function resolveWorkatoTargetTabId(name: string, args: any): Promise<numbe
       const resolved = await resolveOpenRecipeTargetTab(args || {});
       return resolved.targetTabId;
     }
-    return await resolveTabId(args || {});
+    if (RESOLVE_TAB_ID_TOOLS.has(name)) {
+      return await resolveTabId(args || {});
+    }
+    const info = await findWorkatoTab(typeof args?.tabId === 'number' ? args.tabId : undefined);
+    return info.tabId;
   } catch {
     return typeof args?.tabId === 'number' ? args.tabId : null;
   }

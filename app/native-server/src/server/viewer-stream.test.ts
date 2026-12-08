@@ -863,7 +863,7 @@ describe('Viewer API phase 2 (WS /view/stream, input, takeover)', () => {
           properties: { key: { type: 'string' } },
           required: ['key'],
         },
-        dedupe_key: '{{args.key}}',
+        dedupe_key: '{key}',
         target: { url: 'https://example.com/', host: 'example.com' },
         steps: [
           {
@@ -900,6 +900,26 @@ describe('Viewer API phase 2 (WS /view/stream, input, takeover)', () => {
       });
       expect(retryRes.isError).not.toBe(true);
       expect(JSON.parse((retryRes.content[0] as any).text)).toMatchObject({
+        status: 'ok',
+      });
+
+      // Repeating the same dedupe key after a successful commit is refused as a duplicate.
+      const dupRes = await router.handleToolCall('chrome_fn_run', {
+        confirm: true,
+        params: { key: 'retry-k1' },
+        definition: commitDef,
+      });
+      expect(dupRes.isError).toBe(true);
+      expect((dupRes.content[0] as any).text).toContain('already committed');
+
+      // A different key value resolves differently and runs cleanly.
+      const otherKeyRes = await router.handleToolCall('chrome_fn_run', {
+        confirm: true,
+        params: { key: 'retry-k2' },
+        definition: commitDef,
+      });
+      expect(otherKeyRes.isError).not.toBe(true);
+      expect(JSON.parse((otherKeyRes.content[0] as any).text)).toMatchObject({
         status: 'ok',
       });
     } finally {

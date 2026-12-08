@@ -413,8 +413,7 @@ export class FnRunner {
       } catch (err: any) {
         const held = err instanceof StepError ? null : heldStepError(err?.message || '');
         const code = err instanceof StepError ? err.code : held?.code;
-        // A commit step refused by held_by_person never sent anything to the tab.
-        if (commitStarted && code !== 'held_by_person') state.committed = true;
+        if (commitStarted) state.committed = true;
         return this.fail(
           state,
           step.id,
