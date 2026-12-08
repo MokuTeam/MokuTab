@@ -28,11 +28,23 @@ import { BridgeRequests } from './bridge-requests';
 import { notifyBridgeReady, setBridgeSender } from './bridge-channel';
 import { createModulePopupHandlers } from './module-popup';
 import { createTabHygieneSync } from '@/common/tab-hygiene';
+import { ViewerCaptureManager, pushViewerMessage } from './viewer-capture';
 
 const LOG_PREFIX = '[NativeHost]';
 
 /** Requests this extension sent to the bridge (module switch). */
 const bridgeRequests = new BridgeRequests();
+
+function sendViewerPush(type: NativeMessageType, payload: unknown): void {
+  pushViewerMessage(wsClient, type, payload);
+}
+
+const viewerCapture = new ViewerCaptureManager({
+  onFrame: (frame) => sendViewerPush(NativeMessageType.VIEWER_FRAME, frame),
+  onMeta: (meta) => sendViewerPush(NativeMessageType.VIEWER_META, meta),
+  onEvent: (event) => sendViewerPush(NativeMessageType.VIEWER_EVENT, event),
+  onHeartbeat: (heartbeat) => sendViewerPush(NativeMessageType.VIEWER_HEARTBEAT, heartbeat),
+});
 
 let nativePort: chrome.runtime.Port | null = null;
 /**
@@ -603,6 +615,35 @@ async function connectWebSocket(port: number): Promise<boolean> {
             };
           }
           ws.send(JSON.stringify({ responseToRequestId: message.requestId, payload }));
+        } else if (
+          (message.type === NativeMessageType.VIEWER_START ||
+            message.type === NativeMessageType.VIEWER_STOP ||
+            message.type === NativeMessageType.VIEWER_SET_HELD ||
+            message.type === NativeMessageType.VIEWER_INPUT) &&
+          message.requestId
+        ) {
+          let payload: Record<string, unknown>;
+          try {
+            const data =
+              message.type === NativeMessageType.VIEWER_START
+                ? await viewerCapture.start(message.payload)
+                : message.type === NativeMessageType.VIEWER_STOP
+                  ? (await viewerCapture.stop(message.payload?.tabId), { ok: true })
+                  : message.type === NativeMessageType.VIEWER_SET_HELD
+                    ? (await viewerCapture.setHeld(
+                        message.payload?.tabId,
+                        message.payload?.held === true,
+                      ),
+                      { ok: true })
+                    : (await viewerCapture.dispatchInput(message.payload), { ok: true });
+            payload = { status: 'success', data };
+          } catch (error) {
+            payload = {
+              status: 'error',
+              error: error instanceof Error ? error.message : 'viewer command failed',
+            };
+          }
+          ws.send(JSON.stringify({ responseToRequestId: message.requestId, payload }));
         } else if (message.requestId && typeof message.type === 'string') {
           // A request type this extension does not know (a newer bridge): say
           // so at once instead of letting the bridge wait for its timeout.
@@ -623,6 +664,7 @@ async function connectWebSocket(port: number): Promise<boolean> {
       wsClient = null;
       isWsConnecting = false;
       bridgeRequests.rejectAll('the bridge connection closed');
+      void viewerCapture.stopAll();
 
       // If we didn't initiate a manual disconnect, handle reconnection
       if (!manualDisconnect && autoConnectEnabled) {

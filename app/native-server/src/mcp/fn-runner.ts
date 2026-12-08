@@ -111,6 +111,7 @@ export type StepsOutcome =
       status: 'failed' | 'unknown';
       step: string;
       message: string;
+      code?: string;
       url?: string;
       /** A verify or fail step of the function stopped it before any commit: a check did its job. */
       refused?: boolean;
@@ -171,9 +172,39 @@ export interface RunnerHooks {
    * leaves a record that blocks a duplicate.
    */
   onCommitStart?(state: RunState, step: FnStep): void;
+  /** True when a viewer currently controls this run's tab. */
+  isTabHeld?(tabId: number): boolean;
 }
 
-class StepError extends Error {}
+class StepError extends Error {
+  constructor(
+    message: string,
+    public readonly code?: string,
+  ) {
+    super(message);
+  }
+}
+
+function heldStepError(value: unknown): StepError | null {
+  let obj: unknown = value;
+  if (typeof obj === 'string') {
+    try {
+      obj = JSON.parse(obj);
+    } catch {
+      return null;
+    }
+  }
+  const err = (obj as any)?.error;
+  if (err && typeof err === 'object' && err.code === 'held_by_person') {
+    return new StepError(
+      typeof err.message === 'string'
+        ? err.message
+        : 'a person has control of this tab; retry later',
+      'held_by_person',
+    );
+  }
+  return null;
+}
 
 /** A verify or fail step of the function said no: the check did its job. */
 class CheckRefused extends StepError {}
@@ -288,6 +319,7 @@ export class FnRunner {
     started: number,
     rawMessage: string,
     refused = false,
+    code?: string,
   ): StepsOutcome {
     // A tool error can echo its arguments: never let a vault value out.
     const message = scrubSecrets(rawMessage, state.secrets);
@@ -303,6 +335,7 @@ export class FnRunner {
       status: state.committed ? 'unknown' : 'failed',
       step: stepId,
       message,
+      ...(code ? { code } : {}),
       ...(url ? { url } : {}),
       ...(refused && !state.committed ? { refused: true } : {}),
     };
@@ -353,6 +386,9 @@ export class FnRunner {
         if (step.commit) {
           const hostError = await this.hostMismatch(state);
           if (hostError) throw new StepError(hostError);
+          if (state.tabId !== null && this.hooks.isTabHeld?.(state.tabId)) {
+            throw new StepError('a person has control of this tab; retry later', 'held_by_person');
+          }
           commitStarted = true;
           this.hooks.onCommitStart?.(state, step);
         }
@@ -375,16 +411,17 @@ export class FnRunner {
         }
         state.next += 1;
       } catch (err: any) {
-        // A commit step that failed may still have landed: from here on the
-        // outcome is unknown, whatever the error says.
+        const held = err instanceof StepError ? null : heldStepError(err?.message || '');
+        const code = err instanceof StepError ? err.code : held?.code;
         if (commitStarted) state.committed = true;
         return this.fail(
           state,
           step.id,
           step.type,
           started,
-          err?.message || String(err),
+          held?.message || err?.message || String(err),
           err instanceof CheckRefused,
+          code,
         );
       }
     }
@@ -612,6 +649,8 @@ export class FnRunner {
     }
     const value = parseMaybeJson(firstText(result));
     if (result.isError) {
+      const held = heldStepError(value);
+      if (held) throw held;
       const message =
         typeof value === 'string'
           ? value
@@ -650,6 +689,8 @@ export class FnRunner {
     }
     const value = parseMaybeJson(firstText(result));
     if (result.isError) {
+      const held = heldStepError(value);
+      if (held) throw held;
       const message =
         typeof value === 'string'
           ? value
@@ -678,6 +719,8 @@ export class FnRunner {
     }
     const payload = parseMaybeJson(firstText(result)) as any;
     if (result.isError || !payload || payload.success !== true) {
+      const held = heldStepError(payload);
+      if (held) throw held;
       const kind = payload?.error?.kind;
       const message =
         payload?.error?.message ?? (typeof payload === 'string' ? payload : 'no result');
@@ -741,6 +784,7 @@ export class FnRunner {
             return check.value === undefined ? true : check.value;
           }
         } catch (err: any) {
+          if (err instanceof StepError && err.code === 'held_by_person') throw err;
           // A page that is navigating answers with errors: not ready yet.
           lastError = err?.message || String(err);
           if (/window was closed/.test(lastError)) throw err;

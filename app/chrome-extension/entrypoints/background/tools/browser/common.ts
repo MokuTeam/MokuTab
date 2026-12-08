@@ -57,6 +57,100 @@ function pageFields(page: PageReport | null, fallbackUrl?: string) {
   };
 }
 
+function buildNavigateUrlPatterns(input: string): string[] {
+  const patterns = new Set<string>();
+  try {
+    if (!input.includes('*')) {
+      const u = new URL(input);
+      const pathWildcard = '/*';
+      const hostNoWww = u.host.replace(/^www\./, '');
+      const hostWithWww = hostNoWww.startsWith('www.') ? hostNoWww : `www.${hostNoWww}`;
+
+      patterns.add(`${u.protocol}//${u.host}${pathWildcard}`);
+      patterns.add(`${u.protocol}//${hostNoWww}${pathWildcard}`);
+      patterns.add(`${u.protocol}//${hostWithWww}${pathWildcard}`);
+
+      const altProtocol = u.protocol === 'https:' ? 'http:' : 'https:';
+      patterns.add(`${altProtocol}//${u.host}${pathWildcard}`);
+      patterns.add(`${altProtocol}//${hostNoWww}${pathWildcard}`);
+      patterns.add(`${altProtocol}//${hostWithWww}${pathWildcard}`);
+    } else {
+      patterns.add(input);
+    }
+  } catch {
+    patterns.add(input.endsWith('/') ? `${input}*` : `${input}/*`);
+  }
+  return Array.from(patterns);
+}
+
+function pickBestNavigateMatch(
+  target: string,
+  tabsToPick: chrome.tabs.Tab[],
+): chrome.tabs.Tab | undefined {
+  let targetUrl: URL | undefined;
+  try {
+    targetUrl = new URL(target);
+  } catch {
+    return tabsToPick[0];
+  }
+
+  const normalizePath = (p: string) => {
+    if (!p) return '/';
+    const withLeading = p.startsWith('/') ? p : `/${p}`;
+    return withLeading !== '/' && withLeading.endsWith('/')
+      ? withLeading.slice(0, -1)
+      : withLeading;
+  };
+  const hostBase = (h: string) => h.replace(/^www\./, '').toLowerCase();
+  const targetPath = normalizePath(targetUrl.pathname);
+  const targetSearch = targetUrl.search || '';
+  const targetHostBase = hostBase(targetUrl.host);
+
+  let best: { tab?: chrome.tabs.Tab; score: number } = { score: -1 };
+  for (const tab of tabsToPick) {
+    const tabUrlStr = tab.url || '';
+    let tabUrl: URL | undefined;
+    try {
+      tabUrl = new URL(tabUrlStr);
+    } catch {
+      continue;
+    }
+    if (hostBase(tabUrl.host) !== targetHostBase) continue;
+    const tabPath = normalizePath(tabUrl.pathname);
+    const tabSearch = tabUrl.search || '';
+    let score = -1;
+    const pathEqual = tabPath === targetPath;
+    const searchEqual = tabSearch === targetSearch;
+    if (pathEqual && (targetSearch ? searchEqual : true)) {
+      score = 3;
+    } else if (pathEqual && !targetSearch) {
+      score = 2;
+    }
+    if (score > best.score) {
+      best = { tab, score };
+      if (score === 3) break;
+    }
+  }
+  return best.tab;
+}
+
+/** Find the existing tab chrome_navigate(url) would reuse when tabId is omitted. */
+export async function findNavigateCandidateTab(url: string): Promise<chrome.tabs.Tab | null> {
+  const urlPatterns = buildNavigateUrlPatterns(url);
+  const seen = new Set<number>();
+  const candidates: chrome.tabs.Tab[] = [];
+  for (const pattern of urlPatterns) {
+    const found = await chrome.tabs.query({ url: pattern }).catch(() => [] as chrome.tabs.Tab[]);
+    for (const t of found) {
+      if (typeof t.id === 'number' && !seen.has(t.id)) {
+        seen.add(t.id);
+        candidates.push(t);
+      }
+    }
+  }
+  return pickBestNavigateMatch(url, candidates) ?? null;
+}
+
 /**
  * Tool for navigating to URLs in browser tabs or windows
  */
@@ -204,132 +298,8 @@ class NavigateTool extends BaseBrowserToolExecutor {
       // Prefer Chrome's URL match patterns for robust matching (host/path variations)
       console.log(`Checking if URL is already open: ${url}`);
 
-      // Build robust match patterns from the provided URL.
-      // This mirrors the approach in CloseTabsTool: ensure wildcard path and
-      // add common variants (www/no-www, http/https) to handle real-world redirects.
-      const buildUrlPatterns = (input: string): string[] => {
-        const patterns = new Set<string>();
-        try {
-          if (!input.includes('*')) {
-            const u = new URL(input);
-            // Use host-level wildcard to include all paths; we'll do precise selection later
-            const pathWildcard = '/*';
-
-            const hostNoWww = u.host.replace(/^www\./, '');
-            const hostWithWww = hostNoWww.startsWith('www.') ? hostNoWww : `www.${hostNoWww}`;
-
-            // Keep original host
-            patterns.add(`${u.protocol}//${u.host}${pathWildcard}`);
-            // Add no-www variant
-            patterns.add(`${u.protocol}//${hostNoWww}${pathWildcard}`);
-            // Add www variant
-            patterns.add(`${u.protocol}//${hostWithWww}${pathWildcard}`);
-
-            // Add protocol variant to catch http↔https redirects
-            const altProtocol = u.protocol === 'https:' ? 'http:' : 'https:';
-            patterns.add(`${altProtocol}//${u.host}${pathWildcard}`);
-            patterns.add(`${altProtocol}//${hostNoWww}${pathWildcard}`);
-            patterns.add(`${altProtocol}//${hostWithWww}${pathWildcard}`);
-          } else {
-            patterns.add(input);
-          }
-        } catch {
-          // Fallback: best-effort wildcard suffix
-          patterns.add(input.endsWith('/') ? `${input}*` : `${input}/*`);
-        }
-        return Array.from(patterns);
-      };
-
-      // An explicit tab is navigated as is; only a tabless call looks for a tab
-      // that already shows the URL. Patterns are queried one by one because
-      // Chrome rejects the whole query when one variant is invalid (an IP host
-      // with a port and a www. prefix, for example).
       const explicitTab = await this.tryGetTab(tabId);
-      const candidateTabs: chrome.tabs.Tab[] = [];
-      if (!explicitTab) {
-        const urlPatterns = buildUrlPatterns(url);
-        const seen = new Set<number>();
-        for (const pattern of urlPatterns) {
-          const found = await chrome.tabs
-            .query({ url: pattern })
-            .catch(() => [] as chrome.tabs.Tab[]);
-          for (const t of found) {
-            if (typeof t.id === 'number' && !seen.has(t.id)) {
-              seen.add(t.id);
-              candidateTabs.push(t);
-            }
-          }
-        }
-      }
-
-      // Prefer strict match when user specifies a concrete path/query.
-      // Only fall back to host-level activation when the target is site root.
-      const pickBestMatch = (target: string, tabsToPick: chrome.tabs.Tab[]) => {
-        let targetUrl: URL | undefined;
-        try {
-          targetUrl = new URL(target);
-        } catch {
-          // Not a fully-qualified URL; cannot do structured comparison
-          return tabsToPick[0];
-        }
-
-        const normalizePath = (p: string) => {
-          if (!p) return '/';
-          // Ensure leading slash
-          const withLeading = p.startsWith('/') ? p : `/${p}`;
-          // Remove trailing slash except when root
-          return withLeading !== '/' && withLeading.endsWith('/')
-            ? withLeading.slice(0, -1)
-            : withLeading;
-        };
-
-        const hostBase = (h: string) => h.replace(/^www\./, '').toLowerCase();
-        const isRootTarget = normalizePath(targetUrl.pathname) === '/' && !targetUrl.search;
-        const targetPath = normalizePath(targetUrl.pathname);
-        const targetSearch = targetUrl.search || '';
-        const targetHostBase = hostBase(targetUrl.host);
-
-        let best: { tab?: chrome.tabs.Tab; score: number } = { score: -1 };
-
-        for (const tab of tabsToPick) {
-          const tabUrlStr = tab.url || '';
-          let tabUrl: URL | undefined;
-          try {
-            tabUrl = new URL(tabUrlStr);
-          } catch {
-            continue;
-          }
-
-          const tabHostBase = hostBase(tabUrl.host);
-          if (tabHostBase !== targetHostBase) continue;
-
-          const tabPath = normalizePath(tabUrl.pathname);
-          const tabSearch = tabUrl.search || '';
-
-          // Scoring:
-          // 3 - exact path match and (if target has query) exact query match
-          // 2 - exact path match ignoring query (target without query)
-          // 1 - same host, any path (only if target is root)
-          let score = -1;
-          const pathEqual = tabPath === targetPath;
-          const searchEqual = tabSearch === targetSearch;
-
-          if (pathEqual && (targetSearch ? searchEqual : true)) {
-            score = 3;
-          } else if (pathEqual && !targetSearch) {
-            score = 2;
-          }
-
-          if (score > best.score) {
-            best = { tab, score };
-            if (score === 3) break; // Cannot do better
-          }
-        }
-
-        return best.tab;
-      };
-
-      const existingTab = explicitTab || pickBestMatch(url, candidateTabs);
+      const existingTab = explicitTab || (await findNavigateCandidateTab(url));
       if (existingTab?.id !== undefined) {
         console.log(
           `URL already open in Tab ID: ${existingTab.id}, Window ID: ${existingTab.windowId}`,

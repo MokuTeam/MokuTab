@@ -81,11 +81,13 @@ describe('tab leases', () => {
     expect(result.isError).toBeFalsy();
     const [call] = toolCalls(sendRequest);
     expect(call[0]).toBe('centium');
-    // The call carries the profile's leased tabs for the extension to stay off.
+    // The call carries the profile's leased and held tabs for the extension to stay off.
     expect(call[1]).toEqual({
       name: 'chrome_get_web_content',
       args: { tabId: 77, background: true },
       leasedTabs: [77],
+      heldTabs: [],
+      readOnly: true,
     });
   });
 

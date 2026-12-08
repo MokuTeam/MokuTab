@@ -56,6 +56,15 @@ export enum NativeMessageType {
   // (metadata only; the import happens between the bridge and the extension).
   NS_POPUP_LIST = 'ns_popup_list',
   NS_POPUP_OPEN = 'ns_popup_open',
+  // Viewer API phase 2: live stream, input, and takeover between bridge and extension.
+  VIEWER_START = 'viewer_start',
+  VIEWER_STOP = 'viewer_stop',
+  VIEWER_SET_HELD = 'viewer_set_held',
+  VIEWER_INPUT = 'viewer_input',
+  VIEWER_FRAME = 'viewer_frame',
+  VIEWER_META = 'viewer_meta',
+  VIEWER_EVENT = 'viewer_event',
+  VIEWER_HEARTBEAT = 'viewer_heartbeat',
 }
 
 /** One installed module and whether it is on, as the bridge reports it. */
@@ -222,4 +231,104 @@ export interface ElementPickerResult {
    * Results for each requested element.
    */
   results: ElementPickerResultItem[];
+}
+
+// ============================================================
+// Viewer API Phase 2 (stream, input, takeover)
+// ============================================================
+
+export type ViewerFrameSource = 'screencast' | 'screenshot';
+
+export type ViewerMouseButton = 'left' | 'middle' | 'right' | 'none';
+
+export interface ViewerStartPayload {
+  tabId: number;
+  maxWidth: number;
+  maxHeight: number;
+  quality: number;
+}
+
+export type ViewerStartResult =
+  | { ok: true; url: string; title: string; width?: number; height?: number }
+  | {
+      ok: false;
+      code: 'no_tab' | 'tab_closed' | 'debugger_unavailable' | 'profile_gone';
+      message: string;
+    };
+
+export interface ViewerStopPayload {
+  tabId: number;
+}
+
+export interface ViewerSetHeldPayload {
+  tabId: number;
+  held: boolean;
+}
+
+export type ViewerInputPayload =
+  | {
+      tabId: number;
+      type: 'mouse';
+      action: 'down' | 'up' | 'move';
+      x: number;
+      y: number;
+      button?: ViewerMouseButton;
+      click_count?: number;
+      modifiers?: number;
+    }
+  | {
+      tabId: number;
+      type: 'wheel';
+      x: number;
+      y: number;
+      delta_x: number;
+      delta_y: number;
+      modifiers?: number;
+    }
+  | {
+      tabId: number;
+      type: 'key';
+      action: 'down' | 'up';
+      key: string;
+      code?: string;
+      text?: string;
+      key_code?: number;
+      modifiers?: number;
+    }
+  | {
+      tabId: number;
+      type: 'text';
+      text: string;
+    };
+
+export interface ViewerFramePayload {
+  tabId: number;
+  data: string;
+  width: number;
+  height: number;
+  device_scale: number;
+  viewport_width: number;
+  viewport_height: number;
+  page_scale_factor: number;
+  offset_top: number;
+  ts: number;
+  source: ViewerFrameSource;
+}
+
+export interface ViewerMetaPayload {
+  tabId: number;
+  url: string;
+  title: string;
+  width?: number;
+  height?: number;
+}
+
+export interface ViewerEventPayload {
+  tabId: number;
+  code: 'tab_closed' | 'debugger_unavailable';
+  message: string;
+}
+
+export interface ViewerHeartbeatPayload {
+  tabId: number;
 }

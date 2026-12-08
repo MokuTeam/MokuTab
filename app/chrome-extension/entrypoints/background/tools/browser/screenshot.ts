@@ -11,6 +11,7 @@ import {
 } from '../../../../utils/image-utils';
 import { screenshotContextManager } from '@/utils/screenshot-context';
 import { promoteToOwnWindow } from '../../agent-tabs';
+import { heldByPersonToolResult, isHeldTab } from '../../held-tabs';
 
 // Screenshot-specific constants
 const SCREENSHOT_CONSTANTS = {
@@ -314,7 +315,10 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
         } catch (e) {
           if (!targetVisible) {
             // The helper path below shoots the visible tab, so it can only take
-            // over once this tab is the visible one.
+            // over once this tab is the visible one. Never move a held tab.
+            if (isHeldTab(tab.id)) {
+              return heldByPersonToolResult();
+            }
             const reason = e instanceof Error ? e.message : String(e);
             let promoted: { tab: chrome.tabs.Tab; windowId: number } | null = null;
             try {

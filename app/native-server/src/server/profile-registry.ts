@@ -83,6 +83,9 @@ export class ProfileRegistry {
   /** Requests the extension sends to the bridge (popup -> background -> here), by type. */
   private requestHandlers: Map<string, (payload: any, profileName: string) => unknown> = new Map();
   private registerListeners: Set<(profileName: string) => void> = new Set();
+  private deregisterListeners: Set<(profileName: string) => void> = new Set();
+  private messageListeners: Map<string, Set<(profileName: string, payload: any) => void>> =
+    new Map();
 
   /**
    * Answer extension-initiated requests of `type` (`{type, requestId, payload}`)
@@ -99,6 +102,31 @@ export class ProfileRegistry {
   public onRegister(listener: (profileName: string) => void): () => void {
     this.registerListeners.add(listener);
     return () => this.registerListeners.delete(listener);
+  }
+
+  /** Called after a profile disconnects and leaves the active registry. */
+  public onDeregister(listener: (profileName: string) => void): () => void {
+    this.deregisterListeners.add(listener);
+    return () => this.deregisterListeners.delete(listener);
+  }
+
+  /** Subscribe to fire-and-forget messages pushed by an extension socket. */
+  public onMessage(
+    type: string,
+    listener: (profileName: string, payload: any) => void,
+  ): () => void {
+    let listeners = this.messageListeners.get(type);
+    if (!listeners) {
+      listeners = new Set();
+      this.messageListeners.set(type, listeners);
+    }
+    listeners.add(listener);
+    return () => {
+      listeners?.delete(listener);
+      if (listeners && listeners.size === 0) {
+        this.messageListeners.delete(type);
+      }
+    };
   }
 
   /** Fire-and-forget message to one profile. False when it is not connected. */
@@ -365,6 +393,14 @@ export class ProfileRegistry {
           logProfileRegistry(`[ProfileRegistry] No profiles connected. Active profile is null.`);
         }
       }
+
+      for (const listener of this.deregisterListeners) {
+        try {
+          listener(profileName);
+        } catch (err: any) {
+          logProfileRegistry(`[ProfileRegistry] A disconnect listener failed: ${err?.message}`);
+        }
+      }
     }
   }
 
@@ -522,6 +558,22 @@ export class ProfileRegistry {
         } else {
           // Return the full payload (containing status, data, error)
           pending.resolve(message.payload);
+        }
+      }
+      return;
+    }
+
+    if (typeof message.type === 'string' && !message.requestId) {
+      const listeners = this.messageListeners.get(message.type);
+      if (listeners) {
+        for (const listener of listeners) {
+          try {
+            listener(profileName, message.payload);
+          } catch (err: any) {
+            logProfileRegistry(
+              `[ProfileRegistry] A ${message.type} listener failed: ${err?.message}`,
+            );
+          }
         }
       }
     }

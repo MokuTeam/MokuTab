@@ -44,6 +44,12 @@ export interface ExtensionModule {
    */
   sharesTab?(name: string): boolean;
   /**
+   * Resolve which tab id an argument object will act on when `args.tabId` is
+   * omitted. Used by the held-tab gate so a module call with no explicit tabId
+   * is refused when its implicit target is controlled by a viewer.
+   */
+  resolveTabId?(name: string, args: any): Promise<number | null>;
+  /**
    * Typed bridge -> extension requests this module answers, by message type
    * (NetSuite: session cookies). Not tools: what they return never reaches a
    * tool result. Refused while the module is off.

@@ -24,7 +24,7 @@ import {
   moduleOffMessage,
 } from '@mokuhub/mokutab-shared';
 import { INSTALLED_MODULES } from '../modules';
-import { listedToolSchemas, withAliasToolSchemas } from './catalogue';
+import { isAllowedOnHeldTab, listedToolSchemas, withAliasToolSchemas } from './catalogue';
 import type {
   BridgeModule,
   ExtensionRequest,
@@ -98,6 +98,11 @@ import { FnRunsLog } from './fn-runs-log';
 import { bitwardenVault } from './fn-vault';
 import { FN_BRIDGE_TOOL_ALLOWLIST } from './fn-definition';
 import { bridgeJournals, isJournalableTool } from './fn-journal';
+import {
+  heldByPersonErrorPayload,
+  heldByPersonResult,
+  viewerStreamManager,
+} from '../server/viewer-stream';
 
 // One registry and run log per bridge process, shared by every MCP session.
 let fnDepsInstance: FnDeps | null = null;
@@ -108,12 +113,42 @@ function fnDeps(): FnDeps {
       log: new FnRunsLog(),
       vault: bitwardenVault(),
       driverFor: (profile) =>
-        profileDriver(profile, (target, payload, type, timeoutMs) =>
-          profileRegistry.sendRequest(target, outgoing(payload, type, target), type, timeoutMs),
-        ),
+        profileDriver(profile, async (target, payload, type, timeoutMs) => {
+          const p = payload as Record<string, any> | undefined;
+          if (
+            (type === NativeMessageType.AGENT_TAB_NAVIGATE ||
+              type === NativeMessageType.AGENT_TAB_CLOSE) &&
+            typeof p?.tabId === 'number' &&
+            viewerStreamManager.isHeld(target, p.tabId)
+          ) {
+            return {
+              status: 'error',
+              error: JSON.stringify(heldByPersonErrorPayload()),
+            };
+          }
+          if (
+            type === NativeMessageType.CALL_TOOL &&
+            typeof p?.name === 'string' &&
+            !isAllowedOnHeldTab(p.name, p.args, INSTALLED_MODULES) &&
+            typeof p?.args?.tabId === 'number' &&
+            viewerStreamManager.isHeld(target, p.args.tabId)
+          ) {
+            return {
+              status: 'success',
+              data: heldByPersonResult(),
+            };
+          }
+          return profileRegistry.sendRequest(
+            target,
+            outgoing(payload, type, target),
+            type,
+            timeoutMs,
+          );
+        }),
       connectedProfiles: () => profileRegistry.getConnectedProfiles(),
       activeProfile: () => profileRegistry.getActiveProfile(),
       now: () => Date.now(),
+      isTabHeld: (profile, tabId) => viewerStreamManager.isHeld(profile, tabId),
       callBridgeTool: (name, args, profile, timeoutMs) =>
         callModuleToolForFunction(name, args, profile, timeoutMs),
     };
@@ -365,9 +400,23 @@ function requireConnectedProfile(profile: string): void {
   }
 }
 
-/** The payload of a message to a profile: a tool call gains the profile's leased tabs. */
-function outgoing(payload: any, messageType: string, profile: string): any {
-  return messageType === NativeMessageType.CALL_TOOL ? withLeasedTabs(payload, profile) : payload;
+/** The payload of a message to a profile: a tool call gains leased and held tab sets. */
+function outgoing(
+  payload: any,
+  messageType: string,
+  profile: string,
+  modules: readonly BridgeModule[] = INSTALLED_MODULES,
+): any {
+  if (messageType !== NativeMessageType.CALL_TOOL) return payload;
+  const next = withLeasedTabs(payload, profile);
+  if (next && typeof next.name === 'string') {
+    return {
+      ...next,
+      heldTabs: viewerStreamManager.heldTabIdsIn(profile),
+      readOnly: isAllowedOnHeldTab(next.name, next.args, modules),
+    };
+  }
+  return next;
 }
 
 /**
@@ -384,6 +433,7 @@ async function sendRequestToExtension(
   messageType: string = 'request_data',
   timeoutMs?: number,
   profile: string | null = null,
+  modules: readonly BridgeModule[] = INSTALLED_MODULES,
 ): Promise<any> {
   if (profile) {
     assertProfileAllowed(profile);
@@ -391,7 +441,7 @@ async function sendRequestToExtension(
     try {
       return await profileRegistry.sendRequest(
         profile,
-        outgoing(messagePayload, messageType, profile),
+        outgoing(messagePayload, messageType, profile, modules),
         messageType,
         timeoutMs,
       );
@@ -411,7 +461,7 @@ async function sendRequestToExtension(
     try {
       return await profileRegistry.sendRequest(
         activeProfile,
-        outgoing(messagePayload, messageType, activeProfile),
+        outgoing(messagePayload, messageType, activeProfile, modules),
         messageType,
         timeoutMs,
       );
@@ -595,6 +645,9 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
   let closed = false;
 
   const closeLeaseTab = async (lease: TabLease): Promise<string | null> => {
+    if (viewerStreamManager.isHeld(lease.profile, lease.tabId)) {
+      return 'a person has control of this tab; retry later';
+    }
     try {
       const reply = await profileRegistry.sendRequest(
         lease.profile,
@@ -615,6 +668,9 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
    * that is active in a focused window.
    */
   const closeLeaseTabForSession = async (lease: TabLease): Promise<LeaseCloseOutcome> => {
+    if (viewerStreamManager.isHeld(lease.profile, lease.tabId)) {
+      return { status: 'kept', reason: 'held by a person: left open' };
+    }
     try {
       const reply = await profileRegistry.sendRequest(
         lease.profile,
@@ -626,6 +682,9 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
         return { status: 'error', error: reply?.error || 'the extension refused' };
       }
       const data = reply?.data;
+      if (data?.skipped === 'held') {
+        return { status: 'kept', reason: 'held by a person: left open' };
+      }
       if (data?.skipped === 'kept') {
         return {
           status: 'kept',
@@ -700,6 +759,9 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
     if (adopt !== undefined) {
       if (typeof adopt !== 'number' || !Number.isInteger(adopt) || adopt < 0) {
         return routeError('Error: adopt_tab_id must be a tab id (a non-negative integer).');
+      }
+      if (viewerStreamManager.isHeld(target, adopt)) {
+        return heldByPersonResult();
       }
       const held = leases.findByTab(target, adopt);
       if (held) {
@@ -859,6 +921,9 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
           `${JSON.stringify(leases.ids(sessionKey))}.`,
       );
     }
+    if (viewerStreamManager.isHeld(lease.profile, lease.tabId)) {
+      return heldByPersonResult();
+    }
     leases.delete(id);
     scheduleBridgeSweep();
     // An adopted tab stays open unless the caller explicitly asks to close it.
@@ -903,6 +968,15 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
         nested = nestedOwner.prepare(toolName, nestedArgs);
         nestedArgs = nested.args;
       }
+      const targetProfile = routingProfile ?? profileRegistry.getActiveProfile();
+      if (
+        targetProfile &&
+        !isAllowedOnHeldTab(toolName, nestedArgs, installed) &&
+        typeof nestedArgs?.tabId === 'number' &&
+        viewerStreamManager.isHeld(targetProfile, nestedArgs.tabId)
+      ) {
+        return heldByPersonResult();
+      }
       const response = await sendRequestToExtension(
         {
           name: toolName,
@@ -911,6 +985,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
         NativeMessageType.CALL_TOOL,
         120000,
         routingProfile,
+        installed,
       );
       if (response.status === 'success') {
         return nested?.finish
@@ -1216,6 +1291,44 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       const closeRefusal = leasedTabCloseGuard(name, routed.args || {}, routingProfile);
       if (closeRefusal) return routeError(closeRefusal);
       let effectiveArgs: any = withSessionTarget(name, routed.args || {}, routingProfile);
+      const allowedOnHeld = isAllowedOnHeldTab(name, effectiveArgs, installed);
+      if (!allowedOnHeld && effectiveProfile) {
+        const ownerNoteTabId =
+          name === 'chrome_owner_tabs' &&
+          effectiveArgs?.action === 'note' &&
+          typeof effectiveArgs?.tab_id === 'number'
+            ? effectiveArgs.tab_id
+            : null;
+        const directTabId =
+          typeof effectiveArgs?.tabId === 'number' ? effectiveArgs.tabId : ownerNoteTabId;
+        if (directTabId !== null && viewerStreamManager.isHeld(effectiveProfile, directTabId)) {
+          return heldByPersonResult();
+        }
+        if (
+          Array.isArray(effectiveArgs?.tabIds) &&
+          effectiveArgs.tabIds.some(
+            (id: unknown) =>
+              typeof id === 'number' && viewerStreamManager.isHeld(effectiveProfile, id),
+          )
+        ) {
+          return heldByPersonResult();
+        }
+        if (
+          directTabId === null &&
+          session &&
+          session.profile === effectiveProfile &&
+          session.tabId !== null &&
+          toolTargetsTab(name) &&
+          !(name === CORE_TOOL_NAMES.BROWSER.CLOSE_TABS && Array.isArray(effectiveArgs?.tabIds)) &&
+          !(
+            name === CORE_TOOL_NAMES.BROWSER.CLOSE_TABS && typeof effectiveArgs?.url === 'string'
+          ) &&
+          !(name === CORE_TOOL_NAMES.BROWSER.NAVIGATE && effectiveArgs?.newWindow === true) &&
+          viewerStreamManager.isHeld(effectiveProfile, session.tabId)
+        ) {
+          return heldByPersonResult();
+        }
+      }
       // A tab another session leased is that session's: naming it (or being
       // pinned to it) without its lease is refused.
       if (leaseProfile === null) {
@@ -1348,6 +1461,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
         NativeMessageType.CALL_TOOL,
         120000,
         routingProfile,
+        installed,
       );
       if (response.status === 'success') {
         const toolResult = recordTabHygieneAfterCall(response.data);
