@@ -47,6 +47,7 @@ import {
 } from './fn-runner';
 import { handleDraft } from './fn-draft';
 import type { SessionJournal } from './fn-journal';
+import { heldByPersonResult } from '../server/viewer-stream';
 
 export const FN_LIST_TOOL = CORE_TOOL_NAMES.BROWSER.FN_LIST;
 export const FN_GET_TOOL = CORE_TOOL_NAMES.BROWSER.FN_GET;
@@ -95,6 +96,8 @@ export interface FnDeps {
     profile: string,
     timeoutMs: number,
   ): Promise<CallToolResult>;
+  /** True when a viewer currently controls this tab in the profile. */
+  isTabHeld?(profile: string, tabId: number): boolean;
 }
 
 /** The profile's driver, plus bridge tools when the deps can run them. */
@@ -504,6 +507,9 @@ async function handleRun(
           `${PENDING_TTL_MS / 60000} minutes). Start again without run_id.`,
       );
     }
+    if (run.state.tabId !== null && deps.isTabHeld?.(run.profile, run.state.tabId)) {
+      return heldByPersonResult();
+    }
     if (args.cancel === true) {
       pending.delete(runId);
       const closed = await closeQuietly(deps, run.profile, run.state.tabId);
@@ -832,6 +838,7 @@ async function finishRun(
       body = {
         ...head,
         error: {
+          ...(outcome.code ? { code: outcome.code } : {}),
           step: outcome.step,
           message: outcome.message,
           ...(outcome.url ? { url: outcome.url } : {}),

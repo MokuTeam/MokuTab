@@ -15,7 +15,30 @@ import {
 import { INSTALLED_MODULES } from '../modules';
 import type { BridgeModule } from './module-api';
 
-type ListedModule = Pick<BridgeModule, 'tools' | 'readOnlyTools' | 'destructiveTools'>;
+type ListedModule = Pick<BridgeModule, 'tools' | 'readOnlyTools' | 'destructiveTools' | 'aliases'>;
+
+const CORE_READ_ONLY_SET = new Set<string>(CORE_READ_ONLY_TOOL_NAMES);
+
+/**
+ * Whether `name` is declared read-only (`readOnlyHint: true`) in core or any
+ * installed module, including module aliases.
+ */
+export function isReadOnlyTool(
+  name: string,
+  modules: readonly ListedModule[] = INSTALLED_MODULES,
+): boolean {
+  if (CORE_READ_ONLY_SET.has(name)) return true;
+  for (const module of modules) {
+    if (module.readOnlyTools?.includes(name)) return true;
+    const target = module.aliases?.[name];
+    if (target) {
+      if (CORE_READ_ONLY_SET.has(target) || module.readOnlyTools?.includes(target)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 /**
  * MCP annotations from the kind lists of core and the modules. A read-only

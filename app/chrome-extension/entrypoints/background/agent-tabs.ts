@@ -17,6 +17,7 @@ import {
 } from '@mokuhub/mokutab-shared';
 import { STORAGE_KEYS } from '@/common/constants';
 import { readTabKeepPatterns } from '@/common/tab-hygiene';
+import { heldByPersonErrorPayload, isHeldTab } from './held-tabs';
 
 const AGENT_WINDOW_KEY = 'agentWindowId';
 const DEFAULT_URL = 'about:blank';
@@ -319,6 +320,9 @@ export async function navigateAgentTab(args: {
   const tabId = args?.tabId;
   const url = args?.url;
   if (typeof tabId !== 'number') throw new Error('tabId must be a number.');
+  if (isHeldTab(tabId)) {
+    throw new Error(JSON.stringify(heldByPersonErrorPayload()));
+  }
   if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) {
     throw new Error('url must be an http(s) URL.');
   }
@@ -346,8 +350,14 @@ export async function navigateAgentTab(args: {
 export async function closeAgentTab(
   tabId: unknown,
   options?: { skipIfFocused?: boolean; skipIfKept?: boolean },
-): Promise<{ closed: boolean; gone: boolean; skipped?: 'active_focused' | 'kept' }> {
+): Promise<{ closed: boolean; gone: boolean; skipped?: 'active_focused' | 'kept' | 'held' }> {
   if (typeof tabId !== 'number') throw new Error('tabId must be a number.');
+  if (isHeldTab(tabId)) {
+    if (options?.skipIfFocused === true || options?.skipIfKept === true) {
+      return { closed: false, gone: false, skipped: 'held' };
+    }
+    throw new Error(JSON.stringify(heldByPersonErrorPayload()));
+  }
   if (options?.skipIfFocused === true || options?.skipIfKept === true) {
     const tab = await getTabOrNull(tabId);
     if (!tab) return { closed: false, gone: true };

@@ -6,6 +6,7 @@
 
 import { NativeMessageType, type TabHygieneSettingPayload } from '@mokuhub/mokutab-shared';
 import { profileRegistry, type ProfileRegistry } from '../server/profile-registry';
+import { viewerStreamManager } from '../server/viewer-stream';
 import {
   DEFAULT_IDLE_CLOSE_MINUTES,
   SESSION_CLOSE_GRACE_MS,
@@ -162,6 +163,7 @@ export async function safeAutoCloseTab(
 ): Promise<AutoCloseOutcome> {
   if (!profileRegistry.getConnectedProfiles().includes(profile)) return 'retry';
   if (bridgeLeases.findByTab(profile, tabId)) return 'forget';
+  if (viewerStreamManager.isHeld(profile, tabId)) return 'retry';
 
   try {
     const info = await profileRegistry.sendRequest(
@@ -190,6 +192,7 @@ export async function safeAutoCloseTab(
       return 'retry';
     }
     if (bridgeLeases.findByTab(profile, tabId)) return 'forget';
+    if (viewerStreamManager.isHeld(profile, tabId)) return 'retry';
 
     const reply = await profileRegistry.sendRequest(
       profile,
@@ -199,7 +202,11 @@ export async function safeAutoCloseTab(
     );
     // Pinned or matched between the info call and the close: stop tracking.
     if (reply?.status === 'success' && reply?.data?.skipped === 'kept') return 'forget';
-    if (reply?.status !== 'success' || reply?.data?.skipped === 'active_focused') {
+    if (
+      reply?.status !== 'success' ||
+      reply?.data?.skipped === 'active_focused' ||
+      reply?.data?.skipped === 'held'
+    ) {
       return 'retry';
     }
     return 'closed';

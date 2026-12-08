@@ -36,6 +36,9 @@ import {
   parseViewTabsFilter,
   writeViewToken,
 } from './viewer';
+import { parseStreamQuery, viewerStreamManager, type ParsedStreamQuery } from './viewer-stream';
+
+const parsedStreamQueries = new WeakMap<FastifyRequest, ParsedStreamQuery>();
 
 function isViewRequest(request: FastifyRequest): boolean {
   return isViewPath(request.routeOptions?.url) || isViewPath(request.url);
@@ -99,6 +102,7 @@ export class Server {
 
   constructor(options?: { transportCloseTimeoutMs?: number }) {
     this.transportCloseTimeoutMs = options?.transportCloseTimeoutMs ?? TRANSPORT_CLOSE_TIMEOUT_MS;
+    viewerStreamManager.install(profileRegistry);
     this.fastify = Fastify({
       logger: SERVER_CONFIG.LOGGER_ENABLED,
       forceCloseConnections: true,
@@ -198,6 +202,41 @@ export class Server {
         }
         const payload = await collectViewerTabs({ pane: filter.pane, session: filter.session });
         return reply.code(HTTP_STATUS.OK).send(payload);
+      },
+    );
+
+    this.fastify.get(
+      '/view/stream',
+      {
+        websocket: true,
+        preValidation: async (request, reply) => {
+          if (request.headers.origin !== undefined) {
+            await reply.code(HTTP_STATUS.FORBIDDEN).send({ error: 'origin not allowed' });
+            return;
+          }
+          if (!isValidBearerToken(request.headers.authorization, this.viewToken)) {
+            await reply.code(HTTP_STATUS.UNAUTHORIZED).send({ error: 'unauthorized' });
+            return;
+          }
+          const parsed = parseStreamQuery(request.query as Record<string, unknown> | undefined);
+          if (!parsed.ok) {
+            await reply.code(HTTP_STATUS.BAD_REQUEST).send({ error: parsed.error });
+            return;
+          }
+          parsedStreamQueries.set(request, parsed.value);
+        },
+      },
+      (socket, req) => {
+        const parsed = parsedStreamQueries.get(req);
+        if (
+          req.headers.origin !== undefined ||
+          !isValidBearerToken(req.headers.authorization, this.viewToken) ||
+          !parsed
+        ) {
+          socket.close();
+          return;
+        }
+        void viewerStreamManager.attach(socket, parsed);
       },
     );
   }
@@ -573,6 +612,7 @@ export class Server {
 
   private async shutdown(): Promise<void> {
     try {
+      viewerStreamManager.closeAll();
       // Held long polls would keep close() waiting for minutes.
       watchManager.releaseWaiters();
       watchManager.flush();

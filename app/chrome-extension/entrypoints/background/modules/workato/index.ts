@@ -17,6 +17,8 @@ import * as workatoLcapTools from './tools/workato-lcap';
 import * as workatoDataTableTools from './tools/workato-data-table';
 import * as workatoSessionTools from './tools/workato-session';
 import { maybeAppendContextBlock } from './tools/workato/session-context';
+import { WORKATO_URL_PATTERNS, isWorkatoAppHost } from './tools/workato/tab-dispatch';
+import { isLeasedTab } from '../../leased-tabs';
 
 const executors = Object.values({
   ...workatoTools,
@@ -56,4 +58,32 @@ export const workatoExtensionModule: ExtensionModule = {
   afterCall: maybeAppendContextBlock,
   // The read tools that are only fetches from the page.
   sharesTab: (name) => TAB_SHARED.has(name),
+  resolveTabId: resolveWorkatoTargetTabId,
 };
+
+async function resolveWorkatoTargetTabId(_name: string, args: any): Promise<number | null> {
+  if (typeof args?.tabId === 'number') return args.tabId;
+  try {
+    const query =
+      typeof args?.windowId === 'number'
+        ? { windowId: args.windowId, url: WORKATO_URL_PATTERNS }
+        : { url: WORKATO_URL_PATTERNS };
+    const tabs = await chrome.tabs.query(query);
+    const appTabs = tabs.filter((tab) => {
+      if (typeof tab.id !== 'number' || typeof tab.url !== 'string') return false;
+      try {
+        return isWorkatoAppHost(new URL(tab.url).host) && !isLeasedTab(tab.id);
+      } catch {
+        return false;
+      }
+    });
+    if (appTabs.length === 0) return null;
+    if (typeof args?.windowId !== 'number') {
+      const hosts = new Set(appTabs.map((t) => new URL(t.url as string).host));
+      if (hosts.size > 1) return null;
+    }
+    return appTabs[0]?.id ?? null;
+  } catch {
+    return null;
+  }
+}

@@ -1,0 +1,667 @@
+import type {
+  ViewerEventPayload,
+  ViewerFramePayload,
+  ViewerInputPayload,
+  ViewerMetaPayload,
+  ViewerStartPayload,
+  ViewerStartResult,
+} from '@mokuhub/mokutab-shared';
+import { cdpSessionManager } from '@/utils/cdp-session-manager';
+import { clearHeldTabs, markTabHeld } from './held-tabs';
+
+const VIEWER_CDP_OWNER = 'viewer';
+const MIN_SCREENCAST_ACK_INTERVAL_MS = 100; // 10 fps cap
+const SCREENSHOT_POLL_DEFAULT_MS = 500; // 2 fps when watching
+const SCREENSHOT_POLL_HELD_MS = 200; // 5 fps while held by a person
+const DEFAULT_VIEWPORT_WIDTH = 1280;
+const DEFAULT_VIEWPORT_HEIGHT = 800;
+
+export interface ViewerCaptureCallbacks {
+  onFrame: (frame: ViewerFramePayload) => void;
+  onMeta: (meta: ViewerMetaPayload) => void;
+  onEvent: (event: ViewerEventPayload) => void;
+}
+
+interface TabCaptureEntry {
+  tabId: number;
+  windowId?: number;
+  maxWidth: number;
+  maxHeight: number;
+  quality: number;
+  mode: 'screencast' | 'screenshot';
+  held: boolean;
+  deviceScale: number;
+  lastUrl: string;
+  lastTitle: string;
+  lastWidth?: number;
+  lastHeight?: number;
+  lastScreencastAckAt: number | null;
+  ackTimer: ReturnType<typeof setTimeout> | null;
+  pollTimer: ReturnType<typeof setTimeout> | null;
+  pollInFlight: boolean;
+  stopped: boolean;
+}
+
+/**
+ * Decode SOF0..SOF3 dimensions from a base64 JPEG string without touching the
+ * DOM. Returns null for truncated or non-JPEG payloads.
+ */
+export function parseJpegDimensions(base64: string): { width: number; height: number } | null {
+  if (typeof base64 !== 'string' || base64.length < 12) return null;
+  let binary: string;
+  try {
+    binary = atob(base64);
+  } catch {
+    return null;
+  }
+  const len = binary.length;
+  if (len < 4 || binary.charCodeAt(0) !== 0xff || binary.charCodeAt(1) !== 0xd8) {
+    return null;
+  }
+  let offset = 2;
+  while (offset + 4 <= len) {
+    if (binary.charCodeAt(offset) !== 0xff) {
+      offset += 1;
+      continue;
+    }
+    while (offset < len && binary.charCodeAt(offset) === 0xff) {
+      offset += 1;
+    }
+    if (offset >= len) break;
+    const marker = binary.charCodeAt(offset);
+    offset += 1;
+    // Standalone markers (RST0..RST7, SOI, EOI, TEM) carry no length field.
+    if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd9)) {
+      continue;
+    }
+    if (offset + 2 > len) break;
+    const segmentLen = (binary.charCodeAt(offset) << 8) | binary.charCodeAt(offset + 1);
+    if (segmentLen < 2) break;
+    // SOF0 (0xC0), SOF1 (0xC1), SOF2 (0xC2), SOF3 (0xC3) hold height/width.
+    if (marker >= 0xc0 && marker <= 0xc3) {
+      if (offset + 7 > len) break;
+      const height = (binary.charCodeAt(offset + 3) << 8) | binary.charCodeAt(offset + 4);
+      const width = (binary.charCodeAt(offset + 5) << 8) | binary.charCodeAt(offset + 6);
+      if (width > 0 && height > 0) return { width, height };
+      return null;
+    }
+    offset += segmentLen;
+  }
+  return null;
+}
+
+function fitDimensions(
+  viewportWidth: number,
+  viewportHeight: number,
+  maxWidth: number,
+  maxHeight: number,
+): { width: number; height: number; scale: number } {
+  const vw = Math.max(1, viewportWidth);
+  const vh = Math.max(1, viewportHeight);
+  const scale = Math.min(1, maxWidth / vw, maxHeight / vh);
+  return {
+    width: Math.max(1, Math.round(vw * scale)),
+    height: Math.max(1, Math.round(vh * scale)),
+    scale,
+  };
+}
+
+/**
+ * Manages live tab capture (screencast when visible, screenshot polling when
+ * hidden) and CDP input dispatch for Viewer API phase 2. Never activates,
+ * focuses, or moves a tab for a viewer.
+ */
+export class ViewerCaptureManager {
+  private captures = new Map<number, TabCaptureEntry>();
+  private listenersInstalled = false;
+
+  constructor(private readonly callbacks: ViewerCaptureCallbacks) {}
+
+  installListeners(): void {
+    if (this.listenersInstalled) return;
+    this.listenersInstalled = true;
+    try {
+      chrome.debugger?.onEvent?.addListener?.(this.onDebuggerEvent);
+      chrome.debugger?.onDetach?.addListener?.(this.onDebuggerDetach);
+      chrome.tabs?.onRemoved?.addListener?.(this.onTabRemoved);
+      chrome.tabs?.onUpdated?.addListener?.(this.onTabUpdated);
+      chrome.tabs?.onActivated?.addListener?.(this.onTabActivated);
+    } catch {
+      /* chrome APIs unavailable outside extension runtime */
+    }
+  }
+
+  disposeListeners(): void {
+    if (!this.listenersInstalled) return;
+    this.listenersInstalled = false;
+    try {
+      chrome.debugger?.onEvent?.removeListener?.(this.onDebuggerEvent);
+      chrome.debugger?.onDetach?.removeListener?.(this.onDebuggerDetach);
+      chrome.tabs?.onRemoved?.removeListener?.(this.onTabRemoved);
+      chrome.tabs?.onUpdated?.removeListener?.(this.onTabUpdated);
+      chrome.tabs?.onActivated?.removeListener?.(this.onTabActivated);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  hasCapture(tabId: number): boolean {
+    return this.captures.has(tabId);
+  }
+
+  async start(payload: ViewerStartPayload): Promise<ViewerStartResult> {
+    this.installListeners();
+    const { tabId, maxWidth, maxHeight, quality } = payload;
+
+    const existing = this.captures.get(tabId);
+    if (existing && !existing.stopped) {
+      const changed =
+        existing.maxWidth !== maxWidth ||
+        existing.maxHeight !== maxHeight ||
+        existing.quality !== quality;
+      existing.maxWidth = maxWidth;
+      existing.maxHeight = maxHeight;
+      existing.quality = quality;
+      if (changed) {
+        await cdpSessionManager
+          .sendCommand(tabId, 'Page.startScreencast', {
+            format: 'jpeg',
+            quality,
+            maxWidth,
+            maxHeight,
+            everyNthFrame: 1,
+          })
+          .catch(() => {});
+      }
+      return {
+        ok: true,
+        url: existing.lastUrl,
+        title: existing.lastTitle,
+        ...(existing.lastWidth !== undefined ? { width: existing.lastWidth } : {}),
+        ...(existing.lastHeight !== undefined ? { height: existing.lastHeight } : {}),
+      };
+    }
+
+    let tab: chrome.tabs.Tab;
+    try {
+      tab = await chrome.tabs.get(tabId);
+      if (!tab) throw new Error('missing');
+    } catch {
+      return { ok: false, code: 'tab_closed', message: 'tab not found' };
+    }
+
+    try {
+      await cdpSessionManager.attach(tabId, VIEWER_CDP_OWNER);
+    } catch {
+      return {
+        ok: false,
+        code: 'debugger_unavailable',
+        message: 'debugger is unavailable for this tab',
+      };
+    }
+
+    const entry: TabCaptureEntry = {
+      tabId,
+      windowId: tab.windowId,
+      maxWidth,
+      maxHeight,
+      quality,
+      mode: 'screencast',
+      held: false,
+      deviceScale: 1,
+      lastUrl: tab.url || tab.pendingUrl || '',
+      lastTitle: tab.title || '',
+      lastScreencastAckAt: null,
+      ackTimer: null,
+      pollTimer: null,
+      pollInFlight: false,
+      stopped: false,
+    };
+    this.captures.set(tabId, entry);
+
+    try {
+      await cdpSessionManager.sendCommand(tabId, 'Page.enable');
+      const initial = await this.probeInitialState(tabId, Boolean(tab.active));
+      entry.deviceScale = initial.dpr;
+      entry.mode = initial.visible ? 'screencast' : 'screenshot';
+
+      // Always arm Page.startScreencast so Chrome emits
+      // Page.screencastVisibilityChanged when the tab switches visibility.
+      await cdpSessionManager.sendCommand(tabId, 'Page.startScreencast', {
+        format: 'jpeg',
+        quality,
+        maxWidth,
+        maxHeight,
+        everyNthFrame: 1,
+      });
+
+      if (entry.stopped) {
+        return { ok: false, code: 'tab_closed', message: 'tab closed during startup' };
+      }
+
+      if (entry.mode === 'screenshot') {
+        this.startScreenshotLoop(entry, true);
+      }
+
+      return {
+        ok: true,
+        url: entry.lastUrl,
+        title: entry.lastTitle,
+      };
+    } catch {
+      await this.stopInternal(tabId, { detachCdp: true });
+      return {
+        ok: false,
+        code: 'debugger_unavailable',
+        message: 'failed to start viewer capture',
+      };
+    }
+  }
+
+  async stop(tabId: number): Promise<void> {
+    await this.stopInternal(tabId, { detachCdp: true });
+  }
+
+  async stopAll(): Promise<void> {
+    const tabIds = [...this.captures.keys()];
+    for (const tabId of tabIds) {
+      await this.stopInternal(tabId, { detachCdp: true });
+    }
+    clearHeldTabs();
+  }
+
+  async setHeld(tabId: number, held: boolean): Promise<void> {
+    markTabHeld(tabId, held);
+    const entry = this.captures.get(tabId);
+    if (!entry || entry.stopped) return;
+    const wasHeld = entry.held;
+    entry.held = held;
+    await cdpSessionManager
+      .sendCommand(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: held })
+      .catch(() => {});
+    if (entry.mode === 'screenshot' && held && !wasHeld && !entry.pollInFlight) {
+      this.startScreenshotLoop(entry, true);
+    }
+  }
+
+  async dispatchInput(payload: ViewerInputPayload): Promise<void> {
+    const entry = this.captures.get(payload.tabId);
+    if (!entry || entry.stopped) {
+      throw new Error('viewer capture is not active for this tab');
+    }
+    const tabId = payload.tabId;
+    switch (payload.type) {
+      case 'mouse': {
+        const cdpType =
+          payload.action === 'down'
+            ? 'mousePressed'
+            : payload.action === 'up'
+              ? 'mouseReleased'
+              : 'mouseMoved';
+        const button = payload.button ?? (payload.action === 'move' ? 'none' : 'left');
+        const clickCount =
+          typeof payload.click_count === 'number'
+            ? payload.click_count
+            : payload.action === 'move'
+              ? 0
+              : 1;
+        await cdpSessionManager.sendCommand(tabId, 'Input.dispatchMouseEvent', {
+          type: cdpType,
+          x: payload.x,
+          y: payload.y,
+          button,
+          clickCount,
+          modifiers: (payload.modifiers ?? 0) & 15,
+        });
+        return;
+      }
+      case 'wheel': {
+        await cdpSessionManager.sendCommand(tabId, 'Input.dispatchMouseEvent', {
+          type: 'mouseWheel',
+          x: payload.x,
+          y: payload.y,
+          deltaX: payload.delta_x,
+          deltaY: payload.delta_y,
+          modifiers: (payload.modifiers ?? 0) & 15,
+        });
+        return;
+      }
+      case 'key': {
+        const cdpType = payload.action === 'up' ? 'keyUp' : payload.text ? 'keyDown' : 'rawKeyDown';
+        const params: Record<string, unknown> = {
+          type: cdpType,
+          key: payload.key,
+          modifiers: (payload.modifiers ?? 0) & 15,
+        };
+        if (typeof payload.code === 'string') {
+          params.code = payload.code;
+        }
+        if (typeof payload.text === 'string' && payload.text.length > 0) {
+          params.text = payload.text;
+          params.unmodifiedText = payload.text;
+        }
+        if (typeof payload.key_code === 'number') {
+          params.windowsVirtualKeyCode = payload.key_code;
+          params.nativeVirtualKeyCode = payload.key_code;
+        }
+        await cdpSessionManager.sendCommand(tabId, 'Input.dispatchKeyEvent', params);
+        return;
+      }
+      case 'text': {
+        await cdpSessionManager.sendCommand(tabId, 'Input.insertText', {
+          text: payload.text,
+        });
+        return;
+      }
+    }
+  }
+
+  private async probeInitialState(
+    tabId: number,
+    fallbackVisible: boolean,
+  ): Promise<{ visible: boolean; dpr: number }> {
+    try {
+      const res = await cdpSessionManager.sendCommand(tabId, 'Runtime.evaluate', {
+        expression: '({ v: document.visibilityState, dpr: window.devicePixelRatio || 1 })',
+        returnByValue: true,
+      });
+      const val = res?.result?.value as { v?: unknown; dpr?: unknown } | undefined;
+      const visible = typeof val?.v === 'string' ? val.v === 'visible' : fallbackVisible;
+      const dpr = typeof val?.dpr === 'number' && val.dpr > 0 ? val.dpr : 1;
+      return { visible, dpr };
+    } catch {
+      return { visible: fallbackVisible, dpr: 1 };
+    }
+  }
+
+  private async stopInternal(tabId: number, options: { detachCdp: boolean }): Promise<void> {
+    const entry = this.captures.get(tabId);
+    if (!entry) return;
+    entry.stopped = true;
+    this.captures.delete(tabId);
+    this.clearTimers(entry);
+    const wasHeld = entry.held;
+    entry.held = false;
+    markTabHeld(tabId, false);
+
+    if (options.detachCdp) {
+      if (wasHeld) {
+        await cdpSessionManager
+          .sendCommand(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: false })
+          .catch(() => {});
+      }
+      await cdpSessionManager.sendCommand(tabId, 'Page.stopScreencast').catch(() => {});
+      await cdpSessionManager.detach(tabId, VIEWER_CDP_OWNER).catch(() => {});
+    }
+  }
+
+  private clearTimers(entry: TabCaptureEntry): void {
+    if (entry.ackTimer !== null) {
+      clearTimeout(entry.ackTimer);
+      entry.ackTimer = null;
+    }
+    this.stopScreenshotLoop(entry);
+  }
+
+  private stopScreenshotLoop(entry: TabCaptureEntry): void {
+    if (entry.pollTimer !== null) {
+      clearTimeout(entry.pollTimer);
+      entry.pollTimer = null;
+    }
+  }
+
+  private switchToScreencast(entry: TabCaptureEntry): void {
+    if (entry.stopped || entry.mode === 'screencast') return;
+    entry.mode = 'screencast';
+    this.stopScreenshotLoop(entry);
+  }
+
+  private switchToScreenshot(entry: TabCaptureEntry): void {
+    if (entry.stopped || entry.mode === 'screenshot') return;
+    entry.mode = 'screenshot';
+    this.startScreenshotLoop(entry, true);
+  }
+
+  private startScreenshotLoop(entry: TabCaptureEntry, immediate: boolean): void {
+    this.stopScreenshotLoop(entry);
+    if (entry.stopped || entry.mode !== 'screenshot') return;
+    if (entry.pollInFlight) return;
+    const delay = immediate ? 0 : entry.held ? SCREENSHOT_POLL_HELD_MS : SCREENSHOT_POLL_DEFAULT_MS;
+    entry.pollTimer = setTimeout(() => {
+      entry.pollTimer = null;
+      void this.runScreenshotTick(entry);
+    }, delay);
+  }
+
+  private async runScreenshotTick(entry: TabCaptureEntry): Promise<void> {
+    if (entry.stopped || entry.mode !== 'screenshot' || entry.pollInFlight) return;
+    entry.pollInFlight = true;
+    const startedAt = Date.now();
+    try {
+      const metrics = await cdpSessionManager.sendCommand(entry.tabId, 'Page.getLayoutMetrics');
+      if (entry.stopped || entry.mode !== 'screenshot') return;
+
+      const vp = metrics?.cssVisualViewport || metrics?.visualViewport || metrics?.layoutViewport;
+      const pageX = typeof vp?.pageX === 'number' ? vp.pageX : 0;
+      const pageY = typeof vp?.pageY === 'number' ? vp.pageY : 0;
+      const vw =
+        typeof vp?.clientWidth === 'number' && vp.clientWidth > 0
+          ? vp.clientWidth
+          : DEFAULT_VIEWPORT_WIDTH;
+      const vh =
+        typeof vp?.clientHeight === 'number' && vp.clientHeight > 0
+          ? vp.clientHeight
+          : DEFAULT_VIEWPORT_HEIGHT;
+      const pageScaleFactor = typeof vp?.scale === 'number' && vp.scale > 0 ? vp.scale : 1;
+
+      const fitted = fitDimensions(vw, vh, entry.maxWidth, entry.maxHeight);
+      const shot = await cdpSessionManager.sendCommand(entry.tabId, 'Page.captureScreenshot', {
+        format: 'jpeg',
+        quality: entry.quality,
+        clip: {
+          x: pageX,
+          y: pageY,
+          width: vw,
+          height: vh,
+          scale: fitted.scale,
+        },
+      });
+      if (entry.stopped || entry.mode !== 'screenshot') return;
+
+      if (shot && typeof shot.data === 'string' && shot.data.length > 0) {
+        const parsed = parseJpegDimensions(shot.data);
+        const width = parsed?.width ?? fitted.width;
+        const height = parsed?.height ?? fitted.height;
+        entry.lastWidth = width;
+        entry.lastHeight = height;
+        this.callbacks.onFrame({
+          tabId: entry.tabId,
+          data: shot.data,
+          width,
+          height,
+          device_scale: entry.deviceScale,
+          viewport_width: vw,
+          viewport_height: vh,
+          page_scale_factor: pageScaleFactor,
+          offset_top: 0,
+          ts: Date.now(),
+          source: 'screenshot',
+        });
+      }
+    } catch {
+      // Transient failures during navigation or closing are ignored while active.
+    } finally {
+      entry.pollInFlight = false;
+      if (!entry.stopped && entry.mode === 'screenshot' && entry.pollTimer === null) {
+        const interval = entry.held ? SCREENSHOT_POLL_HELD_MS : SCREENSHOT_POLL_DEFAULT_MS;
+        const elapsed = Math.max(0, Date.now() - startedAt);
+        const remaining = Math.max(0, interval - elapsed);
+        entry.pollTimer = setTimeout(() => {
+          entry.pollTimer = null;
+          void this.runScreenshotTick(entry);
+        }, remaining);
+      }
+    }
+  }
+
+  private scheduleScreencastAck(entry: TabCaptureEntry, sessionId: number): void {
+    const now = Date.now();
+    const waitMs =
+      entry.lastScreencastAckAt === null
+        ? 0
+        : Math.max(0, MIN_SCREENCAST_ACK_INTERVAL_MS - (now - entry.lastScreencastAckAt));
+
+    const sendAck = () => {
+      if (entry.stopped) return;
+      entry.lastScreencastAckAt = Date.now();
+      cdpSessionManager
+        .sendCommand(entry.tabId, 'Page.screencastFrameAck', { sessionId })
+        .catch(() => {});
+    };
+
+    if (waitMs === 0) {
+      sendAck();
+      return;
+    }
+
+    if (entry.ackTimer !== null) {
+      clearTimeout(entry.ackTimer);
+    }
+    entry.ackTimer = setTimeout(() => {
+      entry.ackTimer = null;
+      sendAck();
+    }, waitMs);
+  }
+
+  private onDebuggerEvent = (
+    source: chrome.debugger.Debuggee,
+    method: string,
+    params?: any,
+  ): void => {
+    const tabId = source?.tabId;
+    if (typeof tabId !== 'number') return;
+    const entry = this.captures.get(tabId);
+    if (!entry || entry.stopped) return;
+
+    if (method === 'Page.screencastVisibilityChanged') {
+      if (params?.visible === false) {
+        this.switchToScreenshot(entry);
+      } else if (params?.visible === true) {
+        this.switchToScreencast(entry);
+      }
+      return;
+    }
+
+    if (method === 'Page.screencastFrame') {
+      const sessionId = params?.sessionId;
+      if (typeof sessionId === 'number') {
+        this.scheduleScreencastAck(entry, sessionId);
+      }
+      this.switchToScreencast(entry);
+
+      const data = params?.data;
+      if (typeof data !== 'string' || data.length === 0) return;
+
+      const meta = params?.metadata ?? {};
+      const viewportWidth =
+        typeof meta.deviceWidth === 'number' && meta.deviceWidth > 0
+          ? meta.deviceWidth
+          : DEFAULT_VIEWPORT_WIDTH;
+      const viewportHeight =
+        typeof meta.deviceHeight === 'number' && meta.deviceHeight > 0
+          ? meta.deviceHeight
+          : DEFAULT_VIEWPORT_HEIGHT;
+      const pageScaleFactor =
+        typeof meta.pageScaleFactor === 'number' && meta.pageScaleFactor > 0
+          ? meta.pageScaleFactor
+          : 1;
+      const offsetTop = typeof meta.offsetTop === 'number' ? meta.offsetTop : 0;
+
+      const parsed = parseJpegDimensions(data);
+      const fallback = fitDimensions(
+        viewportWidth,
+        viewportHeight,
+        entry.maxWidth,
+        entry.maxHeight,
+      );
+      const width = parsed?.width ?? fallback.width;
+      const height = parsed?.height ?? fallback.height;
+      entry.lastWidth = width;
+      entry.lastHeight = height;
+
+      this.callbacks.onFrame({
+        tabId,
+        data,
+        width,
+        height,
+        device_scale: entry.deviceScale,
+        viewport_width: viewportWidth,
+        viewport_height: viewportHeight,
+        page_scale_factor: pageScaleFactor,
+        offset_top: offsetTop,
+        ts: Date.now(),
+        source: 'screencast',
+      });
+    }
+  };
+
+  private onDebuggerDetach = (source: chrome.debugger.Debuggee): void => {
+    const tabId = source?.tabId;
+    if (typeof tabId !== 'number') return;
+    const entry = this.captures.get(tabId);
+    if (!entry || entry.stopped) return;
+    void this.stopInternal(tabId, { detachCdp: false });
+    this.callbacks.onEvent({
+      tabId,
+      code: 'debugger_unavailable',
+      message: 'debugger detached from tab',
+    });
+  };
+
+  private onTabRemoved = (tabId: number): void => {
+    const entry = this.captures.get(tabId);
+    if (!entry || entry.stopped) return;
+    void this.stopInternal(tabId, { detachCdp: false });
+    this.callbacks.onEvent({
+      tabId,
+      code: 'tab_closed',
+      message: 'tab was closed',
+    });
+  };
+
+  private onTabUpdated = (
+    tabId: number,
+    changeInfo: chrome.tabs.TabChangeInfo,
+    tab: chrome.tabs.Tab,
+  ): void => {
+    const entry = this.captures.get(tabId);
+    if (!entry || entry.stopped) return;
+    if (typeof tab.windowId === 'number') {
+      entry.windowId = tab.windowId;
+    }
+    if (changeInfo.url === undefined && changeInfo.title === undefined) return;
+    const nextUrl = tab.url || tab.pendingUrl || entry.lastUrl;
+    const nextTitle = tab.title ?? entry.lastTitle;
+    if (nextUrl === entry.lastUrl && nextTitle === entry.lastTitle) return;
+    entry.lastUrl = nextUrl;
+    entry.lastTitle = nextTitle;
+    this.callbacks.onMeta({
+      tabId,
+      url: nextUrl,
+      title: nextTitle,
+      ...(entry.lastWidth !== undefined ? { width: entry.lastWidth } : {}),
+      ...(entry.lastHeight !== undefined ? { height: entry.lastHeight } : {}),
+    });
+  };
+
+  private onTabActivated = (activeInfo: chrome.tabs.TabActiveInfo): void => {
+    for (const entry of this.captures.values()) {
+      if (entry.stopped) continue;
+      if (entry.windowId !== activeInfo.windowId) continue;
+      if (entry.tabId === activeInfo.tabId) continue;
+      if (entry.mode === 'screencast') {
+        this.switchToScreenshot(entry);
+      }
+    }
+  };
+}

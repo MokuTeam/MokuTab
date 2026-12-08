@@ -17,6 +17,7 @@ import {
   type TrackedTabTable,
 } from '../mcp/tab-leases';
 import { profileRegistry, type ProfileRegistry } from './profile-registry';
+import { viewerStreamManager } from './viewer-stream';
 
 export const VIEW_TOKEN_FILENAME = 'view-token';
 export const VIEWER_API_VERSION = 1;
@@ -430,6 +431,7 @@ export async function collectViewerTabs(
     }
 
     const sinceIso = new Date(entry.createdAt).toISOString();
+    const personHolder = viewerStreamManager.getHolder(entry.profile, entry.tabId);
     tabs.push({
       pane: entry.pane,
       session: entry.session,
@@ -441,7 +443,7 @@ export async function collectViewerTabs(
       title,
       kind: entry.kind,
       since: sinceIso,
-      holder: {
+      holder: personHolder ?? {
         kind: 'agent',
         since: sinceIso,
       },
