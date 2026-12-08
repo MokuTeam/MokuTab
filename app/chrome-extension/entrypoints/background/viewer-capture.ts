@@ -13,11 +13,13 @@ import { cdpSessionManager } from '@/utils/cdp-session-manager';
 import { clearHeldTabs, markTabHeld } from './held-tabs';
 
 const VIEWER_CDP_OWNER = 'viewer';
-const MIN_SCREENCAST_ACK_INTERVAL_MS = 100; // 10 fps cap
+const MIN_SCREENCAST_ACK_INTERVAL_MS = 100; // 10 fps ack pacing
+export const MIN_SCREENCAST_FRAME_INTERVAL_MS = 100; // 10 fps forward cap
 const SCREENSHOT_POLL_DEFAULT_MS = 500; // 2 fps when watching
 const SCREENSHOT_POLL_HELD_MS = 200; // 5 fps while held by a person
-export const HIDDEN_GRACE_MS = 1000;
-export const SCREENCAST_STALL_PROBE_MS = 1500;
+export const STALL_PROBE_BACKOFF_MS = [1500, 3000, 6000] as const;
+export const SCREENCAST_STALL_PROBE_MS = STALL_PROBE_BACKOFF_MS[0];
+export const PROBE_SCREENCAST_WAIT_MS = 500;
 export const MAX_VIEWER_BUFFERED_BYTES = 4 * 1024 * 1024;
 const DEFAULT_VIEWPORT_WIDTH = 1280;
 const DEFAULT_VIEWPORT_HEIGHT = 800;
@@ -76,14 +78,24 @@ interface TabCaptureEntry {
   lastProbeHash: string | null;
   screencastFrameSeq: number;
   probeInFlight: boolean;
+  probeBackoffIndex: number;
+  probeAwaitingScreencast: boolean;
+  probeShotDone: boolean;
+  probeTriggeredScreencast: boolean;
+  probeScreencastFrame: ViewerFramePayload | null;
+  probeScreencastResolve: (() => void) | null;
+  probeWaitTimer: ReturnType<typeof setTimeout> | null;
   lastWidth?: number;
   lastHeight?: number;
   lastScreencastAckAt: number | null;
   pendingAckSessionIds: number[];
   ackTimer: ReturnType<typeof setTimeout> | null;
+  lastForwardedScreencastAt: number | null;
+  pendingScreencastFrame: ViewerFramePayload | null;
+  frameThrottleTimer: ReturnType<typeof setTimeout> | null;
   pollTimer: ReturnType<typeof setTimeout> | null;
   pollInFlight: boolean;
-  hiddenSince: number | null;
+  lastScreenshotAt: number | null;
   stallTimer: ReturnType<typeof setTimeout> | null;
   stopped: boolean;
 }
@@ -261,7 +273,7 @@ export class ViewerCaptureManager {
       existing.maxWidth = maxWidth;
       existing.maxHeight = maxHeight;
       existing.quality = quality;
-      if (changed) {
+      if (changed && existing.mode === 'screencast') {
         await cdpSessionManager
           .sendCommand(tabId, 'Page.startScreencast', {
             format: 'jpeg',
@@ -322,12 +334,22 @@ export class ViewerCaptureManager {
       lastProbeHash: null,
       screencastFrameSeq: 0,
       probeInFlight: false,
+      probeBackoffIndex: 0,
+      probeAwaitingScreencast: false,
+      probeShotDone: false,
+      probeTriggeredScreencast: false,
+      probeScreencastFrame: null,
+      probeScreencastResolve: null,
+      probeWaitTimer: null,
       lastScreencastAckAt: null,
       pendingAckSessionIds: [],
       ackTimer: null,
+      lastForwardedScreencastAt: null,
+      pendingScreencastFrame: null,
+      frameThrottleTimer: null,
       pollTimer: null,
       pollInFlight: false,
-      hiddenSince: null,
+      lastScreenshotAt: null,
       stallTimer: null,
       stopped: false,
     };
@@ -335,19 +357,33 @@ export class ViewerCaptureManager {
 
     try {
       await cdpSessionManager.sendCommand(tabId, 'Page.enable');
-      const initial = await this.probeInitialState(tabId, Boolean(tab.active));
+      let windowMinimized = false;
+      if (typeof tab.windowId === 'number' && chrome.windows?.get) {
+        const win = await chrome.windows.get(tab.windowId).catch(() => null);
+        windowMinimized = win?.state === 'minimized';
+      }
+      const initial = await this.probeInitialState(tabId, Boolean(tab.active) && !windowMinimized);
       entry.deviceScale = initial.dpr;
-      entry.mode = initial.visible ? 'screencast' : 'screenshot';
+      const vw = initial.width > 0 ? initial.width : typeof tab.width === 'number' ? tab.width : 0;
+      const vh =
+        initial.height > 0 ? initial.height : typeof tab.height === 'number' ? tab.height : 0;
+      if (vw > 0 && vh > 0) {
+        const fitted = fitDimensions(vw, vh, maxWidth, maxHeight, entry.deviceScale);
+        entry.lastWidth = fitted.width;
+        entry.lastHeight = fitted.height;
+      }
+      const isVisible = Boolean(tab.active) && !windowMinimized && initial.visible;
+      entry.mode = isVisible ? 'screencast' : 'screenshot';
 
-      // Always arm Page.startScreencast so Chrome emits
-      // Page.screencastVisibilityChanged when the tab switches visibility.
-      await cdpSessionManager.sendCommand(tabId, 'Page.startScreencast', {
-        format: 'jpeg',
-        quality,
-        maxWidth,
-        maxHeight,
-        everyNthFrame: 1,
-      });
+      if (entry.mode === 'screencast') {
+        await cdpSessionManager.sendCommand(tabId, 'Page.startScreencast', {
+          format: 'jpeg',
+          quality,
+          maxWidth,
+          maxHeight,
+          everyNthFrame: 1,
+        });
+      }
 
       if (entry.stopped) {
         return { ok: false, code: 'tab_closed', message: 'tab closed during startup' };
@@ -359,8 +395,7 @@ export class ViewerCaptureManager {
       }
 
       if (entry.mode === 'screenshot') {
-        entry.hiddenSince = Date.now();
-        this.startScreenshotLoop(entry, true);
+        this.startScreenshotLoop(entry);
       } else {
         this.armStallTimer(entry);
       }
@@ -369,6 +404,8 @@ export class ViewerCaptureManager {
         ok: true,
         url: entry.lastUrl,
         title: entry.lastTitle,
+        ...(entry.lastWidth !== undefined ? { width: entry.lastWidth } : {}),
+        ...(entry.lastHeight !== undefined ? { height: entry.lastHeight } : {}),
       };
     } catch {
       this.pendingHeld.delete(tabId);
@@ -430,7 +467,7 @@ export class ViewerCaptureManager {
       .sendCommand(entry.tabId, 'Emulation.setFocusEmulationEnabled', { enabled: held })
       .catch(() => {});
     if (entry.mode === 'screenshot' && held && !wasHeld && !entry.pollInFlight) {
-      this.startScreenshotLoop(entry, true);
+      this.startScreenshotLoop(entry);
     }
   }
 
@@ -516,19 +553,58 @@ export class ViewerCaptureManager {
   private async probeInitialState(
     tabId: number,
     fallbackVisible: boolean,
-  ): Promise<{ visible: boolean; dpr: number; alive: boolean }> {
+  ): Promise<{ visible: boolean; dpr: number; alive: boolean; width: number; height: number }> {
     try {
       const res = await cdpSessionManager.sendCommand(tabId, 'Runtime.evaluate', {
-        expression: '({ v: document.visibilityState, dpr: window.devicePixelRatio || 1 })',
+        expression:
+          '({ v: document.visibilityState, dpr: window.devicePixelRatio || 1, w: window.innerWidth || 0, h: window.innerHeight || 0 })',
         returnByValue: true,
       });
-      const val = res?.result?.value as { v?: unknown; dpr?: unknown } | undefined;
+      const val = res?.result?.value as
+        | { v?: unknown; dpr?: unknown; w?: unknown; h?: unknown }
+        | undefined;
       const alive = typeof val?.v === 'string';
       const visible = typeof val?.v === 'string' ? val.v === 'visible' : fallbackVisible;
       const dpr = typeof val?.dpr === 'number' && val.dpr > 0 ? val.dpr : 1;
-      return { visible, dpr, alive };
+      const width = typeof val?.w === 'number' && val.w > 0 ? val.w : 0;
+      const height = typeof val?.h === 'number' && val.h > 0 ? val.h : 0;
+      return { visible, dpr, alive, width, height };
     } catch {
-      return { visible: fallbackVisible, dpr: 1, alive: false };
+      return { visible: fallbackVisible, dpr: 1, alive: false, width: 0, height: 0 };
+    }
+  }
+
+  private async isTabActuallyVisible(
+    entry: TabCaptureEntry,
+  ): Promise<{ visible: boolean; dpr: number }> {
+    try {
+      const tab = await chrome.tabs.get(entry.tabId);
+      if (!tab || !tab.active) {
+        return { visible: false, dpr: entry.deviceScale };
+      }
+      if (typeof tab.windowId === 'number') {
+        entry.windowId = tab.windowId;
+        if (chrome.windows?.get) {
+          const win = await chrome.windows.get(tab.windowId).catch(() => null);
+          if (win?.state === 'minimized') {
+            return { visible: false, dpr: entry.deviceScale };
+          }
+        }
+      }
+      const state = await this.probeInitialState(entry.tabId, true);
+      return { visible: state.visible, dpr: state.dpr };
+    } catch {
+      return { visible: false, dpr: entry.deviceScale };
+    }
+  }
+
+  private async checkReturnToScreencast(entry: TabCaptureEntry): Promise<void> {
+    if (entry.stopped || entry.mode !== 'screenshot') return;
+    const vis = await this.isTabActuallyVisible(entry);
+    if (entry.stopped || entry.mode !== 'screenshot') return;
+    if (vis.visible) {
+      entry.deviceScale = vis.dpr;
+      this.switchToScreencast(entry);
     }
   }
 
@@ -556,11 +632,33 @@ export class ViewerCaptureManager {
     }
   }
 
+  private clearScreencastForwardThrottle(entry: TabCaptureEntry): void {
+    if (entry.frameThrottleTimer !== null) {
+      clearTimeout(entry.frameThrottleTimer);
+      entry.frameThrottleTimer = null;
+    }
+    entry.pendingScreencastFrame = null;
+  }
+
+  private clearProbeWait(entry: TabCaptureEntry): void {
+    if (entry.probeWaitTimer !== null) {
+      clearTimeout(entry.probeWaitTimer);
+      entry.probeWaitTimer = null;
+    }
+    entry.probeAwaitingScreencast = false;
+    entry.probeShotDone = false;
+    const resolve = entry.probeScreencastResolve;
+    entry.probeScreencastResolve = null;
+    resolve?.();
+  }
+
   private clearTimers(entry: TabCaptureEntry): void {
     if (entry.ackTimer !== null) {
       clearTimeout(entry.ackTimer);
       entry.ackTimer = null;
     }
+    this.clearScreencastForwardThrottle(entry);
+    this.clearProbeWait(entry);
     this.clearStallTimer(entry);
     this.stopScreenshotLoop(entry);
   }
@@ -575,10 +673,28 @@ export class ViewerCaptureManager {
   private armStallTimer(entry: TabCaptureEntry): void {
     this.clearStallTimer(entry);
     if (entry.stopped || entry.mode !== 'screencast') return;
+    const delay =
+      STALL_PROBE_BACKOFF_MS[Math.min(entry.probeBackoffIndex, STALL_PROBE_BACKOFF_MS.length - 1)];
     entry.stallTimer = setTimeout(() => {
       entry.stallTimer = null;
       void this.runStallProbe(entry);
-    }, SCREENCAST_STALL_PROBE_MS);
+    }, delay);
+  }
+
+  private waitForProbeScreencast(entry: TabCaptureEntry): Promise<void> {
+    if (entry.stopped || entry.mode !== 'screencast' || entry.probeTriggeredScreencast) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      entry.probeScreencastResolve = resolve;
+      entry.probeWaitTimer = setTimeout(() => {
+        entry.probeWaitTimer = null;
+        if (entry.probeScreencastResolve === resolve) {
+          entry.probeScreencastResolve = null;
+        }
+        resolve();
+      }, PROBE_SCREENCAST_WAIT_MS);
+    });
   }
 
   private async runStallProbe(entry: TabCaptureEntry): Promise<void> {
@@ -597,7 +713,13 @@ export class ViewerCaptureManager {
       }
       if (!state.alive) return;
 
-      // Confirm actual paint liveness on visible silent tabs via one viewport screenshot.
+      // Capture one viewport screenshot and watch up to 500 ms for Chrome's triggered
+      // screencast frame: seeing that frame proves the screencast pipeline is alive.
+      entry.probeAwaitingScreencast = true;
+      entry.probeShotDone = false;
+      entry.probeTriggeredScreencast = false;
+      entry.probeScreencastFrame = null;
+
       let shot: Awaited<ReturnType<ViewerCaptureManager['captureViewportScreenshot']>> = null;
       try {
         shot = await this.captureViewportScreenshot(entry);
@@ -610,19 +732,68 @@ export class ViewerCaptureManager {
       }
       if (!shot) return;
 
-      const shotHash = hashFrameData(shot.data);
-      if (entry.lastProbeHash === null) {
-        // First silent probe only establishes a screenshot baseline (never cross-comparing encoders).
-        entry.lastProbeHash = shotHash;
+      entry.probeShotDone = true;
+      await this.waitForProbeScreencast(entry);
+      if (entry.stopped || entry.mode !== 'screencast' || entry.screencastFrameSeq !== seq) {
         return;
       }
-      if (shotHash === entry.lastProbeHash) {
+
+      const shotHash = hashFrameData(shot.data);
+      const triggered = entry.probeTriggeredScreencast;
+      const triggeredFrame = entry.probeScreencastFrame;
+      this.clearProbeWait(entry);
+      entry.probeTriggeredScreencast = false;
+      entry.probeScreencastFrame = null;
+
+      if (triggered) {
+        if (entry.lastProbeHash !== null && shotHash !== entry.lastProbeHash) {
+          entry.lastProbeHash = shotHash;
+          entry.probeBackoffIndex = 0;
+          if (triggeredFrame) {
+            entry.lastWidth = triggeredFrame.width;
+            entry.lastHeight = triggeredFrame.height;
+            this.enqueueScreencastFrame(entry, triggeredFrame);
+          } else {
+            entry.lastWidth = shot.width;
+            entry.lastHeight = shot.height;
+            this.callbacks.onFrame({
+              tabId: entry.tabId,
+              data: shot.data,
+              width: shot.width,
+              height: shot.height,
+              device_scale: entry.deviceScale,
+              viewport_width: shot.vw,
+              viewport_height: shot.vh,
+              page_scale_factor: shot.pageScaleFactor,
+              offset_top: 0,
+              ts: Date.now(),
+              source: 'screenshot',
+            });
+          }
+          return;
+        }
+        entry.lastProbeHash = shotHash;
+        entry.probeBackoffIndex = Math.min(
+          entry.probeBackoffIndex + 1,
+          STALL_PROBE_BACKOFF_MS.length - 1,
+        );
         this.callbacks.onHeartbeat?.({ tabId: entry.tabId });
         return;
       }
 
-      // Page changed between consecutive silent probes: deliver screenshot frame and restart screencast.
+      // No screencast frame arrived after the screenshot: either unchanged (older/mocked
+      // driver) or wedged while changing.
+      if (entry.lastProbeHash !== null && shotHash === entry.lastProbeHash) {
+        entry.probeBackoffIndex = Math.min(
+          entry.probeBackoffIndex + 1,
+          STALL_PROBE_BACKOFF_MS.length - 1,
+        );
+        this.callbacks.onHeartbeat?.({ tabId: entry.tabId });
+        return;
+      }
+
       entry.lastProbeHash = shotHash;
+      entry.probeBackoffIndex = 0;
       entry.lastWidth = shot.width;
       entry.lastHeight = shot.height;
       this.callbacks.onFrame({
@@ -642,6 +813,9 @@ export class ViewerCaptureManager {
     } catch {
       // Transient failures leave not_painting armed rather than faking liveness.
     } finally {
+      this.clearProbeWait(entry);
+      entry.probeTriggeredScreencast = false;
+      entry.probeScreencastFrame = null;
       entry.probeInFlight = false;
       if (!entry.stopped && entry.mode === 'screencast' && entry.stallTimer === null) {
         this.armStallTimer(entry);
@@ -650,6 +824,7 @@ export class ViewerCaptureManager {
   }
 
   private async restartScreencast(entry: TabCaptureEntry): Promise<void> {
+    this.clearScreencastForwardThrottle(entry);
     entry.pendingAckSessionIds.length = 0;
     if (entry.ackTimer !== null) {
       clearTimeout(entry.ackTimer);
@@ -734,28 +909,58 @@ export class ViewerCaptureManager {
 
   private switchToScreencast(entry: TabCaptureEntry): void {
     if (entry.stopped) return;
-    entry.hiddenSince = null;
     if (entry.mode === 'screencast') return;
     entry.mode = 'screencast';
     entry.lastProbeHash = null;
+    entry.probeBackoffIndex = 0;
     this.stopScreenshotLoop(entry);
+    this.clearScreencastForwardThrottle(entry);
+    entry.pendingAckSessionIds.length = 0;
+    if (entry.ackTimer !== null) {
+      clearTimeout(entry.ackTimer);
+      entry.ackTimer = null;
+    }
+    entry.lastScreencastAckAt = null;
+    void cdpSessionManager
+      .sendCommand(entry.tabId, 'Page.startScreencast', {
+        format: 'jpeg',
+        quality: entry.quality,
+        maxWidth: entry.maxWidth,
+        maxHeight: entry.maxHeight,
+        everyNthFrame: 1,
+      })
+      .catch(() => {});
     this.armStallTimer(entry);
   }
 
   private switchToScreenshot(entry: TabCaptureEntry): void {
     if (entry.stopped) return;
-    entry.hiddenSince = Date.now();
     this.clearStallTimer(entry);
+    this.clearProbeWait(entry);
+    entry.probeTriggeredScreencast = false;
+    entry.probeScreencastFrame = null;
+    this.clearScreencastForwardThrottle(entry);
+    entry.pendingAckSessionIds.length = 0;
+    if (entry.ackTimer !== null) {
+      clearTimeout(entry.ackTimer);
+      entry.ackTimer = null;
+    }
+    entry.lastScreencastAckAt = null;
     if (entry.mode === 'screenshot') return;
     entry.mode = 'screenshot';
-    this.startScreenshotLoop(entry, true);
+    void cdpSessionManager.sendCommand(entry.tabId, 'Page.stopScreencast').catch(() => {});
+    this.startScreenshotLoop(entry);
   }
 
-  private startScreenshotLoop(entry: TabCaptureEntry, immediate: boolean): void {
+  private startScreenshotLoop(entry: TabCaptureEntry): void {
     this.stopScreenshotLoop(entry);
     if (entry.stopped || entry.mode !== 'screenshot') return;
     if (entry.pollInFlight) return;
-    const delay = immediate ? 0 : entry.held ? SCREENSHOT_POLL_HELD_MS : SCREENSHOT_POLL_DEFAULT_MS;
+    const interval = entry.held ? SCREENSHOT_POLL_HELD_MS : SCREENSHOT_POLL_DEFAULT_MS;
+    const delay =
+      entry.lastScreenshotAt === null
+        ? 0
+        : Math.max(0, interval - Math.max(0, Date.now() - entry.lastScreenshotAt));
     entry.pollTimer = setTimeout(() => {
       entry.pollTimer = null;
       void this.runScreenshotTick(entry);
@@ -767,6 +972,15 @@ export class ViewerCaptureManager {
     entry.pollInFlight = true;
     const startedAt = Date.now();
     try {
+      const vis = await this.isTabActuallyVisible(entry);
+      if (entry.stopped || entry.mode !== 'screenshot') return;
+      if (vis.visible) {
+        entry.deviceScale = vis.dpr;
+        this.switchToScreencast(entry);
+        return;
+      }
+
+      entry.lastScreenshotAt = Date.now();
       const shot = await this.captureViewportScreenshot(entry);
       if (entry.stopped || entry.mode !== 'screenshot') return;
 
@@ -835,6 +1049,72 @@ export class ViewerCaptureManager {
     }
   }
 
+  private enqueueScreencastFrame(entry: TabCaptureEntry, frame: ViewerFramePayload): void {
+    const now = Date.now();
+    const waitMs =
+      entry.lastForwardedScreencastAt === null
+        ? 0
+        : Math.max(0, MIN_SCREENCAST_FRAME_INTERVAL_MS - (now - entry.lastForwardedScreencastAt));
+    if (waitMs === 0 && entry.frameThrottleTimer === null) {
+      entry.lastForwardedScreencastAt = now;
+      this.callbacks.onFrame(frame);
+      return;
+    }
+    entry.pendingScreencastFrame = frame;
+    if (entry.frameThrottleTimer === null) {
+      entry.frameThrottleTimer = setTimeout(() => {
+        entry.frameThrottleTimer = null;
+        const next = entry.pendingScreencastFrame;
+        entry.pendingScreencastFrame = null;
+        if (!next || entry.stopped || entry.mode !== 'screencast') return;
+        entry.lastForwardedScreencastAt = Date.now();
+        this.callbacks.onFrame(next);
+      }, waitMs);
+    }
+  }
+
+  private buildScreencastFrame(
+    entry: TabCaptureEntry,
+    data: string,
+    meta: any,
+  ): ViewerFramePayload {
+    const viewportWidth =
+      typeof meta?.deviceWidth === 'number' && meta.deviceWidth > 0
+        ? meta.deviceWidth
+        : DEFAULT_VIEWPORT_WIDTH;
+    const viewportHeight =
+      typeof meta?.deviceHeight === 'number' && meta.deviceHeight > 0
+        ? meta.deviceHeight
+        : DEFAULT_VIEWPORT_HEIGHT;
+    const pageScaleFactor =
+      typeof meta?.pageScaleFactor === 'number' && meta.pageScaleFactor > 0
+        ? meta.pageScaleFactor
+        : 1;
+    const offsetTop = typeof meta?.offsetTop === 'number' ? meta.offsetTop : 0;
+
+    const parsed = parseJpegDimensions(data);
+    const fallback = fitDimensions(
+      viewportWidth,
+      viewportHeight,
+      entry.maxWidth,
+      entry.maxHeight,
+      entry.deviceScale,
+    );
+    return {
+      tabId: entry.tabId,
+      data,
+      width: parsed?.width ?? fallback.width,
+      height: parsed?.height ?? fallback.height,
+      device_scale: entry.deviceScale,
+      viewport_width: viewportWidth,
+      viewport_height: viewportHeight,
+      page_scale_factor: pageScaleFactor,
+      offset_top: offsetTop,
+      ts: Date.now(),
+      source: 'screencast',
+    };
+  }
+
   private onDebuggerEvent = (
     source: chrome.debugger.Debuggee,
     method: string,
@@ -846,10 +1126,10 @@ export class ViewerCaptureManager {
     if (!entry || entry.stopped) return;
 
     if (method === 'Page.screencastVisibilityChanged') {
-      if (params?.visible === false) {
+      // Ignore screencast visibility events while in screenshot mode: Page.captureScreenshot
+      // momentarily renders hidden tabs as visible, which would loop if trusted here.
+      if (entry.mode === 'screencast' && params?.visible === false) {
         this.switchToScreenshot(entry);
-      } else if (params?.visible === true) {
-        this.switchToScreencast(entry);
       }
       return;
     }
@@ -859,64 +1139,40 @@ export class ViewerCaptureManager {
       if (typeof sessionId === 'number') {
         this.scheduleScreencastAck(entry, sessionId);
       }
-      // Ignore a trailing screencast frame immediately after becoming hidden so
-      // it does not bounce the capture back out of screenshot polling.
-      if (
-        entry.mode === 'screenshot' &&
-        entry.hiddenSince !== null &&
-        Date.now() - entry.hiddenSince < HIDDEN_GRACE_MS
-      ) {
+      if (entry.mode === 'screenshot') {
         return;
       }
-      entry.screencastFrameSeq += 1;
-      entry.lastProbeHash = null;
-      this.switchToScreencast(entry);
-      this.armStallTimer(entry);
 
       const data = params?.data;
-      if (typeof data !== 'string' || data.length === 0) return;
+      const frame =
+        typeof data === 'string' && data.length > 0
+          ? this.buildScreencastFrame(entry, data, params?.metadata)
+          : null;
 
-      const meta = params?.metadata ?? {};
-      const viewportWidth =
-        typeof meta.deviceWidth === 'number' && meta.deviceWidth > 0
-          ? meta.deviceWidth
-          : DEFAULT_VIEWPORT_WIDTH;
-      const viewportHeight =
-        typeof meta.deviceHeight === 'number' && meta.deviceHeight > 0
-          ? meta.deviceHeight
-          : DEFAULT_VIEWPORT_HEIGHT;
-      const pageScaleFactor =
-        typeof meta.pageScaleFactor === 'number' && meta.pageScaleFactor > 0
-          ? meta.pageScaleFactor
-          : 1;
-      const offsetTop = typeof meta.offsetTop === 'number' ? meta.offsetTop : 0;
+      if (entry.probeAwaitingScreencast) {
+        entry.probeTriggeredScreencast = true;
+        entry.probeScreencastFrame = frame;
+        if (entry.probeShotDone) {
+          const resolve = entry.probeScreencastResolve;
+          entry.probeScreencastResolve = null;
+          if (entry.probeWaitTimer !== null) {
+            clearTimeout(entry.probeWaitTimer);
+            entry.probeWaitTimer = null;
+          }
+          resolve?.();
+        }
+        return;
+      }
 
-      const parsed = parseJpegDimensions(data);
-      const fallback = fitDimensions(
-        viewportWidth,
-        viewportHeight,
-        entry.maxWidth,
-        entry.maxHeight,
-        entry.deviceScale,
-      );
-      const width = parsed?.width ?? fallback.width;
-      const height = parsed?.height ?? fallback.height;
-      entry.lastWidth = width;
-      entry.lastHeight = height;
+      entry.screencastFrameSeq += 1;
+      entry.lastProbeHash = null;
+      entry.probeBackoffIndex = 0;
+      this.armStallTimer(entry);
 
-      this.callbacks.onFrame({
-        tabId,
-        data,
-        width,
-        height,
-        device_scale: entry.deviceScale,
-        viewport_width: viewportWidth,
-        viewport_height: viewportHeight,
-        page_scale_factor: pageScaleFactor,
-        offset_top: offsetTop,
-        ts: Date.now(),
-        source: 'screencast',
-      });
+      if (!frame) return;
+      entry.lastWidth = frame.width;
+      entry.lastHeight = frame.height;
+      this.enqueueScreencastFrame(entry, frame);
     }
   };
 
@@ -973,7 +1229,12 @@ export class ViewerCaptureManager {
     for (const entry of this.captures.values()) {
       if (entry.stopped) continue;
       if (entry.windowId !== activeInfo.windowId) continue;
-      if (entry.tabId === activeInfo.tabId) continue;
+      if (entry.tabId === activeInfo.tabId) {
+        if (entry.mode === 'screenshot') {
+          void this.checkReturnToScreencast(entry);
+        }
+        continue;
+      }
       if (entry.mode === 'screencast') {
         this.switchToScreenshot(entry);
       }
