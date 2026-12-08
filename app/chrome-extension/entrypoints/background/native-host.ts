@@ -28,7 +28,7 @@ import { BridgeRequests } from './bridge-requests';
 import { notifyBridgeReady, setBridgeSender } from './bridge-channel';
 import { createModulePopupHandlers } from './module-popup';
 import { createTabHygieneSync } from '@/common/tab-hygiene';
-import { ViewerCaptureManager } from './viewer-capture';
+import { ViewerCaptureManager, pushViewerMessage } from './viewer-capture';
 
 const LOG_PREFIX = '[NativeHost]';
 
@@ -36,13 +36,7 @@ const LOG_PREFIX = '[NativeHost]';
 const bridgeRequests = new BridgeRequests();
 
 function sendViewerPush(type: NativeMessageType, payload: unknown): void {
-  const socket = wsClient;
-  if (!socket || socket.readyState !== WebSocket.OPEN) return;
-  try {
-    socket.send(JSON.stringify({ type, payload }));
-  } catch {
-    // Ignore transient send failures when the socket closes mid-frame.
-  }
+  pushViewerMessage(wsClient, type, payload);
 }
 
 const viewerCapture = new ViewerCaptureManager({

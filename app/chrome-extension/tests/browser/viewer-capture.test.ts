@@ -1,6 +1,15 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { ViewerCaptureManager, parseJpegDimensions } from '@/entrypoints/background/viewer-capture';
-import { clearHeldTabs, isHeldTab } from '@/entrypoints/background/held-tabs';
+import { NativeMessageType } from '@mokuhub/mokutab-shared';
+import {
+  HIDDEN_GRACE_MS,
+  MAX_VIEWER_BUFFERED_BYTES,
+  SCREENCAST_STALL_PROBE_MS,
+  ViewerCaptureManager,
+  parseJpegDimensions,
+  pushViewerMessage,
+} from '@/entrypoints/background/viewer-capture';
+import { clearHeldTabs, isHeldTab, markTabHeld } from '@/entrypoints/background/held-tabs';
+import { OWNER_TABS_KEY } from '@/entrypoints/background/owner-tabs';
 import { handleCallTool } from '@/entrypoints/background/tools';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
 
@@ -321,6 +330,7 @@ describe('ViewerCaptureManager', () => {
       x: 420,
       y: 310,
       button: 'right',
+      buttons: 2,
       clickCount: 2,
       modifiers: 8,
     });
@@ -435,5 +445,451 @@ describe('ViewerCaptureManager', () => {
       readOnly: true,
     });
     expect((readRes.content?.[0] as any)?.text || '').not.toContain('held_by_person');
+  });
+
+  test('drains all queued screencast acks together after 100 ms cap', async () => {
+    await manager.start({ tabId: 55, maxWidth: 1280, maxHeight: 800, quality: 60 });
+    const acks = () =>
+      sendCommandMock.mock.calls.filter((call) => call[1] === 'Page.screencastFrameAck');
+
+    // Frame #1 at t = 0 ms acks immediately.
+    emitDebuggerEvent(55, 'Page.screencastFrame', {
+      sessionId: 20,
+      data: makeMinimalJpeg(640, 400),
+      metadata: { deviceWidth: 1280, deviceHeight: 800, pageScaleFactor: 1, offsetTop: 0 },
+    });
+    expect(acks()).toHaveLength(1);
+    expect(acks()[0][2]).toEqual({ sessionId: 20 });
+
+    // Frames #2 and #3 inside the 100 ms window are both queued and drained together.
+    await vi.advanceTimersByTimeAsync(15);
+    emitDebuggerEvent(55, 'Page.screencastFrame', {
+      sessionId: 21,
+      data: makeMinimalJpeg(640, 400),
+      metadata: { deviceWidth: 1280, deviceHeight: 800, pageScaleFactor: 1, offsetTop: 0 },
+    });
+    await vi.advanceTimersByTimeAsync(15);
+    emitDebuggerEvent(55, 'Page.screencastFrame', {
+      sessionId: 22,
+      data: makeMinimalJpeg(640, 400),
+      metadata: { deviceWidth: 1280, deviceHeight: 800, pageScaleFactor: 1, offsetTop: 0 },
+    });
+    expect(acks()).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(70);
+    expect(acks().map((call) => call[2])).toEqual([
+      { sessionId: 20 },
+      { sessionId: 21 },
+      { sessionId: 22 },
+    ]);
+
+    // Subsequent frame at t = 200 ms continues flowing immediately.
+    await vi.advanceTimersByTimeAsync(100);
+    emitDebuggerEvent(55, 'Page.screencastFrame', {
+      sessionId: 23,
+      data: makeMinimalJpeg(640, 400),
+      metadata: { deviceWidth: 1280, deviceHeight: 800, pageScaleFactor: 1, offsetTop: 0 },
+    });
+    expect(acks()).toHaveLength(4);
+    expect(acks()[3][2]).toEqual({ sessionId: 23 });
+  });
+
+  test('serializes concurrent start and stop calls per tab', async () => {
+    let releaseStart!: () => void;
+    const baseImpl = sendCommandMock.getMockImplementation()!;
+    sendCommandMock.mockImplementation(async (target: any, method: string, params?: any) => {
+      if (method === 'Page.startScreencast') {
+        await new Promise<void>((resolve) => {
+          releaseStart = resolve;
+        });
+        return {};
+      }
+      return baseImpl(target, method, params);
+    });
+
+    const p1 = manager.start({ tabId: 42, maxWidth: 1280, maxHeight: 800, quality: 60 });
+    await vi.waitFor(() => {
+      expect(releaseStart).toBeDefined();
+    });
+    const p2 = manager.start({ tabId: 42, maxWidth: 1280, maxHeight: 800, quality: 60 });
+    releaseStart();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1.ok).toBe(true);
+    expect(r2.ok).toBe(true);
+    expect(attachMock).toHaveBeenCalledTimes(1);
+
+    // Now test stop() interrupting an in-flight start().
+    await manager.stop(42);
+    expect(detachMock).toHaveBeenCalledTimes(1);
+    let releaseSecondStart!: () => void;
+    sendCommandMock.mockImplementation(async (target: any, method: string, params?: any) => {
+      if (method === 'Page.startScreencast') {
+        await new Promise<void>((resolve) => {
+          releaseSecondStart = resolve;
+        });
+        return {};
+      }
+      return baseImpl(target, method, params);
+    });
+
+    const s1 = manager.start({ tabId: 42, maxWidth: 1280, maxHeight: 800, quality: 60 });
+    await vi.waitFor(() => {
+      expect(releaseSecondStart).toBeDefined();
+    });
+    const stopPromise = manager.stop(42);
+    releaseSecondStart();
+    await Promise.all([s1, stopPromise]);
+    expect(manager.hasCapture(42)).toBe(false);
+    expect(detachMock).toHaveBeenCalledTimes(2);
+  });
+
+  test('applies deferred setHeld once in-flight start finishes', async () => {
+    let releaseStart!: () => void;
+    const baseImpl = sendCommandMock.getMockImplementation()!;
+    sendCommandMock.mockImplementation(async (target: any, method: string, params?: any) => {
+      if (method === 'Page.startScreencast') {
+        await new Promise<void>((resolve) => {
+          releaseStart = resolve;
+        });
+        return {};
+      }
+      return baseImpl(target, method, params);
+    });
+
+    const startPromise = manager.start({ tabId: 42, maxWidth: 1280, maxHeight: 800, quality: 60 });
+    await vi.waitFor(() => {
+      expect(releaseStart).toBeDefined();
+    });
+    const heldPromise = manager.setHeld(42, true);
+    releaseStart();
+    await Promise.all([startPromise, heldPromise]);
+
+    expect(isHeldTab(42)).toBe(true);
+    expect(sendCommandMock).toHaveBeenCalledWith(
+      { tabId: 42 },
+      'Emulation.setFocusEmulationEnabled',
+      { enabled: true },
+    );
+  });
+
+  test('prevents and clears stale held state across no-capture, stop, failed start, and empty heldTabs', async () => {
+    // No active capture: setHeld(true) is ignored.
+    await manager.setHeld(99, true);
+    expect(isHeldTab(99)).toBe(false);
+
+    // Failed start clears any pending held mark.
+    attachMock.mockRejectedValueOnce(new Error('debugger failed'));
+    const startFail = manager.start({ tabId: 88, maxWidth: 1280, maxHeight: 800, quality: 60 });
+    const heldDuringFail = manager.setHeld(88, true);
+    await Promise.all([startFail, heldDuringFail]);
+    expect(isHeldTab(88)).toBe(false);
+
+    // stop() clears held state eagerly.
+    await manager.start({ tabId: 42, maxWidth: 1280, maxHeight: 800, quality: 60 });
+    await manager.setHeld(42, true);
+    expect(isHeldTab(42)).toBe(true);
+    await manager.stop(42);
+    expect(isHeldTab(42)).toBe(false);
+
+    // An empty heldTabs list on handleCallTool clears stale held tabs.
+    markTabHeld(77, true);
+    expect(isHeldTab(77)).toBe(true);
+    await handleCallTool({
+      name: 'chrome_read_page',
+      args: { tabId: 77 },
+      heldTabs: [],
+      readOnly: true,
+    });
+    expect(isHeldTab(77)).toBe(false);
+  });
+
+  test('ignores trailing screencast frames after hidden grace and falls back via stall probe', async () => {
+    await manager.start({ tabId: 42, maxWidth: 1280, maxHeight: 800, quality: 60 });
+
+    // Tab becomes hidden via visibility event -> switches to polling mode.
+    visibilityState = 'hidden';
+    emitDebuggerEvent(42, 'Page.screencastVisibilityChanged', { visible: false });
+    await vi.advanceTimersByTimeAsync(Math.floor(HIDDEN_GRACE_MS / 2));
+    expect(frames.some((f) => f.source === 'screenshot')).toBe(true);
+
+    // Trailing screencast frame inside HIDDEN_GRACE_MS is acked without reverting mode.
+    emitDebuggerEvent(42, 'Page.screencastFrame', {
+      sessionId: 30,
+      data: makeMinimalJpeg(640, 400),
+      metadata: { deviceWidth: 1280, deviceHeight: 800, pageScaleFactor: 1, offsetTop: 0 },
+    });
+    expect(sendCommandMock).toHaveBeenCalledWith({ tabId: 42 }, 'Page.screencastFrameAck', {
+      sessionId: 30,
+    });
+    expect(frames.some((f) => f.source === 'screencast')).toBe(false);
+
+    // Now return to visible screencast mode, then hide silently without tab events.
+    visibilityState = 'visible';
+    emitDebuggerEvent(42, 'Page.screencastVisibilityChanged', { visible: true });
+
+    visibilityState = 'hidden';
+    sendCommandMock.mockClear();
+    frames.length = 0;
+    await vi.advanceTimersByTimeAsync(SCREENCAST_STALL_PROBE_MS);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(sendCommandMock).toHaveBeenCalledWith(
+      { tabId: 42 },
+      'Runtime.evaluate',
+      expect.any(Object),
+    );
+    expect(sendCommandMock).toHaveBeenCalledWith(
+      { tabId: 42 },
+      'Page.captureScreenshot',
+      expect.any(Object),
+    );
+    expect(frames.some((f) => f.source === 'screenshot')).toBe(true);
+  });
+
+  test('tracks pressed mouse buttons bitmask across drag and multi-button release', async () => {
+    await manager.start({ tabId: 42, maxWidth: 1280, maxHeight: 800, quality: 60 });
+    sendCommandMock.mockClear();
+
+    await manager.dispatchInput({
+      tabId: 42,
+      type: 'mouse',
+      action: 'down',
+      x: 10,
+      y: 20,
+      button: 'left',
+    });
+    await manager.dispatchInput({
+      tabId: 42,
+      type: 'mouse',
+      action: 'move',
+      x: 50,
+      y: 60,
+    });
+    await manager.dispatchInput({
+      tabId: 42,
+      type: 'mouse',
+      action: 'down',
+      x: 50,
+      y: 60,
+      button: 'right',
+    });
+    await manager.dispatchInput({
+      tabId: 42,
+      type: 'mouse',
+      action: 'up',
+      x: 50,
+      y: 60,
+      button: 'left',
+    });
+    await manager.dispatchInput({
+      tabId: 42,
+      type: 'mouse',
+      action: 'up',
+      x: 50,
+      y: 60,
+      button: 'right',
+    });
+
+    const mouseCalls = sendCommandMock.mock.calls
+      .filter((call) => call[1] === 'Input.dispatchMouseEvent')
+      .map((call) => ({ type: call[2].type, button: call[2].button, buttons: call[2].buttons }));
+    expect(mouseCalls).toEqual([
+      { type: 'mousePressed', button: 'left', buttons: 1 },
+      { type: 'mouseMoved', button: 'none', buttons: 1 },
+      { type: 'mousePressed', button: 'right', buttons: 3 },
+      { type: 'mouseReleased', button: 'left', buttons: 2 },
+      { type: 'mouseReleased', button: 'right', buttons: 0 },
+    ]);
+  });
+
+  test('scales screenshot clip by dpr to fit maxWidth and maxHeight', async () => {
+    visibilityState = 'hidden';
+    const baseImpl = sendCommandMock.getMockImplementation()!;
+    sendCommandMock.mockImplementation(async (target: any, method: string, params?: any) => {
+      if (method === 'Runtime.evaluate') {
+        return { result: { value: { v: 'hidden', dpr: 2 } } };
+      }
+      if (method === 'Page.getLayoutMetrics') {
+        return {
+          cssVisualViewport: {
+            pageX: 0,
+            pageY: 0,
+            clientWidth: 1000,
+            clientHeight: 800,
+            scale: 1,
+          },
+        };
+      }
+      return baseImpl(target, method, params);
+    });
+
+    await manager.start({ tabId: 42, maxWidth: 1280, maxHeight: 800, quality: 60 });
+    await vi.advanceTimersByTimeAsync(0);
+    const shotCall = sendCommandMock.mock.calls.find(
+      (call) => call[1] === 'Page.captureScreenshot',
+    );
+    expect(shotCall?.[2]?.clip).toEqual({
+      x: 0,
+      y: 0,
+      width: 1000,
+      height: 800,
+      scale: 0.5,
+    });
+  });
+
+  test('pushViewerMessage drops frames over bufferedAmount limit while keeping control messages', () => {
+    const sent: string[] = [];
+    const socket = {
+      readyState: 1,
+      bufferedAmount: MAX_VIEWER_BUFFERED_BYTES + 1,
+      send: (data: string) => sent.push(data),
+    };
+
+    expect(
+      pushViewerMessage(socket, NativeMessageType.VIEWER_FRAME, {
+        tabId: 42,
+        data: 'abc',
+      }),
+    ).toBe(false);
+    expect(sent).toHaveLength(0);
+
+    expect(
+      pushViewerMessage(socket, NativeMessageType.VIEWER_META, {
+        tabId: 42,
+        held: false,
+      }),
+    ).toBe(true);
+    expect(sent).toHaveLength(1);
+    expect(JSON.parse(sent[0])).toEqual({
+      type: NativeMessageType.VIEWER_META,
+      payload: { tabId: 42, held: false },
+    });
+  });
+
+  test('enforces held gate for owner_tabs close, queue transitions, url-resolved calls, and observe-only screenshot', async () => {
+    vi.useRealTimers();
+    // 1. chrome_owner_tabs: close targeting a set with held tab 42 is refused; list is allowed.
+    (chrome.storage.local.get as any).mockImplementation(async (key: string) => {
+      if (key === OWNER_TABS_KEY) {
+        return {
+          [OWNER_TABS_KEY]: {
+            default: {
+              windowId: 10,
+              tabs: { '42': { url: 'https://example.com/page' } },
+            },
+          },
+        };
+      }
+      return {};
+    });
+
+    const closeBlocked = await handleCallTool({
+      name: 'chrome_owner_tabs',
+      args: { action: 'close', set: 'default' },
+      heldTabs: [42],
+      readOnly: false,
+    });
+    expect(closeBlocked.isError).toBe(true);
+    expect(JSON.parse((closeBlocked.content[0] as any).text).error.code).toBe('held_by_person');
+
+    const listAllowed = await handleCallTool({
+      name: 'chrome_owner_tabs',
+      args: { action: 'list' },
+      heldTabs: [42],
+      readOnly: true,
+    });
+    expect((listAllowed.content?.[0] as any)?.text || '').not.toContain('held_by_person');
+
+    // 2. Queue re-check: tab becomes held while call waits behind an in-flight tool on tab 42.
+    clearHeldTabs();
+    let releaseSlowTool!: () => void;
+    let markSlowStarted!: () => void;
+    const slowStarted = new Promise<void>((resolve) => {
+      markSlowStarted = resolve;
+    });
+    const baseImpl = sendCommandMock.getMockImplementation()!;
+    sendCommandMock.mockImplementation(async (target: any, method: string, params?: any) => {
+      if (method === 'Runtime.evaluate') {
+        markSlowStarted();
+        await new Promise<void>((resolve) => {
+          releaseSlowTool = resolve;
+        });
+        return { result: { value: 'ok' } };
+      }
+      return baseImpl(target, method, params);
+    });
+
+    const firstCall = handleCallTool({
+      name: 'chrome_javascript',
+      args: { tabId: 42, code: '1' },
+      heldTabs: [],
+      readOnly: false,
+    });
+    await slowStarted;
+    const queuedCall = handleCallTool({
+      name: 'chrome_javascript',
+      args: { tabId: 42, code: '2' },
+      heldTabs: [],
+      readOnly: false,
+    });
+    markTabHeld(42, true);
+    releaseSlowTool();
+    const [, queuedRes] = await Promise.all([firstCall, queuedCall]);
+    expect(queuedRes.isError).toBe(true);
+    expect(JSON.parse((queuedRes.content[0] as any).text).error.code).toBe('held_by_person');
+    sendCommandMock.mockImplementation(baseImpl);
+
+    // 3. URL and id-resolved tabless calls when active tab (99) is unheld and resolved tab (42) is held.
+    (chrome.tabs.query as any).mockImplementation(async (query: any) => {
+      if (query?.active) {
+        return [{ id: 99, windowId: 10, active: true, url: 'https://other.example.com/' }];
+      }
+      if (Array.isArray(query?.url) && query.url.some((p: string) => p.includes('workato.com'))) {
+        return [
+          {
+            id: 42,
+            windowId: 10,
+            active: false,
+            url: 'https://app.workato.com/recipes/555-demo',
+          },
+        ];
+      }
+      return [
+        { id: 42, windowId: 10, active: false, url: 'https://example.com/page' },
+        { id: 99, windowId: 10, active: true, url: 'https://other.example.com/' },
+      ];
+    });
+
+    const tablessCases = [
+      { name: 'chrome_navigate', args: { url: 'https://example.com/page' } },
+      { name: 'chrome_get_web_content', args: { url: 'https://example.com/page' } },
+      { name: 'chrome_console', args: { url: 'https://example.com/page' } },
+      {
+        name: 'chrome_network_capture',
+        args: { action: 'start', url: 'https://example.com/page' },
+      },
+      { name: 'workato_ui_open_recipe', args: { recipe_id: 555 } },
+    ];
+    for (const tc of tablessCases) {
+      const res = await handleCallTool({
+        name: tc.name,
+        args: tc.args,
+        heldTabs: [42],
+        readOnly: false,
+      });
+      expect(res.isError).toBe(true);
+      expect(JSON.parse((res.content[0] as any).text).error.code).toBe('held_by_person');
+    }
+
+    // 4. Observe-only chrome_screenshot is allowed on a held tab.
+    (chrome.tabs as any).captureVisibleTab = vi.fn(
+      async () => 'data:image/png;base64,iVBORw0KGgo=',
+    );
+    const shotRes = await handleCallTool({
+      name: 'chrome_screenshot',
+      args: { tabId: 42 },
+      heldTabs: [42],
+      readOnly: true,
+    });
+    expect((shotRes.content?.[0] as any)?.text || '').not.toContain('held_by_person');
   });
 });

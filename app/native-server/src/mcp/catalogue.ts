@@ -41,6 +41,36 @@ export function isReadOnlyTool(
 }
 
 /**
+ * Call-level observe-only exemption for tools that are mutating/stateful in some
+ * modes (hence readOnlyHint: false) but purely read-only with these args.
+ */
+export function isObserveOnlyCall(name: string, args?: Record<string, unknown>): boolean {
+  switch (name) {
+    case 'chrome_screenshot':
+      return !args?.fullPage && !args?.selector;
+    case 'chrome_console':
+      return !args?.url && args?.clear !== true && args?.clearAfterRead !== true;
+    case 'chrome_get_web_content':
+      return !args?.url;
+    case 'chrome_owner_tabs':
+      return args?.action === 'list';
+    case 'chrome_gif_recorder':
+      return args?.action === 'status';
+    default:
+      return false;
+  }
+}
+
+/** Whether a tool call may run on a tab currently controlled by a viewer. */
+export function isAllowedOnHeldTab(
+  name: string,
+  args?: Record<string, unknown>,
+  modules: readonly ListedModule[] = INSTALLED_MODULES,
+): boolean {
+  return isReadOnlyTool(name, modules) || isObserveOnlyCall(name, args);
+}
+
+/**
  * MCP annotations from the kind lists of core and the modules. A read-only
  * tool is also idempotent: a client may run it beside other reads and repeat
  * it after a dropped connection. Everything else says readOnlyHint:false. The

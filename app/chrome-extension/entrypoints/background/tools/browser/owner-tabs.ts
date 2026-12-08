@@ -2,6 +2,7 @@ import { createErrorResponse, type ToolResult } from '@/common/tool-handler';
 import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES } from '@mokuhub/mokutab-shared';
 import { closeOwnerSet, listOwnerTabs, noteOwnerTab, openOwnerTabs } from '../../owner-tabs';
+import { HELD_BY_PERSON_CODE, heldByPersonToolResult } from '../../held-tabs';
 
 /**
  * chrome_owner_tabs: tabs for the human owner, outside any agent session.
@@ -33,7 +34,18 @@ class OwnerTabsTool extends BaseBrowserToolExecutor {
       }
       return { content: [{ type: 'text', text: JSON.stringify(body) }], isError: false };
     } catch (error) {
-      return createErrorResponse(error instanceof Error ? error.message : String(error));
+      const msg = error instanceof Error ? error.message : String(error);
+      if (msg.includes(HELD_BY_PERSON_CODE)) {
+        try {
+          const parsed = JSON.parse(msg);
+          if (parsed?.error?.code === HELD_BY_PERSON_CODE) {
+            return heldByPersonToolResult();
+          }
+        } catch {
+          // Not structured JSON; fall through to standard error formatting.
+        }
+      }
+      return createErrorResponse(msg);
     }
   }
 }

@@ -183,21 +183,23 @@ class StepError extends Error {
   }
 }
 
-function heldErrorFromMessage(message: string): StepError | null {
-  try {
-    const parsed = JSON.parse(message);
-    if (parsed?.error?.code === 'held_by_person') {
-      return new StepError(
-        typeof parsed.error.message === 'string'
-          ? parsed.error.message
-          : 'a person has control of this tab; retry later',
-        'held_by_person',
-      );
+function heldStepError(value: unknown): StepError | null {
+  let obj: unknown = value;
+  if (typeof obj === 'string') {
+    try {
+      obj = JSON.parse(obj);
+    } catch {
+      return null;
     }
-  } catch {
-    if (message.includes('held_by_person')) {
-      return new StepError('a person has control of this tab; retry later', 'held_by_person');
-    }
+  }
+  const err = (obj as any)?.error;
+  if (err && typeof err === 'object' && err.code === 'held_by_person') {
+    return new StepError(
+      typeof err.message === 'string'
+        ? err.message
+        : 'a person has control of this tab; retry later',
+      'held_by_person',
+    );
   }
   return null;
 }
@@ -404,11 +406,10 @@ export class FnRunner {
         }
         state.next += 1;
       } catch (err: any) {
-        // A commit step that failed may still have landed: from here on the
-        // outcome is unknown, whatever the error says.
-        if (commitStarted) state.committed = true;
-        const held = err instanceof StepError ? null : heldErrorFromMessage(err?.message || '');
+        const held = err instanceof StepError ? null : heldStepError(err?.message || '');
         const code = err instanceof StepError ? err.code : held?.code;
+        // A commit step refused by held_by_person never sent anything to the tab.
+        if (commitStarted && code !== 'held_by_person') state.committed = true;
         return this.fail(
           state,
           step.id,
@@ -644,12 +645,8 @@ export class FnRunner {
     }
     const value = parseMaybeJson(firstText(result));
     if (result.isError) {
-      if ((value as any)?.error?.code === 'held_by_person') {
-        throw new StepError(
-          (value as any).error.message || 'a person has control of this tab; retry later',
-          'held_by_person',
-        );
-      }
+      const held = heldStepError(value);
+      if (held) throw held;
       const message =
         typeof value === 'string'
           ? value
@@ -688,12 +685,8 @@ export class FnRunner {
     }
     const value = parseMaybeJson(firstText(result));
     if (result.isError) {
-      if ((value as any)?.error?.code === 'held_by_person') {
-        throw new StepError(
-          (value as any).error.message || 'a person has control of this tab; retry later',
-          'held_by_person',
-        );
-      }
+      const held = heldStepError(value);
+      if (held) throw held;
       const message =
         typeof value === 'string'
           ? value
@@ -722,12 +715,8 @@ export class FnRunner {
     }
     const payload = parseMaybeJson(firstText(result)) as any;
     if (result.isError || !payload || payload.success !== true) {
-      if (payload?.error?.code === 'held_by_person') {
-        throw new StepError(
-          payload.error.message || 'a person has control of this tab; retry later',
-          'held_by_person',
-        );
-      }
+      const held = heldStepError(payload);
+      if (held) throw held;
       const kind = payload?.error?.kind;
       const message =
         payload?.error?.message ?? (typeof payload === 'string' ? payload : 'no result');

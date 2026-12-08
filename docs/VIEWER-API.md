@@ -154,50 +154,63 @@ Query parameters:
 
 - `profile` (required): non-empty Chrome profile name.
 - `tab_id` (required): Chrome tab ID (non-negative integer).
-- `max_width` (optional, default `1280`, range `100` to `3840`): maximum frame width in pixels.
-- `max_height` (optional, default `800`, range `100` to `3840`): maximum frame height in pixels.
+- `max_width` (optional, default `1280`, range `100` to `3840`): upper bound on frame width in pixels for the shared capture.
+- `max_height` (optional, default `800`, range `100` to `3840`): upper bound on frame height in pixels for the shared capture.
 - `quality` (optional, default `60`, range `1` to `100`): JPEG compression quality.
+
+The extension runs one shared capture per watched tab. `max_width`, `max_height`, and `quality` act as an upper bound: when multiple viewers watch the same tab, frames fit the largest `max_width x max_height` (and highest `quality`) among active viewers with no separate per-viewer transcoding tiers.
 
 ### Visible vs. hidden tab capture
 
 The extension attaches to the watched tab through its shared debugger session manager under its own owner tag (`"viewer"`), so agent tool calls on the tab continue working and the tag detaches only when the last viewer leaves. The extension **never activates a tab, focuses a window, or moves a tab** for a viewer.
 
-- **Visible tab (`document.visibilityState === "visible"`):** `Page.startScreencast` (`format: "jpeg"`, `quality`, `maxWidth`, `maxHeight`), capped at **10 fps** (each frame ack is delayed until at least `100 ms` after the previous ack). Frames carry `"source": "screencast"`.
-- **Hidden tab (background tab, occluded window, or minimized window):** Chrome suspends screencast frames on hidden tabs, so the extension falls back to `Page.captureScreenshot` clipped to the viewport and scaled to fit `max_width x max_height`, polled at **2 fps** (`500 ms`) while watching and **5 fps** (`200 ms`) while held by a person. Frames carry `"source": "screenshot"`.
-- Visibility transitions switch automatically between screencast and screenshot polling via `Page.screencastVisibilityChanged` (with `tabs.onActivated` as an additional hidden-tab signal).
+- **Visible tab (`document.visibilityState === "visible"`):** `Page.startScreencast` (`format: "jpeg"`, `quality`, `maxWidth`, `maxHeight`), capped at **10 fps** (each frame ack waits until at least `100 ms` after the previous ack batch, without dropping queued session IDs). Frames carry `"source": "screencast"`.
+- **Hidden tab (background tab, occluded window, or minimized window):** Chrome suspends screencast frames on hidden tabs, so the extension falls back to `Page.captureScreenshot` clipped to the viewport and scaled to fit `max_width x max_height` (accounting for device pixel ratio), polled at **2 fps** (`500 ms`) while watching and **5 fps** (`200 ms`) while held by a person. Frames carry `"source": "screenshot"`.
+- Visibility transitions switch automatically between screencast and screenshot polling via `Page.screencastVisibilityChanged` (with `tabs.onActivated`, a 1 s grace period ignoring trailing screencast frames after hiding, and a 1.5 s stalled-screencast visibility probe).
+- The newest frame per tab is cached on the bridge, so a viewer joining a static tab receives the latest frame right away.
 
 ### Server to client messages
 
 - `{ "type": "frame", "format": "jpeg", "data": "<base64 jpeg>", "width": 1280, "height": 800, "device_scale": 1, "viewport_width": 1280, "viewport_height": 800, "page_scale_factor": 1, "offset_top": 0, "ts": 1733591100000, "source": "screencast" }`
-  - `width` and `height` are the encoded JPEG image dimensions (scaled down to fit `max_width` and `max_height`).
+  - `width` and `height` are the encoded JPEG image dimensions (scaled down to fit the shared `max_width` and `max_height`).
   - `viewport_width` and `viewport_height` are the page viewport dimensions in CSS pixels (from `Page.screencastFrame` metadata or `Page.getLayoutMetrics`), alongside `page_scale_factor` and `offset_top`.
   - `source`: `"screencast"` when captured from `Page.startScreencast`, `"screenshot"` when polled via `Page.captureScreenshot` on a hidden tab.
 - `{ "type": "meta", "url": "https://example.com/", "title": "Example", "width": 1280, "height": 800 }` (sent on start and when URL or title changes).
 - `{ "type": "control", "holder": "agent" }` or `{ "type": "control", "holder": "person", "since": "<ISO 8601>" }` (sent on attach and broadcast to every viewer of the tab on `take`, `release`, disconnect, or idle timeout).
-- `{ "type": "error", "code": "not_painting" | "debugger_unavailable" | "held_by_other_viewer" | "not_holder" | "too_many_streams" | "tab_closed" | "profile_gone" | "bad_message" | "invalid_input", "message": "..." }`
+- `{ "type": "error", "code": "no_tab" | "no_profile" | "not_painting" | "debugger_unavailable" | "held_by_other_viewer" | "not_holder" | "too_many_streams" | "tab_closed" | "profile_gone" | "input_failed" | "bad_message" | "invalid_input", "message": "..." }`
+  - `no_tab`: returned when `tab_id` does not exist when starting the stream, followed by closing the WebSocket.
+  - `no_profile`: returned when `profile` is not connected at connect time, followed by closing the WebSocket.
   - `held_by_other_viewer`: returned if `take` is sent while another viewer already holds control; leaves current control unchanged.
   - `not_holder`: returned if input (`mouse`, `wheel`, `key`, `text`) is sent by a viewer that does not currently hold control; nothing is sent to the browser.
   - `too_many_streams`: returned when opening a 9th concurrent stream on the bridge, followed by closing the socket.
-  - `not_painting`: sent if neither capture source produces a frame within `10 s` of connecting.
-  - `tab_closed`: sent if the watched tab is closed (or does not exist at start), followed by closing the WebSocket.
-  - `profile_gone`: sent if the Chrome profile is not connected or disconnects mid-stream, followed by closing the WebSocket.
+  - `not_painting`: sent whenever 10 s elapse without a frame from either capture source (on initial attach or mid-stream).
+  - `input_failed`: sent with fixed text (never echoing client payload) if delivering a holder's input event to the browser fails.
+  - `tab_closed`: sent if the watched tab is closed mid-stream, followed by closing the WebSocket.
+  - `profile_gone`: sent if the Chrome profile disconnects or reconnects mid-stream (or disconnects during start), followed by closing the WebSocket.
 
 ### Client to server messages
 
-- `{ "type": "ack", "ts": 1733591100000 }` (flow control allows at most 1 unacked frame per viewer; any frames produced before `ack` collapse to the newest frame rather than queueing, and the newest pending frame is sent when `ack` arrives).
+- `{ "type": "ack", "ts": 1733591100000 }` (flow control allows at most 1 unacked frame per viewer; any frames produced before `ack` collapse to the newest frame rather than queueing, and the newest pending frame is sent when `ack` arrives with a matching `ts`; mismatched `ts` acks are ignored).
 - `{ "type": "take" }`: request human takeover of the tab (returns `held_by_other_viewer` if another viewer already holds it). Turns on `Emulation.setFocusEmulationEnabled` for the tab so hidden tabs accept keyboard focus and input.
 - `{ "type": "release" }`: hand control back to the agent and turn off `Emulation.setFocusEmulationEnabled`.
 - Input events mirror CDP (`Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`, `Input.insertText`), accepted only while the sending viewer holds control (`not_holder` otherwise). `x` and `y` are CSS pixels of the viewport (`viewport_width`, `viewport_height`), not the scaled JPEG `width` and `height`. `modifiers` is the CDP bit mask (`Alt = 1`, `Ctrl = 2`, `Meta = 4`, `Shift = 8`). Typed text and key values are never logged, stored, or echoed:
-  - `mouse`: `{ "type": "mouse", "event": "down" | "up" | "move", "x": 420, "y": 310, "button": "left" | "middle" | "right" | "none", "click_count": 1, "modifiers": 0 }` (`"action"` is also accepted as an alias for `"event"`).
+  - `mouse`: `{ "type": "mouse", "event": "down" | "up" | "move", "x": 420, "y": 310, "button": "left" | "middle" | "right" | "none", "click_count": 1, "modifiers": 0 }` (the extension tracks pressed mouse buttons so `mouseMoved` carries the CDP `buttons` bitmask for drags and text selection).
   - `wheel`: `{ "type": "wheel", "x": 420, "y": 310, "delta_x": 0, "delta_y": 120, "modifiers": 0 }`
-  - `key`: `{ "type": "key", "event": "down" | "up", "key": "Enter", "code": "Enter", "text"?: "\r", "key_code": 13, "modifiers": 0 }` (`"action"` is also accepted as an alias for `"event"`).
-  - `text`: `{ "type": "text", "text": "123456" }` (inserts a string such as a 2FA code via `Input.insertText`)
+  - `key`: `{ "type": "key", "event": "down" | "up", "key": "Enter", "code": "Enter", "text"?: "\r", "key_code": 13, "modifiers": 0 }`
+  - `text`: `{ "type": "text", "text": "123456" }` (paste route via `Input.insertText`, not for editing shortcuts; use `key` with `modifiers` for shortcuts).
 
 ## Takeover
 
 Phase 2 (built). While a person holds control of a tab (`holder.kind === "person"`):
 
-- Every MCP tool call without `readOnlyHint: true` (including `chrome_javascript`, `chrome_fn_run`, leased/pinned calls, and tabless calls whose resolved target is the held tab) that would act on that tab is refused with error code `held_by_person` and message `"a person has control of this tab; retry later"`.
+- Acting agent calls targeting that tab (explicit `tabId`, leases, session pins, browser functions, owner set `close`, URL/id-resolved tabless calls, and tabless `chrome_navigate` while the active tab is held) are refused with error code `held_by_person` and message `"a person has control of this tab; retry later"`.
+- Calls waiting in a tab's execution queue re-check `held_by_person` right before running; a call already executing when `take` arrives finishes without cancellation.
 - Auto-close and session-close cleanup leave held tabs open.
-- Read-only tools (`readOnlyHint: true`, such as snapshots, DOM queries, and page reads) continue working while held.
+- Read-only and observe-only calls stay allowed while a tab is held:
+  - Every tool declared with `readOnlyHint: true` (for example `chrome_read_page`, `chrome_snapshot`, `chrome_search_page`, `chrome_find_elements`, `get_windows_and_tabs`).
+  - `chrome_screenshot` without `fullPage` or `selector` (plain viewport screenshot).
+  - `chrome_console` without `url`, `clear`, or `clearAfterRead`.
+  - `chrome_get_web_content` without `url`.
+  - `chrome_owner_tabs` with `action: "list"`.
+  - `chrome_gif_recorder` with `action: "status"`.
 - Control returns to the agent on `{ "type": "release" }`, when the holding viewer WebSocket closes, or after 10 minutes without input.

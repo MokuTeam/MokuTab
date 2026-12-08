@@ -61,9 +61,45 @@ export const workatoExtensionModule: ExtensionModule = {
   resolveTabId: resolveWorkatoTargetTabId,
 };
 
-async function resolveWorkatoTargetTabId(_name: string, args: any): Promise<number | null> {
+async function activeWorkatoFallbackTabId(): Promise<number | null> {
+  try {
+    const active = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (typeof active[0]?.id === 'number') return active[0].id;
+  } catch {
+    // Ignore query failure.
+  }
+  return null;
+}
+
+async function resolveWorkatoTargetTabId(name: string, args: any): Promise<number | null> {
   if (typeof args?.tabId === 'number') return args.tabId;
   try {
+    if (name === 'workato_ui_open_recipe') {
+      const tabs = await chrome.tabs.query({ url: WORKATO_URL_PATTERNS });
+      const workatoTabs = tabs.filter((tab) => {
+        if (typeof tab.id !== 'number' || typeof tab.url !== 'string') return false;
+        try {
+          return isWorkatoAppHost(new URL(tab.url).host);
+        } catch {
+          return false;
+        }
+      });
+      if (typeof args?.recipe_id === 'number' && Number.isFinite(args.recipe_id)) {
+        const matchPath = `/recipes/${args.recipe_id}`;
+        const sameRecipe = workatoTabs.find(
+          (t) => typeof t.url === 'string' && t.url.includes(matchPath),
+        );
+        if (sameRecipe?.id !== undefined) return sameRecipe.id;
+      }
+      if (workatoTabs[0]?.id !== undefined) return workatoTabs[0].id;
+      return await activeWorkatoFallbackTabId();
+    }
+
+    if (name.startsWith('workato_ui_')) {
+      const activeId = await activeWorkatoFallbackTabId();
+      if (activeId !== null) return activeId;
+    }
+
     const query =
       typeof args?.windowId === 'number'
         ? { windowId: args.windowId, url: WORKATO_URL_PATTERNS }

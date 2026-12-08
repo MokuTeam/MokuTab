@@ -72,6 +72,8 @@ describe('register-tools image and auto-file wiring', () => {
     expect((sendRequest.mock.calls[0] as any[])[1]).toEqual({
       name: 'chrome_screenshot',
       args: { storeBase64: true },
+      heldTabs: [],
+      readOnly: true,
     });
     expect(fs.readFileSync(outFile)).toEqual(Buffer.from(PIXEL, 'base64'));
     expect(result.content[0].type).toBe('image');

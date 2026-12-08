@@ -66,6 +66,13 @@ function captureHasTab(tabId: number): boolean {
   return debuggerCaptureTabs().includes(tabId) || networkCaptureStartTool.captureData.has(tabId);
 }
 
+/** Tab ids currently recording network capture via either backend. */
+export function activeNetworkCaptureTabIds(): number[] {
+  return Array.from(
+    new Set([...debuggerCaptureTabs(), ...Array.from(networkCaptureStartTool.captureData.keys())]),
+  );
+}
+
 /**
  * Check if webRequest-based capture is active
  */

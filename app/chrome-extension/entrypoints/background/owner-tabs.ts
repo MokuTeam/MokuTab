@@ -16,6 +16,7 @@
  */
 
 import { groupAgentTabs } from './agent-tabs';
+import { heldByPersonErrorPayload, isHeldTab } from './held-tabs';
 
 export const OWNER_TABS_KEY = 'ownerTabSets';
 export const MAX_SET_NAME_CHARS = 40;
@@ -524,6 +525,18 @@ export async function listOwnerTabs(args: {
   });
 }
 
+/** Return numeric tab ids currently stored under an owner tab set (read-only). */
+export async function getOwnerSetTabIds(rawSet: unknown): Promise<number[]> {
+  if (typeof rawSet !== 'string' || rawSet.trim().length === 0) return [];
+  const name = rawSet.trim();
+  const registry = await readRegistry();
+  const set = getSet(registry, name);
+  if (!set) return [];
+  return Object.keys(set.tabs)
+    .map((k) => Number(k))
+    .filter((id) => Number.isInteger(id) && id >= 0);
+}
+
 /** close: close the tabs still in the set, and forget the set. */
 export async function closeOwnerSet(args: {
   set?: unknown;
@@ -533,6 +546,9 @@ export async function closeOwnerSet(args: {
     const registry = await readRegistry();
     const set = getSet(registry, name);
     if (!set) return { set: name, closed: [] };
+    if (Object.keys(set.tabs).some((key) => isHeldTab(Number(key)))) {
+      throw new Error(JSON.stringify(heldByPersonErrorPayload()));
+    }
     const closed: number[] = [];
     for (const key of Object.keys(set.tabs)) {
       const tabId = Number(key);

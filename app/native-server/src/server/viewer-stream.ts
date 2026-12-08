@@ -183,8 +183,9 @@ interface ViewerConnection {
   maxHeight: number;
   quality: number;
   awaitingAck: boolean;
+  lastSentFrameTs: number | null;
   pendingFrame: ViewerFrameWire | null;
-  hasReceivedFrame: boolean;
+  notPaintingSent: boolean;
   notPaintingTimer: ReturnType<typeof setTimeout> | null;
   closed: boolean;
 }
@@ -193,14 +194,17 @@ interface TabWatchGroup {
   key: string;
   profile: string;
   tabId: number;
+  connectionSerial: number;
   viewerIds: Set<string>;
   captureCeiling: { maxWidth: number; maxHeight: number; quality: number } | null;
+  startInFlight: Promise<ViewerStartResult> | null;
   holder: {
     viewerId: string;
     since: string;
     idleTimer: ReturnType<typeof setTimeout>;
   } | null;
   lastMeta: { url: string; title: string; width?: number; height?: number } | null;
+  lastFrame: ViewerFrameWire | null;
 }
 
 const VALID_MOUSE_BUTTONS = new Set<ViewerMouseButton>(['left', 'middle', 'right', 'none']);
@@ -208,10 +212,7 @@ const VALID_MOUSE_BUTTONS = new Set<ViewerMouseButton>(['left', 'middle', 'right
 function parseClientInput(tabId: number, msg: Record<string, unknown>): ViewerInputPayload | null {
   switch (msg.type) {
     case 'mouse': {
-      const action = msg.event ?? msg.action;
-      if (msg.event !== undefined && msg.action !== undefined && msg.event !== msg.action) {
-        return null;
-      }
+      const action = msg.event;
       if (action !== 'down' && action !== 'up' && action !== 'move') return null;
       if (typeof msg.x !== 'number' || !Number.isFinite(msg.x)) return null;
       if (typeof msg.y !== 'number' || !Number.isFinite(msg.y)) return null;
@@ -265,10 +266,7 @@ function parseClientInput(tabId: number, msg: Record<string, unknown>): ViewerIn
       };
     }
     case 'key': {
-      const action = msg.event ?? msg.action;
-      if (msg.event !== undefined && msg.action !== undefined && msg.event !== msg.action) {
-        return null;
-      }
+      const action = msg.event;
       if (action !== 'down' && action !== 'up') return null;
       if (typeof msg.key !== 'string' || msg.key.length === 0) return null;
       if (msg.code !== undefined && typeof msg.code !== 'string') return null;
@@ -341,7 +339,7 @@ export class ViewerStreamManager {
   private installed = false;
   private unsubscribes: Array<() => void> = [];
 
-  /** Subscribe to extension pushes and profile disconnects once. */
+  /** Subscribe to extension pushes and profile connect/disconnect events once. */
   public install(registry: ProfileRegistry = profileRegistry): void {
     if (this.installed && this.registry === registry) return;
     this.uninstall();
@@ -356,6 +354,9 @@ export class ViewerStreamManager {
       }),
       registry.onMessage(NativeMessageType.VIEWER_EVENT, (profile, payload) => {
         this.handleEvent(profile, payload as ViewerEventPayload);
+      }),
+      registry.onRegister((profile) => {
+        this.handleProfileRegister(profile);
       }),
       registry.onDeregister((profile) => {
         this.handleProfileDeregister(profile);
@@ -411,13 +412,14 @@ export class ViewerStreamManager {
       return;
     }
 
-    if (this.registry.getConnectionSerial(query.profile) === null) {
+    const serial = this.registry.getConnectionSerial(query.profile);
+    if (serial === null) {
       sendJson(socket, {
         type: 'error',
-        code: 'profile_gone',
+        code: 'no_profile',
         message: 'profile is not connected',
       });
-      closeSocketQuietly(socket, 1008, 'profile_gone');
+      closeSocketQuietly(socket, 1008, 'no_profile');
       return;
     }
 
@@ -430,8 +432,9 @@ export class ViewerStreamManager {
       maxHeight: query.maxHeight,
       quality: query.quality,
       awaitingAck: false,
+      lastSentFrameTs: null,
       pendingFrame: null,
-      hasReceivedFrame: false,
+      notPaintingSent: false,
       notPaintingTimer: null,
       closed: false,
     };
@@ -443,10 +446,13 @@ export class ViewerStreamManager {
         key,
         profile: query.profile,
         tabId: query.tabId,
+        connectionSerial: serial,
         viewerIds: new Set(),
         captureCeiling: null,
+        startInFlight: null,
         holder: null,
         lastMeta: null,
+        lastFrame: null,
       };
       this.tabGroups.set(key, group);
     }
@@ -464,16 +470,7 @@ export class ViewerStreamManager {
       this.handleClientMessage(viewer, raw);
     });
 
-    viewer.notPaintingTimer = setTimeout(() => {
-      viewer.notPaintingTimer = null;
-      if (viewer.closed || viewer.hasReceivedFrame) return;
-      sendJson(viewer.socket, {
-        type: 'error',
-        code: 'not_painting',
-        message: 'no frames received from tab within 10s',
-      });
-    }, NOT_PAINTING_TIMEOUT_MS);
-    viewer.notPaintingTimer.unref?.();
+    this.armNotPaintingTimer(viewer);
 
     const started = await this.ensureGroupCapture(group);
     if (viewer.closed) return;
@@ -511,6 +508,10 @@ export class ViewerStreamManager {
         holder: 'agent',
       });
     }
+
+    if (group.lastFrame && !viewer.awaitingAck) {
+      this.sendFrameToViewer(viewer, group.lastFrame);
+    }
   }
 
   public closeAll(): void {
@@ -542,6 +543,36 @@ export class ViewerStreamManager {
     this.tabGroups.clear();
   }
 
+  private armNotPaintingTimer(viewer: ViewerConnection): void {
+    if (viewer.notPaintingTimer) {
+      clearTimeout(viewer.notPaintingTimer);
+      viewer.notPaintingTimer = null;
+    }
+    if (viewer.closed) return;
+    viewer.notPaintingTimer = setTimeout(() => {
+      viewer.notPaintingTimer = null;
+      if (viewer.closed || viewer.notPaintingSent) return;
+      viewer.notPaintingSent = true;
+      sendJson(viewer.socket, {
+        type: 'error',
+        code: 'not_painting',
+        message: 'no frames received from tab within 10s',
+      });
+    }, NOT_PAINTING_TIMEOUT_MS);
+    viewer.notPaintingTimer.unref?.();
+  }
+
+  private sendFrameToViewer(viewer: ViewerConnection, wireFrame: ViewerFrameWire): void {
+    if (viewer.closed) return;
+    if (sendJson(viewer.socket, wireFrame as unknown as Record<string, unknown>)) {
+      viewer.awaitingAck = true;
+      viewer.lastSentFrameTs = wireFrame.ts;
+      viewer.pendingFrame = null;
+      viewer.notPaintingSent = false;
+      this.armNotPaintingTimer(viewer);
+    }
+  }
+
   private computeGroupCeiling(group: TabWatchGroup): {
     maxWidth: number;
     maxHeight: number;
@@ -569,6 +600,12 @@ export class ViewerStreamManager {
   }
 
   private async ensureGroupCapture(group: TabWatchGroup): Promise<ViewerStartResult> {
+    while (group.startInFlight) {
+      const prior = await group.startInFlight;
+      if (group.viewerIds.size === 0) return prior;
+      if (!prior.ok) break;
+    }
+
     const ceiling = this.computeGroupCeiling(group);
     const prev = group.captureCeiling;
     if (
@@ -581,55 +618,97 @@ export class ViewerStreamManager {
       return { ok: true, ...group.lastMeta };
     }
 
-    group.captureCeiling = ceiling;
-    try {
-      const reply = await this.registry.sendRequest(
-        group.profile,
-        {
-          tabId: group.tabId,
-          maxWidth: ceiling.maxWidth,
-          maxHeight: ceiling.maxHeight,
-          quality: ceiling.quality,
-        },
-        NativeMessageType.VIEWER_START,
-        VIEWER_START_TIMEOUT_MS,
-      );
-      if (reply?.status !== 'success') {
-        group.captureCeiling = prev;
-        return {
-          ok: false,
-          code: 'debugger_unavailable',
-          message: typeof reply?.error === 'string' ? reply.error : 'failed to start capture',
+    const startOp = (async (): Promise<ViewerStartResult> => {
+      group.captureCeiling = ceiling;
+      try {
+        const reply = await this.registry.sendRequest(
+          group.profile,
+          {
+            tabId: group.tabId,
+            maxWidth: ceiling.maxWidth,
+            maxHeight: ceiling.maxHeight,
+            quality: ceiling.quality,
+          },
+          NativeMessageType.VIEWER_START,
+          VIEWER_START_TIMEOUT_MS,
+        );
+        if (reply?.status !== 'success') {
+          group.captureCeiling = prev;
+          const connected = this.registry.getConnectionSerial(group.profile) !== null;
+          return {
+            ok: false,
+            code: connected ? 'debugger_unavailable' : 'profile_gone',
+            message:
+              typeof reply?.error === 'string'
+                ? reply.error
+                : connected
+                  ? 'failed to start capture'
+                  : 'profile disconnected during start',
+          };
+        }
+        const res = reply.data as ViewerStartResult;
+        if (!res || typeof res.ok !== 'boolean') {
+          group.captureCeiling = prev;
+          return {
+            ok: false,
+            code: 'debugger_unavailable',
+            message: 'extension returned malformed viewer start response',
+          };
+        }
+        if (!res.ok) {
+          group.captureCeiling = prev;
+          return res;
+        }
+        group.lastMeta = {
+          url: res.url,
+          title: res.title,
+          ...(res.width !== undefined ? { width: res.width } : {}),
+          ...(res.height !== undefined ? { height: res.height } : {}),
         };
-      }
-      const res = reply.data as ViewerStartResult;
-      if (!res || typeof res.ok !== 'boolean') {
-        group.captureCeiling = prev;
-        return {
-          ok: false,
-          code: 'debugger_unavailable',
-          message: 'extension returned malformed viewer start response',
-        };
-      }
-      if (!res.ok) {
-        group.captureCeiling = prev;
+        if (group.viewerIds.size === 0) {
+          if (this.registry.getConnectionSerial(group.profile) !== null) {
+            void this.registry
+              .sendRequest(
+                group.profile,
+                { tabId: group.tabId },
+                NativeMessageType.VIEWER_STOP,
+                VIEWER_INPUT_TIMEOUT_MS,
+              )
+              .catch(() => {});
+          }
+          return res;
+        }
+        if (group.holder && this.registry.getConnectionSerial(group.profile) !== null) {
+          void this.registry
+            .sendRequest(
+              group.profile,
+              { tabId: group.tabId, held: true },
+              NativeMessageType.VIEWER_SET_HELD,
+              VIEWER_INPUT_TIMEOUT_MS,
+            )
+            .catch(() => {});
+        }
         return res;
+      } catch {
+        group.captureCeiling = prev;
+        const connected = this.registry.getConnectionSerial(group.profile) !== null;
+        return {
+          ok: false,
+          code: connected ? 'debugger_unavailable' : 'profile_gone',
+          message: connected
+            ? 'failed to attach viewer to tab'
+            : 'profile disconnected during start',
+        };
       }
-      group.lastMeta = {
-        url: res.url,
-        title: res.title,
-        ...(res.width !== undefined ? { width: res.width } : {}),
-        ...(res.height !== undefined ? { height: res.height } : {}),
-      };
-      return res;
-    } catch {
-      group.captureCeiling = prev;
-      const connected = this.registry.getConnectionSerial(group.profile) !== null;
-      return {
-        ok: false,
-        code: connected ? 'debugger_unavailable' : 'debugger_unavailable',
-        message: connected ? 'failed to attach viewer to tab' : 'profile disconnected during start',
-      };
+    })();
+
+    group.startInFlight = startOp;
+    try {
+      return await startOp;
+    } finally {
+      if (group.startInFlight === startOp) {
+        group.startInFlight = null;
+      }
     }
   }
 
@@ -657,25 +736,20 @@ export class ViewerStreamManager {
       ts: payload.ts,
       source: payload.source,
     };
+    group.lastFrame = wireFrame;
 
     for (const viewerId of group.viewerIds) {
       const viewer = this.viewers.get(viewerId);
       if (!viewer || viewer.closed) continue;
 
-      viewer.hasReceivedFrame = true;
-      if (viewer.notPaintingTimer) {
-        clearTimeout(viewer.notPaintingTimer);
-        viewer.notPaintingTimer = null;
-      }
-
       if (!viewer.awaitingAck) {
-        if (sendJson(viewer.socket, wireFrame as unknown as Record<string, unknown>)) {
-          viewer.awaitingAck = true;
-          viewer.pendingFrame = null;
-        }
+        this.sendFrameToViewer(viewer, wireFrame);
       } else {
-        // Flow control: keep only the newest unacked frame per viewer.
+        // Flow control: keep only the newest unacked frame per viewer and reset
+        // the stall timer since the capture source is still producing frames.
         viewer.pendingFrame = wireFrame;
+        viewer.notPaintingSent = false;
+        this.armNotPaintingTimer(viewer);
       }
     }
   }
@@ -712,6 +786,20 @@ export class ViewerStreamManager {
     const group = this.tabGroups.get(groupKey(profile, payload.tabId));
     if (!group) return;
     this.closeGroupWithError(group, payload.code, payload.message);
+  }
+
+  private handleProfileRegister(profile: string): void {
+    const currentSerial = this.registry.getConnectionSerial(profile);
+    if (currentSerial === null) return;
+    const stale: TabWatchGroup[] = [];
+    for (const group of this.tabGroups.values()) {
+      if (group.profile === profile && group.connectionSerial !== currentSerial) {
+        stale.push(group);
+      }
+    }
+    for (const group of stale) {
+      this.closeGroupWithError(group, 'profile_gone', 'profile reconnected');
+    }
   }
 
   private handleProfileDeregister(profile: string): void {
@@ -897,13 +985,18 @@ export class ViewerStreamManager {
 
     switch (msg.type) {
       case 'ack': {
+        if (
+          typeof msg.ts !== 'number' ||
+          viewer.lastSentFrameTs === null ||
+          msg.ts !== viewer.lastSentFrameTs
+        ) {
+          return;
+        }
         viewer.awaitingAck = false;
         if (viewer.pendingFrame) {
           const next = viewer.pendingFrame;
           viewer.pendingFrame = null;
-          if (sendJson(viewer.socket, next as unknown as Record<string, unknown>)) {
-            viewer.awaitingAck = true;
-          }
+          this.sendFrameToViewer(viewer, next);
         }
         return;
       }
@@ -947,7 +1040,24 @@ export class ViewerStreamManager {
             NativeMessageType.VIEWER_INPUT,
             VIEWER_INPUT_TIMEOUT_MS,
           )
-          .catch(() => {});
+          .then((reply) => {
+            if (reply?.status !== 'success' && !viewer.closed) {
+              sendJson(viewer.socket, {
+                type: 'error',
+                code: 'input_failed',
+                message: 'failed to deliver input to tab',
+              });
+            }
+          })
+          .catch(() => {
+            if (!viewer.closed) {
+              sendJson(viewer.socket, {
+                type: 'error',
+                code: 'input_failed',
+                message: 'failed to deliver input to tab',
+              });
+            }
+          });
         return;
       }
       default: {

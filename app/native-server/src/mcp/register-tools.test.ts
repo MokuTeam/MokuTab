@@ -70,7 +70,7 @@ describe('register-tools profile routing', () => {
     expect(sendRequest.mock.calls.map((call) => call[0])).toEqual(['centium', 'bluBanyan']);
     expect(sendRequest.mock.calls[0]).toEqual([
       'centium',
-      { name: 'get_windows_and_tabs', args: {} },
+      { name: 'get_windows_and_tabs', args: {}, heldTabs: [], readOnly: true },
       NativeMessageType.CALL_TOOL,
       120000,
     ]);
@@ -91,13 +91,13 @@ describe('register-tools profile routing', () => {
 
     expect(sendRequest.mock.calls[0]).toEqual([
       'centium',
-      { name: 'workato_whoami', args: { tabId: 42 } },
+      { name: 'workato_whoami', args: { tabId: 42 }, heldTabs: [], readOnly: true },
       NativeMessageType.CALL_TOOL,
       120000,
     ]);
     expect(sendRequest.mock.calls[1]).toEqual([
       'centium',
-      { name: 'get_windows_and_tabs', args: {} },
+      { name: 'get_windows_and_tabs', args: {}, heldTabs: [], readOnly: true },
       NativeMessageType.CALL_TOOL,
       120000,
     ]);
@@ -237,13 +237,13 @@ describe('register-tools profile routing', () => {
 
     expect(sendRequest.mock.calls[0]).toEqual([
       'centium',
-      { name: 'workato_whoami', args: { tabId: 7 } },
+      { name: 'workato_whoami', args: { tabId: 7 }, heldTabs: [], readOnly: true },
       NativeMessageType.CALL_TOOL,
       120000,
     ]);
     expect(sendRequest.mock.calls[1]).toEqual([
       'centium',
-      { name: 'workato_ui_list_steps', args: { windowId: 3 } },
+      { name: 'workato_ui_list_steps', args: { windowId: 3 }, heldTabs: [], readOnly: true },
       NativeMessageType.CALL_TOOL,
       120000,
     ]);

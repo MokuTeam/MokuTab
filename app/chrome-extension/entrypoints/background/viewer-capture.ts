@@ -1,10 +1,12 @@
-import type {
-  ViewerEventPayload,
-  ViewerFramePayload,
-  ViewerInputPayload,
-  ViewerMetaPayload,
-  ViewerStartPayload,
-  ViewerStartResult,
+import {
+  NativeMessageType,
+  type ViewerEventPayload,
+  type ViewerFramePayload,
+  type ViewerInputPayload,
+  type ViewerMetaPayload,
+  type ViewerMouseButton,
+  type ViewerStartPayload,
+  type ViewerStartResult,
 } from '@mokuhub/mokutab-shared';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
 import { clearHeldTabs, markTabHeld } from './held-tabs';
@@ -13,8 +15,43 @@ const VIEWER_CDP_OWNER = 'viewer';
 const MIN_SCREENCAST_ACK_INTERVAL_MS = 100; // 10 fps cap
 const SCREENSHOT_POLL_DEFAULT_MS = 500; // 2 fps when watching
 const SCREENSHOT_POLL_HELD_MS = 200; // 5 fps while held by a person
+export const HIDDEN_GRACE_MS = 1000;
+export const SCREENCAST_STALL_PROBE_MS = 1500;
+export const MAX_VIEWER_BUFFERED_BYTES = 4 * 1024 * 1024;
 const DEFAULT_VIEWPORT_WIDTH = 1280;
 const DEFAULT_VIEWPORT_HEIGHT = 800;
+
+export interface ViewerPushSocket {
+  readyState: number;
+  bufferedAmount?: number;
+  send(data: string): void;
+}
+
+/**
+ * Send a viewer push message over the extension WebSocket, dropping frames when
+ * the send buffer exceeds MAX_VIEWER_BUFFERED_BYTES so metadata/control never
+ * stall behind backlogged frames.
+ */
+export function pushViewerMessage(
+  socket: ViewerPushSocket | null | undefined,
+  type: NativeMessageType,
+  payload: unknown,
+): boolean {
+  if (!socket || socket.readyState !== 1) return false;
+  if (
+    type === NativeMessageType.VIEWER_FRAME &&
+    typeof socket.bufferedAmount === 'number' &&
+    socket.bufferedAmount > MAX_VIEWER_BUFFERED_BYTES
+  ) {
+    return false;
+  }
+  try {
+    socket.send(JSON.stringify({ type, payload }));
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export interface ViewerCaptureCallbacks {
   onFrame: (frame: ViewerFramePayload) => void;
@@ -30,15 +67,19 @@ interface TabCaptureEntry {
   quality: number;
   mode: 'screencast' | 'screenshot';
   held: boolean;
+  pressedButtons: number;
   deviceScale: number;
   lastUrl: string;
   lastTitle: string;
   lastWidth?: number;
   lastHeight?: number;
   lastScreencastAckAt: number | null;
+  pendingAckSessionIds: number[];
   ackTimer: ReturnType<typeof setTimeout> | null;
   pollTimer: ReturnType<typeof setTimeout> | null;
   pollInFlight: boolean;
+  hiddenSince: number | null;
+  stallTimer: ReturnType<typeof setTimeout> | null;
   stopped: boolean;
 }
 
@@ -95,15 +136,30 @@ function fitDimensions(
   viewportHeight: number,
   maxWidth: number,
   maxHeight: number,
+  deviceScale = 1,
 ): { width: number; height: number; scale: number } {
   const vw = Math.max(1, viewportWidth);
   const vh = Math.max(1, viewportHeight);
-  const scale = Math.min(1, maxWidth / vw, maxHeight / vh);
+  const dpr = deviceScale > 0 ? deviceScale : 1;
+  const scale = Math.min(1, maxWidth / (vw * dpr), maxHeight / (vh * dpr));
   return {
-    width: Math.max(1, Math.round(vw * scale)),
-    height: Math.max(1, Math.round(vh * scale)),
+    width: Math.max(1, Math.round(vw * dpr * scale)),
+    height: Math.max(1, Math.round(vh * dpr * scale)),
     scale,
   };
+}
+
+function mouseButtonBit(button: ViewerMouseButton): number {
+  switch (button) {
+    case 'left':
+      return 1;
+    case 'right':
+      return 2;
+    case 'middle':
+      return 4;
+    default:
+      return 0;
+  }
 }
 
 /**
@@ -113,6 +169,9 @@ function fitDimensions(
  */
 export class ViewerCaptureManager {
   private captures = new Map<number, TabCaptureEntry>();
+  private tabOps = new Map<number, Promise<unknown>>();
+  private startingTabs = new Set<number>();
+  private pendingHeld = new Map<number, boolean>();
   private listenersInstalled = false;
 
   constructor(private readonly callbacks: ViewerCaptureCallbacks) {}
@@ -149,8 +208,29 @@ export class ViewerCaptureManager {
     return this.captures.has(tabId);
   }
 
-  async start(payload: ViewerStartPayload): Promise<ViewerStartResult> {
+  private serialize<T>(tabId: number, op: () => Promise<T>): Promise<T> {
+    const previous = this.tabOps.get(tabId) ?? Promise.resolve();
+    const run = previous.catch(() => undefined).then(op);
+    const tail = run.catch(() => undefined);
+    this.tabOps.set(tabId, tail);
+    void tail.then(() => {
+      if (this.tabOps.get(tabId) === tail) {
+        this.tabOps.delete(tabId);
+      }
+    });
+    return run;
+  }
+
+  start(payload: ViewerStartPayload): Promise<ViewerStartResult> {
     this.installListeners();
+    const { tabId } = payload;
+    this.startingTabs.add(tabId);
+    return this.serialize(tabId, () => this.startSerialized(payload)).finally(() => {
+      this.startingTabs.delete(tabId);
+    });
+  }
+
+  private async startSerialized(payload: ViewerStartPayload): Promise<ViewerStartResult> {
     const { tabId, maxWidth, maxHeight, quality } = payload;
 
     const existing = this.captures.get(tabId);
@@ -173,6 +253,10 @@ export class ViewerCaptureManager {
           })
           .catch(() => {});
       }
+      if (this.pendingHeld.get(tabId) === true) {
+        this.pendingHeld.delete(tabId);
+        await this.applyHeldToEntry(existing, true);
+      }
       return {
         ok: true,
         url: existing.lastUrl,
@@ -187,12 +271,16 @@ export class ViewerCaptureManager {
       tab = await chrome.tabs.get(tabId);
       if (!tab) throw new Error('missing');
     } catch {
-      return { ok: false, code: 'tab_closed', message: 'tab not found' };
+      this.pendingHeld.delete(tabId);
+      markTabHeld(tabId, false);
+      return { ok: false, code: 'no_tab', message: 'tab not found' };
     }
 
     try {
       await cdpSessionManager.attach(tabId, VIEWER_CDP_OWNER);
     } catch {
+      this.pendingHeld.delete(tabId);
+      markTabHeld(tabId, false);
       return {
         ok: false,
         code: 'debugger_unavailable',
@@ -208,13 +296,17 @@ export class ViewerCaptureManager {
       quality,
       mode: 'screencast',
       held: false,
+      pressedButtons: 0,
       deviceScale: 1,
       lastUrl: tab.url || tab.pendingUrl || '',
       lastTitle: tab.title || '',
       lastScreencastAckAt: null,
+      pendingAckSessionIds: [],
       ackTimer: null,
       pollTimer: null,
       pollInFlight: false,
+      hiddenSince: null,
+      stallTimer: null,
       stopped: false,
     };
     this.captures.set(tabId, entry);
@@ -239,8 +331,16 @@ export class ViewerCaptureManager {
         return { ok: false, code: 'tab_closed', message: 'tab closed during startup' };
       }
 
+      if (this.pendingHeld.get(tabId) === true) {
+        this.pendingHeld.delete(tabId);
+        await this.applyHeldToEntry(entry, true);
+      }
+
       if (entry.mode === 'screenshot') {
+        entry.hiddenSince = Date.now();
         this.startScreenshotLoop(entry, true);
+      } else {
+        this.armStallTimer(entry);
       }
 
       return {
@@ -249,6 +349,7 @@ export class ViewerCaptureManager {
         title: entry.lastTitle,
       };
     } catch {
+      this.pendingHeld.delete(tabId);
       await this.stopInternal(tabId, { detachCdp: true });
       return {
         ok: false,
@@ -258,26 +359,53 @@ export class ViewerCaptureManager {
     }
   }
 
-  async stop(tabId: number): Promise<void> {
-    await this.stopInternal(tabId, { detachCdp: true });
+  stop(tabId: number): Promise<void> {
+    // Clear the held mark eagerly so a stop during startup or failure never sticks.
+    this.pendingHeld.delete(tabId);
+    markTabHeld(tabId, false);
+    return this.serialize(tabId, () => this.stopInternal(tabId, { detachCdp: true }));
   }
 
   async stopAll(): Promise<void> {
-    const tabIds = [...this.captures.keys()];
-    for (const tabId of tabIds) {
-      await this.stopInternal(tabId, { detachCdp: true });
-    }
+    this.pendingHeld.clear();
+    clearHeldTabs();
+    const tabIds = new Set([...this.captures.keys(), ...this.tabOps.keys()]);
+    await Promise.all([...tabIds].map((id) => this.stop(id)));
     clearHeldTabs();
   }
 
   async setHeld(tabId: number, held: boolean): Promise<void> {
-    markTabHeld(tabId, held);
+    if (!held) {
+      this.pendingHeld.delete(tabId);
+      markTabHeld(tabId, false);
+      const entry = this.captures.get(tabId);
+      if (entry && !entry.stopped) {
+        await this.applyHeldToEntry(entry, false);
+      }
+      return;
+    }
+
     const entry = this.captures.get(tabId);
-    if (!entry || entry.stopped) return;
+    if (entry && !entry.stopped) {
+      await this.applyHeldToEntry(entry, true);
+      return;
+    }
+
+    // Defer focus emulation if start() is currently in flight; ignore unknown tabs
+    // so heldTabs state cannot stick with no capture.
+    if (this.startingTabs.has(tabId)) {
+      this.pendingHeld.set(tabId, true);
+      markTabHeld(tabId, true);
+    }
+  }
+
+  private async applyHeldToEntry(entry: TabCaptureEntry, held: boolean): Promise<void> {
+    markTabHeld(entry.tabId, held);
     const wasHeld = entry.held;
     entry.held = held;
+    if (!held) entry.pressedButtons = 0;
     await cdpSessionManager
-      .sendCommand(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: held })
+      .sendCommand(entry.tabId, 'Emulation.setFocusEmulationEnabled', { enabled: held })
       .catch(() => {});
     if (entry.mode === 'screenshot' && held && !wasHeld && !entry.pollInFlight) {
       this.startScreenshotLoop(entry, true);
@@ -299,6 +427,12 @@ export class ViewerCaptureManager {
               ? 'mouseReleased'
               : 'mouseMoved';
         const button = payload.button ?? (payload.action === 'move' ? 'none' : 'left');
+        const bit = mouseButtonBit(button);
+        if (payload.action === 'down') {
+          entry.pressedButtons |= bit;
+        } else if (payload.action === 'up') {
+          entry.pressedButtons &= ~bit;
+        }
         const clickCount =
           typeof payload.click_count === 'number'
             ? payload.click_count
@@ -310,6 +444,7 @@ export class ViewerCaptureManager {
           x: payload.x,
           y: payload.y,
           button,
+          buttons: entry.pressedButtons,
           clickCount,
           modifiers: (payload.modifiers ?? 0) & 15,
         });
@@ -375,14 +510,17 @@ export class ViewerCaptureManager {
   }
 
   private async stopInternal(tabId: number, options: { detachCdp: boolean }): Promise<void> {
+    this.pendingHeld.delete(tabId);
+    markTabHeld(tabId, false);
     const entry = this.captures.get(tabId);
     if (!entry) return;
     entry.stopped = true;
     this.captures.delete(tabId);
     this.clearTimers(entry);
+    entry.pendingAckSessionIds = [];
     const wasHeld = entry.held;
     entry.held = false;
-    markTabHeld(tabId, false);
+    entry.pressedButtons = 0;
 
     if (options.detachCdp) {
       if (wasHeld) {
@@ -400,7 +538,33 @@ export class ViewerCaptureManager {
       clearTimeout(entry.ackTimer);
       entry.ackTimer = null;
     }
+    this.clearStallTimer(entry);
     this.stopScreenshotLoop(entry);
+  }
+
+  private clearStallTimer(entry: TabCaptureEntry): void {
+    if (entry.stallTimer !== null) {
+      clearTimeout(entry.stallTimer);
+      entry.stallTimer = null;
+    }
+  }
+
+  private armStallTimer(entry: TabCaptureEntry): void {
+    this.clearStallTimer(entry);
+    if (entry.stopped || entry.mode !== 'screencast') return;
+    entry.stallTimer = setTimeout(() => {
+      entry.stallTimer = null;
+      if (entry.stopped || entry.mode !== 'screencast') return;
+      void this.probeInitialState(entry.tabId, true).then((state) => {
+        if (entry.stopped || entry.mode !== 'screencast') return;
+        entry.deviceScale = state.dpr;
+        if (!state.visible) {
+          this.switchToScreenshot(entry);
+        } else {
+          this.armStallTimer(entry);
+        }
+      });
+    }, SCREENCAST_STALL_PROBE_MS);
   }
 
   private stopScreenshotLoop(entry: TabCaptureEntry): void {
@@ -411,13 +575,19 @@ export class ViewerCaptureManager {
   }
 
   private switchToScreencast(entry: TabCaptureEntry): void {
-    if (entry.stopped || entry.mode === 'screencast') return;
+    if (entry.stopped) return;
+    entry.hiddenSince = null;
+    if (entry.mode === 'screencast') return;
     entry.mode = 'screencast';
     this.stopScreenshotLoop(entry);
+    this.armStallTimer(entry);
   }
 
   private switchToScreenshot(entry: TabCaptureEntry): void {
-    if (entry.stopped || entry.mode === 'screenshot') return;
+    if (entry.stopped) return;
+    entry.hiddenSince = Date.now();
+    this.clearStallTimer(entry);
+    if (entry.mode === 'screenshot') return;
     entry.mode = 'screenshot';
     this.startScreenshotLoop(entry, true);
   }
@@ -454,7 +624,7 @@ export class ViewerCaptureManager {
           : DEFAULT_VIEWPORT_HEIGHT;
       const pageScaleFactor = typeof vp?.scale === 'number' && vp.scale > 0 ? vp.scale : 1;
 
-      const fitted = fitDimensions(vw, vh, entry.maxWidth, entry.maxHeight);
+      const fitted = fitDimensions(vw, vh, entry.maxWidth, entry.maxHeight, entry.deviceScale);
       const shot = await cdpSessionManager.sendCommand(entry.tabId, 'Page.captureScreenshot', {
         format: 'jpeg',
         quality: entry.quality,
@@ -504,33 +674,36 @@ export class ViewerCaptureManager {
     }
   }
 
+  private flushScreencastAcks(entry: TabCaptureEntry): void {
+    const sessionIds = entry.pendingAckSessionIds.splice(0, entry.pendingAckSessionIds.length);
+    if (entry.stopped || sessionIds.length === 0) return;
+    entry.lastScreencastAckAt = Date.now();
+    for (const sessionId of sessionIds) {
+      cdpSessionManager
+        .sendCommand(entry.tabId, 'Page.screencastFrameAck', { sessionId })
+        .catch(() => {});
+    }
+  }
+
   private scheduleScreencastAck(entry: TabCaptureEntry, sessionId: number): void {
+    entry.pendingAckSessionIds.push(sessionId);
     const now = Date.now();
     const waitMs =
       entry.lastScreencastAckAt === null
         ? 0
         : Math.max(0, MIN_SCREENCAST_ACK_INTERVAL_MS - (now - entry.lastScreencastAckAt));
 
-    const sendAck = () => {
-      if (entry.stopped) return;
-      entry.lastScreencastAckAt = Date.now();
-      cdpSessionManager
-        .sendCommand(entry.tabId, 'Page.screencastFrameAck', { sessionId })
-        .catch(() => {});
-    };
-
-    if (waitMs === 0) {
-      sendAck();
+    if (waitMs === 0 && entry.ackTimer === null) {
+      this.flushScreencastAcks(entry);
       return;
     }
 
-    if (entry.ackTimer !== null) {
-      clearTimeout(entry.ackTimer);
+    if (entry.ackTimer === null) {
+      entry.ackTimer = setTimeout(() => {
+        entry.ackTimer = null;
+        this.flushScreencastAcks(entry);
+      }, waitMs);
     }
-    entry.ackTimer = setTimeout(() => {
-      entry.ackTimer = null;
-      sendAck();
-    }, waitMs);
   }
 
   private onDebuggerEvent = (
@@ -557,7 +730,17 @@ export class ViewerCaptureManager {
       if (typeof sessionId === 'number') {
         this.scheduleScreencastAck(entry, sessionId);
       }
+      // Ignore a trailing screencast frame immediately after becoming hidden so
+      // it does not bounce the capture back out of screenshot polling.
+      if (
+        entry.mode === 'screenshot' &&
+        entry.hiddenSince !== null &&
+        Date.now() - entry.hiddenSince < HIDDEN_GRACE_MS
+      ) {
+        return;
+      }
       this.switchToScreencast(entry);
+      this.armStallTimer(entry);
 
       const data = params?.data;
       if (typeof data !== 'string' || data.length === 0) return;
@@ -583,6 +766,7 @@ export class ViewerCaptureManager {
         viewportHeight,
         entry.maxWidth,
         entry.maxHeight,
+        entry.deviceScale,
       );
       const width = parsed?.width ?? fallback.width;
       const height = parsed?.height ?? fallback.height;

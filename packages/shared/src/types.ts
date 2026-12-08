@@ -249,7 +249,11 @@ export interface ViewerStartPayload {
 
 export type ViewerStartResult =
   | { ok: true; url: string; title: string; width?: number; height?: number }
-  | { ok: false; code: 'tab_closed' | 'debugger_unavailable'; message: string };
+  | {
+      ok: false;
+      code: 'no_tab' | 'tab_closed' | 'debugger_unavailable' | 'profile_gone';
+      message: string;
+    };
 
 export interface ViewerStopPayload {
   tabId: number;

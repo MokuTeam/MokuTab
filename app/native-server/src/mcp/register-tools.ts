@@ -24,7 +24,7 @@ import {
   moduleOffMessage,
 } from '@mokuhub/mokutab-shared';
 import { INSTALLED_MODULES } from '../modules';
-import { isReadOnlyTool, listedToolSchemas, withAliasToolSchemas } from './catalogue';
+import { isAllowedOnHeldTab, listedToolSchemas, withAliasToolSchemas } from './catalogue';
 import type {
   BridgeModule,
   ExtensionRequest,
@@ -129,7 +129,7 @@ function fnDeps(): FnDeps {
           if (
             type === NativeMessageType.CALL_TOOL &&
             typeof p?.name === 'string' &&
-            !isReadOnlyTool(p.name, INSTALLED_MODULES) &&
+            !isAllowedOnHeldTab(p.name, p.args, INSTALLED_MODULES) &&
             typeof p?.args?.tabId === 'number' &&
             viewerStreamManager.isHeld(target, p.args.tabId)
           ) {
@@ -408,13 +408,12 @@ function outgoing(
   modules: readonly BridgeModule[] = INSTALLED_MODULES,
 ): any {
   if (messageType !== NativeMessageType.CALL_TOOL) return payload;
-  let next = withLeasedTabs(payload, profile);
-  const heldTabs = viewerStreamManager.heldTabIdsIn(profile);
-  if (heldTabs.length > 0 && next && typeof next.name === 'string') {
-    next = {
+  const next = withLeasedTabs(payload, profile);
+  if (next && typeof next.name === 'string') {
+    return {
       ...next,
-      heldTabs,
-      readOnly: isReadOnlyTool(next.name, modules),
+      heldTabs: viewerStreamManager.heldTabIdsIn(profile),
+      readOnly: isAllowedOnHeldTab(next.name, next.args, modules),
     };
   }
   return next;
@@ -972,7 +971,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       const targetProfile = routingProfile ?? profileRegistry.getActiveProfile();
       if (
         targetProfile &&
-        !isReadOnlyTool(toolName, installed) &&
+        !isAllowedOnHeldTab(toolName, nestedArgs, installed) &&
         typeof nestedArgs?.tabId === 'number' &&
         viewerStreamManager.isHeld(targetProfile, nestedArgs.tabId)
       ) {
@@ -1292,8 +1291,8 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       const closeRefusal = leasedTabCloseGuard(name, routed.args || {}, routingProfile);
       if (closeRefusal) return routeError(closeRefusal);
       let effectiveArgs: any = withSessionTarget(name, routed.args || {}, routingProfile);
-      const readOnly = isReadOnlyTool(name, installed);
-      if (!readOnly && effectiveProfile) {
+      const allowedOnHeld = isAllowedOnHeldTab(name, effectiveArgs, installed);
+      if (!allowedOnHeld && effectiveProfile) {
         const directTabId = typeof effectiveArgs?.tabId === 'number' ? effectiveArgs.tabId : null;
         if (directTabId !== null && viewerStreamManager.isHeld(effectiveProfile, directTabId)) {
           return heldByPersonResult();

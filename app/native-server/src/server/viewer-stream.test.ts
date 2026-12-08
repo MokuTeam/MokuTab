@@ -27,16 +27,18 @@ import {
 } from './viewer-stream';
 import { createToolRouter } from '../mcp/register-tools';
 import { bridgeLeases, bridgeTrackedTabs } from '../mcp/tab-leases';
-import { resetBridgeTabHygiene } from '../mcp/tab-hygiene';
+import { resetBridgeTabHygiene, safeAutoCloseTab } from '../mcp/tab-hygiene';
 import { watchManager } from '../mcp/watch-instance';
-import { FnRegistry } from '../mcp/fn-registry';
-import { FnRunsLog } from '../mcp/fn-runs-log';
-import { handleFnToolCall, resetFnRuntime } from '../mcp/browser-functions';
+import { resetFnRuntime } from '../mcp/browser-functions';
 import type { ViewerWebSocket } from './viewer-stream';
 
 class FakeProfileSocket extends EventEmitter {
   public sent: any[] = [];
-  public onViewerStart?: (payload: any) => any;
+  public onViewerStart?: (payload: any, reply: (data: any) => void) => void;
+  public onViewerInput?: (
+    payload: any,
+  ) => { status: 'success'; data: any } | { status: 'error'; error: string };
+  public nextOpenTabId = 101;
   public closed = false;
 
   send(raw: string): void {
@@ -55,10 +57,19 @@ class FakeProfileSocket extends EventEmitter {
     };
 
     if (msg.type === NativeMessageType.VIEWER_START) {
-      const data = this.onViewerStart
-        ? this.onViewerStart(msg.payload)
-        : { ok: true, url: 'https://example.com/', title: 'Example' };
-      reply({ status: 'success', data });
+      if (this.onViewerStart) {
+        this.onViewerStart(msg.payload, (data) => reply({ status: 'success', data }));
+        return;
+      }
+      reply({
+        status: 'success',
+        data: { ok: true, url: 'https://example.com/', title: 'Example' },
+      });
+      return;
+    }
+
+    if (msg.type === NativeMessageType.VIEWER_INPUT && this.onViewerInput) {
+      reply(this.onViewerInput(msg.payload));
       return;
     }
 
@@ -68,6 +79,43 @@ class FakeProfileSocket extends EventEmitter {
       msg.type === NativeMessageType.VIEWER_INPUT
     ) {
       reply({ status: 'success', data: { ok: true } });
+      return;
+    }
+
+    if (msg.type === NativeMessageType.AGENT_TAB_OPEN) {
+      reply({ status: 'success', data: { tabId: this.nextOpenTabId, windowId: 7 } });
+      return;
+    }
+
+    if (msg.type === NativeMessageType.AGENT_TAB_INFO) {
+      reply({
+        status: 'success',
+        data: {
+          exists: true,
+          tabId: msg.payload?.tabId ?? 101,
+          url: 'https://example.com/',
+          status: 'complete',
+          title: 'Example',
+        },
+      });
+      return;
+    }
+
+    if (msg.type === NativeMessageType.AGENT_TAB_NAVIGATE) {
+      reply({
+        status: 'success',
+        data: {
+          exists: true,
+          tabId: msg.payload?.tabId ?? 101,
+          url: msg.payload?.url ?? 'https://example.com/',
+          status: 'complete',
+        },
+      });
+      return;
+    }
+
+    if (msg.type === NativeMessageType.AGENT_TAB_CLOSE) {
+      reply({ status: 'success', data: { closed: true, gone: true } });
       return;
     }
 
@@ -296,6 +344,8 @@ describe('Viewer API phase 2 (WS /view/stream, input, takeover)', () => {
   let prevDataDir: string | undefined;
   let prevChromePort: string | undefined;
   let prevMcpPort: string | undefined;
+  let prevFnDir: string | undefined;
+  let prevFnStateDir: string | undefined;
   let srv: ServerClass;
   let activeToken: string;
   let initSpy: ReturnType<typeof jest.spyOn>;
@@ -334,8 +384,12 @@ describe('Viewer API phase 2 (WS /view/stream, input, takeover)', () => {
     prevDataDir = process.env.MOKUTAB_DATA_DIR;
     prevChromePort = process.env.CHROME_MCP_PORT;
     prevMcpPort = process.env.MCP_HTTP_PORT;
+    prevFnDir = process.env.MOKUTAB_FN_DIR;
+    prevFnStateDir = process.env.MOKUTAB_FN_STATE_DIR;
     tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mokutab-viewer-stream-'));
     process.env.MOKUTAB_DATA_DIR = tmpDataDir;
+    process.env.MOKUTAB_FN_DIR = path.join(tmpDataDir, 'fns');
+    process.env.MOKUTAB_FN_STATE_DIR = path.join(tmpDataDir, 'fn-runs');
     initSpy = jest.spyOn(watchManager, 'init').mockImplementation(() => undefined);
     flushSpy = jest.spyOn(watchManager, 'flush').mockImplementation(() => undefined);
 
@@ -354,6 +408,10 @@ describe('Viewer API phase 2 (WS /view/stream, input, takeover)', () => {
     else process.env.CHROME_MCP_PORT = prevChromePort;
     if (prevMcpPort === undefined) delete process.env.MCP_HTTP_PORT;
     else process.env.MCP_HTTP_PORT = prevMcpPort;
+    if (prevFnDir === undefined) delete process.env.MOKUTAB_FN_DIR;
+    else process.env.MOKUTAB_FN_DIR = prevFnDir;
+    if (prevFnStateDir === undefined) delete process.env.MOKUTAB_FN_STATE_DIR;
+    else process.env.MOKUTAB_FN_STATE_DIR = prevFnStateDir;
     fs.rmSync(tmpDataDir, { recursive: true, force: true });
   });
 
@@ -439,13 +497,26 @@ describe('Viewer API phase 2 (WS /view/stream, input, takeover)', () => {
     const f1 = await viewer.nextMessage();
     expect(f1).toMatchObject({ type: 'frame', data: 'frame-1', ts: 1, source: 'screencast' });
 
-    // Unacked: frame 2 is overwritten by frame 3 rather than queued.
+    // Unacked: ack with wrong ts is ignored; frame 2 is overwritten by frame 3 rather than queued.
     ext.pushMessage(NativeMessageType.VIEWER_FRAME, frame(2, 'screencast'));
     ext.pushMessage(NativeMessageType.VIEWER_FRAME, frame(3, 'screenshot'));
+    viewer.sendJson({ type: 'ack', ts: 999 });
+    await new Promise((r) => setTimeout(r, 15));
     viewer.sendJson({ type: 'ack', ts: 1 });
 
     const f3 = await viewer.nextMessage();
     expect(f3).toMatchObject({ type: 'frame', data: 'frame-3', ts: 3, source: 'screenshot' });
+
+    // Late joiner on a static tab receives cached latest frame (frame 3) immediately.
+    const lateViewer = await connectViewer('profile=work&tab_id=101');
+    expect(await lateViewer.nextMessage()).toMatchObject({ type: 'meta' });
+    expect(await lateViewer.nextMessage()).toEqual({ type: 'control', holder: 'agent' });
+    expect(await lateViewer.nextMessage()).toMatchObject({
+      type: 'frame',
+      data: 'frame-3',
+      ts: 3,
+      source: 'screenshot',
+    });
 
     ext.pushMessage(NativeMessageType.VIEWER_META, {
       tabId: 101,
@@ -496,13 +567,25 @@ describe('Viewer API phase 2 (WS /view/stream, input, takeover)', () => {
     v2.sendJson({ type: 'text', text: '2fa-secret-999' });
     expect(await v2.nextMessage()).toMatchObject({ type: 'error', code: 'not_holder' });
 
-    // v1 can send input; nothing sensitive is logged or echoed.
+    // v1 can send input (rejects legacy "action" alias on wire); failed input sends input_failed without echo.
+    v1.sendJson({ type: 'mouse', action: 'down', x: 10, y: 20 });
+    expect(await v1.nextMessage()).toMatchObject({ type: 'error', code: 'invalid_input' });
+
     v1.sendJson({ type: 'text', text: '2fa-secret-999' });
     v1.sendJson({ type: 'bad_kind', text: 'do-not-echo-secret' });
     expect(await v1.nextMessage()).toMatchObject({ type: 'error', code: 'bad_message' });
+    ext.onViewerInput = () => ({ status: 'error', error: 'tab crashed' });
+    v1.sendJson({ type: 'text', text: 'secret-otp-42' });
+    expect(await v1.nextMessage()).toEqual({
+      type: 'error',
+      code: 'input_failed',
+      message: 'failed to deliver input to tab',
+    });
+    ext.onViewerInput = undefined;
     const allLogs = [...logSpy.mock.calls.flat(), ...errSpy.mock.calls.flat()].join('\n');
     expect(allLogs).not.toContain('2fa-secret-999');
     expect(allLogs).not.toContain('do-not-echo-secret');
+    expect(allLogs).not.toContain('secret-otp-42');
 
     // Lease a tab so GET /view/tabs lists tab 101 (also fills the 2s cache before take).
     const router = createToolRouter({ sessionProfile: 'work' });
@@ -624,69 +707,116 @@ describe('Viewer API phase 2 (WS /view/stream, input, takeover)', () => {
       ext.sent.slice(sentBefore).filter((m) => m.type === NativeMessageType.CALL_TOOL),
     ).toEqual([]);
 
-    // 5. Read-only tool keeps working on the held tab (via lease or unleased held tabId).
-    const readRes = await router.handleToolCall('chrome_read_page', { lease: 'L1' });
-    expect(readRes.isError).not.toBe(true);
+    // 5. Observe-only & read-only tools keep working on the held tab, while mutating variants stay refused.
+    // Hold tab 103 (no foreign lease) so explicit tabId observe calls do not hit foreign-lease guards.
+    const vObs = await connectViewer('profile=work&tab_id=103');
+    await vObs.nextMessage();
+    await vObs.nextMessage();
+    vObs.sendJson({ type: 'take' });
+    await vObs.nextMessage();
+
+    const observeCases: Array<[string, Record<string, unknown>]> = [
+      ['chrome_read_page', { lease: 'L1' }],
+      ['chrome_screenshot', { tabId: 103 }],
+      ['chrome_console', { tabId: 103 }],
+      ['chrome_get_web_content', { tabId: 103 }],
+      ['chrome_owner_tabs', { action: 'list' }],
+      ['chrome_gif_recorder', { action: 'status' }],
+    ];
+    for (const [toolName, toolArgs] of observeCases) {
+      const okRes = await router.handleToolCall(toolName, toolArgs);
+      expect(okRes.isError).not.toBe(true);
+    }
+
+    const mutatingObserveVariants: Array<[string, Record<string, unknown>]> = [
+      ['chrome_screenshot', { tabId: 103, fullPage: true }],
+      ['chrome_screenshot', { tabId: 103, selector: '#main' }],
+      ['chrome_console', { tabId: 103, clear: true }],
+      ['chrome_console', { tabId: 103, clearAfterRead: true }],
+      ['chrome_network_capture', { action: 'stop', tabId: 103 }],
+      ['chrome_gif_recorder', { action: 'start', tabId: 103 }],
+    ];
+    for (const [toolName, toolArgs] of mutatingObserveVariants) {
+      const blockedRes = await router.handleToolCall(toolName, toolArgs);
+      expect(blockedRes.isError).toBe(true);
+      expect(JSON.parse((blockedRes.content[0] as any).text)).toMatchObject({
+        error: { code: 'held_by_person' },
+      });
+    }
+    vObs.close();
+
+    // 5b. Tab hygiene & chrome_session_tabs close keep a held tab open.
+    const vHyg = await connectViewer('profile=work&tab_id=104');
+    await vHyg.nextMessage();
+    await vHyg.nextMessage();
+    vHyg.sendJson({ type: 'take' });
+    await vHyg.nextMessage();
+    const hygieneOutcome = await safeAutoCloseTab('work', 104, { kind: 'tracked', lastUsed: 0 });
+    expect(hygieneOutcome).toBe('retry');
+    vHyg.close();
+
+    const ownRouter = createToolRouter({ sessionProfile: 'work' });
+    ext.nextOpenTabId = 102;
+    const vOwn = await connectViewer('profile=work&tab_id=102');
+    await vOwn.nextMessage();
+    await vOwn.nextMessage();
+    const ownLease = JSON.parse(
+      (
+        (await ownRouter.handleToolCall('chrome_lease_tab', { adopt_tab_id: 102 }))
+          .content[0] as any
+      ).text,
+    );
+    expect(ownLease.tabId).toBe(102);
+    vOwn.sendJson({ type: 'take' });
+    await vOwn.nextMessage();
+    const sessionCloseRes = await ownRouter.handleToolCall('chrome_session_tabs', {
+      action: 'close',
+    });
+    expect(sessionCloseRes.isError).not.toBe(true);
     expect(
       ext.sent.some(
-        (m) => m.type === NativeMessageType.CALL_TOOL && m.payload.name === 'chrome_read_page',
+        (m) => m.type === NativeMessageType.AGENT_TAB_CLOSE && m.payload?.tabId === 102,
       ),
-    ).toBe(true);
+    ).toBe(false);
+    vOwn.close();
+    ownRouter.close();
 
-    // 6. Browser function (chrome_fn_run) hitting a held tab is refused with held_by_person.
-    const fnDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mokutab-fn-held-'));
+    // 6. Real chrome_fn_run through fnDeps().driverFor wrapper (no fake driver bypass):
+    //    refused with held_by_person, and a commit step leaves status as 'failed' (not 'unknown').
+    ext.nextOpenTabId = 101;
     try {
-      const fnRes = await handleFnToolCall(
-        'chrome_fn_run',
-        {
-          definition: {
-            name: 'viewer.held.test',
-            description: 'Verify held tab refusal',
-            kind: 'read',
-            params: { type: 'object', properties: {} },
-            target: { url: 'https://example.com/' },
-            steps: [{ id: 's1', type: 'js', code: 'return 1;' }],
-          },
+      const readFnRes = await router.handleToolCall('chrome_fn_run', {
+        definition: {
+          name: 'viewer.real.driver.read',
+          description: 'Verify real driverFor held tab refusal',
+          kind: 'read',
+          params: { type: 'object', properties: {} },
+          target: { url: 'https://example.com/' },
+          steps: [{ id: 's1', type: 'js', code: 'return 1;' }],
         },
-        { callProfile: 'work', sessionProfile: 'work', sessionLocked: true },
-        {
-          registry: new FnRegistry(path.join(fnDir, 'fns')),
-          log: new FnRunsLog(path.join(fnDir, 'runs.jsonl')),
-          connectedProfiles: () => ['work'],
-          activeProfile: () => 'work',
-          now: () => Date.now(),
-          isTabHeld: (p, id) => viewerStreamManager.isHeld(p, id),
-          driverFor: () => ({
-            openTab: async () => ({ tabId: 101, windowId: 7 }),
-            closeTab: async () => false,
-            tabInfo: async () => ({
-              exists: true,
-              tabId: 101,
-              url: 'https://example.com/',
-              status: 'complete',
-            }),
-            navigate: async () => ({ exists: true, tabId: 101 }),
-            callTool: async () => ({
-              content: [
-                {
-                  type: 'text',
-                  text: JSON.stringify({
-                    error: {
-                      code: 'held_by_person',
-                      message: 'a person has control of this tab; retry later',
-                    },
-                  }),
-                },
-              ],
-              isError: true,
-            }),
-            sleep: async () => undefined,
-            now: () => Date.now(),
-          }),
+      });
+      expect(readFnRes.isError).toBe(true);
+      expect(JSON.parse((readFnRes.content[0] as any).text)).toMatchObject({
+        status: 'failed',
+        error: {
+          code: 'held_by_person',
+          message: 'a person has control of this tab; retry later',
         },
-      );
-      expect(fnRes.isError).toBe(true);
-      expect(JSON.parse((fnRes.content[0] as any).text)).toMatchObject({
+      });
+
+      const commitFnRes = await router.handleToolCall('chrome_fn_run', {
+        confirm: true,
+        definition: {
+          name: 'viewer.real.driver.commit',
+          description: 'Verify refused commit step stays failed, not unknown',
+          kind: 'write',
+          params: { type: 'object', properties: {} },
+          target: { url: 'https://example.com/', host: 'example.com' },
+          steps: [{ id: 'c1', type: 'js', commit: true, code: 'return 1;' }],
+        },
+      });
+      expect(commitFnRes.isError).toBe(true);
+      expect(JSON.parse((commitFnRes.content[0] as any).text)).toMatchObject({
         status: 'failed',
         error: {
           code: 'held_by_person',
@@ -695,14 +825,67 @@ describe('Viewer API phase 2 (WS /view/stream, input, takeover)', () => {
       });
     } finally {
       resetFnRuntime();
-      fs.rmSync(fnDir, { recursive: true, force: true });
     }
+
+    // 7. CALL_TOOL always sends heldTabs (even []) and readOnly after release.
+    viewer.sendJson({ type: 'release' });
+    await viewer.nextMessage();
+    const afterRelease = await router.handleToolCall('chrome_read_page', { lease: 'L1' });
+    expect(afterRelease.isError).not.toBe(true);
+    const lastCallTool = ext.sent.filter((m) => m.type === NativeMessageType.CALL_TOOL).at(-1);
+    expect(lastCallTool?.payload).toMatchObject({
+      name: 'chrome_read_page',
+      heldTabs: [],
+      readOnly: true,
+    });
 
     router.close();
   });
 
-  test('closes viewers on tab_closed and profile_gone, and enforces max 8 concurrent streams', async () => {
+  test('serializes concurrent VIEWER_START, handles no_profile, no_tab, reconnect profile_gone, tab_closed, and max 8 streams', async () => {
+    // Disconnected profile gets no_profile.
+    const vNoProf = await connectViewer('profile=missing&tab_id=101');
+    expect(await vNoProf.nextMessage()).toEqual({
+      type: 'error',
+      code: 'no_profile',
+      message: 'profile is not connected',
+    });
+    await vNoProf.waitClose();
+
     const ext = connectProfile('work');
+
+    // Slow VIEWER_START + two concurrent viewers -> only ONE VIEWER_START sent.
+    let releaseStart!: (data: any) => void;
+    ext.onViewerStart = (_payload, reply) => {
+      releaseStart = reply;
+    };
+    const p1 = connectViewer('profile=work&tab_id=101');
+    await new Promise((r) => setTimeout(r, 15));
+    const p2 = connectViewer('profile=work&tab_id=101');
+    await new Promise((r) => setTimeout(r, 15));
+    expect(ext.sent.filter((m) => m.type === NativeMessageType.VIEWER_START)).toHaveLength(1);
+    releaseStart({ ok: true, url: 'https://example.com/', title: 'Example' });
+    const [c1, c2] = await Promise.all([p1, p2]);
+    await c1.nextMessage();
+    await c1.nextMessage();
+    await c2.nextMessage();
+    await c2.nextMessage();
+    c1.close();
+    c2.close();
+    await new Promise((r) => setTimeout(r, 20));
+    ext.onViewerStart = undefined;
+
+    // Missing tab on start -> no_tab error + close.
+    ext.onViewerStart = (_payload, reply) =>
+      reply({ ok: false, code: 'no_tab', message: 'tab not found' });
+    const vNoTab = await connectViewer('profile=work&tab_id=999');
+    expect(await vNoTab.nextMessage()).toEqual({
+      type: 'error',
+      code: 'no_tab',
+      message: 'tab not found',
+    });
+    await vNoTab.waitClose();
+    ext.onViewerStart = undefined;
 
     // Fill all 8 slots cleanly.
     const filled: WsHarness[] = [];
@@ -722,7 +905,7 @@ describe('Viewer API phase 2 (WS /view/stream, input, takeover)', () => {
     });
     await ninth.waitClose();
 
-    // Release slots before testing tab_closed and profile_gone.
+    // Release slots before testing tab_closed, reconnect, and profile_gone.
     for (const v of filled) v.close();
     await new Promise((r) => setTimeout(r, 20));
 
@@ -740,6 +923,22 @@ describe('Viewer API phase 2 (WS /view/stream, input, takeover)', () => {
       message: 'tab was closed',
     });
     await vTab.waitClose();
+
+    // Extension reconnects without clean deregister -> closes existing group + releases hold.
+    const vReconnect = await connectViewer('profile=work&tab_id=101');
+    await vReconnect.nextMessage();
+    await vReconnect.nextMessage();
+    vReconnect.sendJson({ type: 'take' });
+    await vReconnect.nextMessage();
+    expect(viewerStreamManager.isHeld('work', 101)).toBe(true);
+    connectProfile('work');
+    expect(await vReconnect.nextMessage()).toEqual({
+      type: 'error',
+      code: 'profile_gone',
+      message: 'profile reconnected',
+    });
+    await vReconnect.waitClose();
+    expect(viewerStreamManager.isHeld('work', 101)).toBe(false);
 
     const vProf = await connectViewer('profile=work&tab_id=102');
     await vProf.nextMessage();
@@ -766,6 +965,7 @@ describe('ViewerStreamManager timers (fake timers)', () => {
   test('10-minute idle timeout releases control and resets on input', async () => {
     const mockRegistry = {
       onMessage: () => () => undefined,
+      onRegister: () => () => undefined,
       onDeregister: () => () => undefined,
       getConnectionSerial: () => 1,
       sendRequest: jest.fn(async () => ({
@@ -804,13 +1004,14 @@ describe('ViewerStreamManager timers (fake timers)', () => {
     mgr.uninstall();
   });
 
-  test('emits not_painting after 10s without frames and suppresses when a frame arrives', async () => {
+  test('emits not_painting after 10s of silence initially or mid-stream', async () => {
     let frameHandler: ((profile: string, payload: any) => void) | null = null;
     const mockRegistry = {
       onMessage: (type: string, fn: any) => {
         if (type === NativeMessageType.VIEWER_FRAME) frameHandler = fn;
         return () => undefined;
       },
+      onRegister: () => () => undefined,
       onDeregister: () => () => undefined,
       getConnectionSerial: () => 1,
       sendRequest: jest.fn(async () => ({
@@ -851,16 +1052,23 @@ describe('ViewerStreamManager timers (fake timers)', () => {
       viewport_height: 800,
       page_scale_factor: 1,
       offset_top: 0,
-      ts: Date.now(),
+      ts: 5000,
       source: 'screencast',
     });
 
-    jest.advanceTimersByTime(NOT_PAINTING_TIMEOUT_MS);
+    // At 10s total (5s after frame): silentSock fired not_painting, paintedSock has not.
+    jest.advanceTimersByTime(5000);
     expect(silentSock.messages.some((m) => m.type === 'error' && m.code === 'not_painting')).toBe(
       true,
     );
     expect(paintedSock.messages.some((m) => m.type === 'error' && m.code === 'not_painting')).toBe(
       false,
+    );
+
+    // After 10 full seconds with no further frames, paintedSock receives not_painting mid-stream.
+    jest.advanceTimersByTime(NOT_PAINTING_TIMEOUT_MS);
+    expect(paintedSock.messages.some((m) => m.type === 'error' && m.code === 'not_painting')).toBe(
+      true,
     );
 
     mgr.resetForTests();
