@@ -32,6 +32,7 @@ import {
   renderTemplate,
   stableJson,
   usesFocusOrPaste,
+  usesPasteOrVault,
   validateDefinition,
   type FnDefinition,
   type HelperDefinition,
@@ -51,6 +52,7 @@ import {
 } from './fn-runner';
 import { handleDraft } from './fn-draft';
 import type { SessionJournal } from './fn-journal';
+import type { FnActionMeta } from './action-log';
 import { heldByPersonResult } from '../server/viewer-stream';
 
 export const FN_LIST_TOOL = CORE_TOOL_NAMES.BROWSER.FN_LIST;
@@ -360,6 +362,7 @@ export interface FnCallContext {
   sessionLocked?: boolean;
   journal?: SessionJournal;
   signal?: AbortSignal;
+  onActionMeta?: (meta: FnActionMeta) => void;
 }
 
 export async function handleFnToolCall(
@@ -373,12 +376,15 @@ export async function handleFnToolCall(
       case FN_LIST_TOOL:
         return handleList(args, deps);
       case FN_GET_TOOL:
-        return await handleGet(args, deps);
+        return await handleGet(args, ctx, deps);
       case FN_SAVE_TOOL:
-        return await handleSave(args, deps);
+        return await handleSave(args, ctx, deps);
       case FN_RUNS_TOOL:
-        return handleRuns(args, deps);
+        return handleRuns(args, ctx, deps);
       case FN_DRAFT_TOOL:
+        if (typeof args.name === 'string' && args.name.trim()) {
+          ctx.onActionMeta?.({ fn: args.name.trim() });
+        }
         return handleDraft(args, ctx);
       case FN_RUN_TOOL:
         return await handleRun(args, ctx, deps);
@@ -453,16 +459,37 @@ function handleList(args: Record<string, any>, deps: FnDeps): CallToolResult {
   });
 }
 
-async function handleGet(args: Record<string, any>, deps: FnDeps): Promise<CallToolResult> {
+async function handleGet(
+  args: Record<string, any>,
+  ctx: FnCallContext,
+  deps: FnDeps,
+): Promise<CallToolResult> {
   const name = typeof args.name === 'string' ? args.name.trim() : '';
   if (!name) return errorResult('name is required');
+  ctx.onActionMeta?.({ fn: name });
   const entry = deps.registry.get(name);
   if (!entry) return errorResult(`no function "${name}" in ${deps.registry.dir}`);
+  if (entry.definition) {
+    ctx.onActionMeta?.({
+      fn: name,
+      ...(typeof (entry.definition as any).version === 'number'
+        ? { version: (entry.definition as any).version }
+        : {}),
+      ...(usesPasteOrVault(entry.definition) ? { sensitive: true } : {}),
+    });
+  }
   if (entry.error) return errorResult(`${name}: ${entry.error} (${entry.file})`);
   const definition =
     typeof args.version === 'number'
       ? await deps.registry.getVersion(name, args.version)
       : (entry.definition as FnDefinition | HelperDefinition);
+  ctx.onActionMeta?.({
+    fn: name,
+    ...(typeof (definition as any)?.version === 'number'
+      ? { version: (definition as any).version }
+      : {}),
+    ...(usesPasteOrVault(definition) ? { sensitive: true } : {}),
+  });
   const history = args.history === true ? await deps.registry.history(name) : undefined;
   const runs = deps.log.state()[name];
   if (typeof args.out_file === 'string' && args.out_file.trim()) {
@@ -486,10 +513,11 @@ async function handleGet(args: Record<string, any>, deps: FnDeps): Promise<CallT
   });
 }
 
-function handleRuns(args: Record<string, any>, deps: FnDeps): CallToolResult {
+function handleRuns(args: Record<string, any>, ctx: FnCallContext, deps: FnDeps): CallToolResult {
   const limit =
     typeof args.limit === 'number' && args.limit > 0 ? Math.min(Math.floor(args.limit), 200) : 20;
   const fn = typeof args.name === 'string' && args.name.trim() ? args.name.trim() : undefined;
+  if (fn) ctx.onActionMeta?.({ fn });
   return textResult({ runs: deps.log.recent({ fn, limit }) });
 }
 
@@ -497,9 +525,17 @@ function handleRuns(args: Record<string, any>, deps: FnDeps): CallToolResult {
 // save
 // ---------------------------------------------------------------------------
 
-async function handleSave(args: Record<string, any>, deps: FnDeps): Promise<CallToolResult> {
+async function handleSave(
+  args: Record<string, any>,
+  ctx: FnCallContext,
+  deps: FnDeps,
+): Promise<CallToolResult> {
   const name = typeof args.name === 'string' ? args.name.trim() : '';
   if (!name) return errorResult('name is required');
+  ctx.onActionMeta?.({
+    fn: name,
+    ...(usesPasteOrVault(args.definition) ? { sensitive: true } : {}),
+  });
   const changelog = typeof args.changelog === 'string' ? args.changelog : '';
   const base = typeof args.base_version === 'number' ? args.base_version : undefined;
   const caller = typeof args.caller === 'string' ? args.caller : undefined;
@@ -523,6 +559,10 @@ async function handleSave(args: Record<string, any>, deps: FnDeps): Promise<Call
     definition = await deps.registry.getVersion(name, args.from_version);
   }
   if (!definition || typeof definition !== 'object') return errorResult('the definition is empty');
+  ctx.onActionMeta?.({
+    fn: name,
+    ...(usesPasteOrVault(definition) ? { sensitive: true } : {}),
+  });
   if (definition.name === undefined) definition = { ...definition, name };
   if (definition.name !== name) {
     return errorResult(`the definition is named "${definition.name}", the call "${name}"`);
@@ -535,6 +575,11 @@ async function handleSave(args: Record<string, any>, deps: FnDeps): Promise<Call
         ? `rollback to v${args.from_version}: ${changelog}`
         : changelog,
     caller,
+  });
+  ctx.onActionMeta?.({
+    fn: saved.name,
+    version: saved.version,
+    ...(usesPasteOrVault(definition) ? { sensitive: true } : {}),
   });
   const state = deps.log.state()[name];
   return textResult({
@@ -679,6 +724,13 @@ async function handleRun(
           `${PENDING_TTL_MS / 60000} minutes). Start again without run_id.`,
       );
     }
+    ctx.onActionMeta?.({
+      fn: run.state.def.name,
+      ...(run.state.inline ? {} : { version: run.state.def.version ?? 0 }),
+      profile: run.profile,
+      ...(usesPasteOrVault(run.state.def) ? { sensitive: true } : {}),
+      ...(args.cancel === true ? { phase: 'cancel', status: 'cancelled' } : {}),
+    });
     if (run.state.tabId !== null && deps.isTabHeld?.(run.profile, run.state.tabId)) {
       return heldByPersonResult();
     }
@@ -747,6 +799,7 @@ async function handleRun(
       signal: ctx.signal,
       deps,
       dedupe: claim ?? undefined,
+      onActionMeta: ctx.onActionMeta,
     });
   }
 
@@ -763,7 +816,17 @@ async function handleRun(
   let inline = false;
   if (hasDef) {
     inline = true;
-    if (!args.definition || typeof args.definition !== 'object' || Array.isArray(args.definition)) {
+    const inlineDef =
+      args.definition && typeof args.definition === 'object' && !Array.isArray(args.definition)
+        ? (args.definition as Record<string, unknown>)
+        : null;
+    ctx.onActionMeta?.({
+      ...(typeof inlineDef?.name === 'string' && inlineDef.name.trim()
+        ? { fn: inlineDef.name.trim() }
+        : {}),
+      ...(usesPasteOrVault(inlineDef) ? { sensitive: true } : {}),
+    });
+    if (!inlineDef) {
       return errorResult('definition must be an object');
     }
     let serialized: string;
@@ -809,8 +872,18 @@ async function handleRun(
         'name must be a non-empty string (or pass definition, or run_id to continue a run)',
       );
     }
+    ctx.onActionMeta?.({ fn: name });
     const entry = deps.registry.get(name);
     if (!entry) return errorResult(`no function "${name}" (chrome_fn_list shows what exists)`);
+    if (entry.definition) {
+      ctx.onActionMeta?.({
+        fn: name,
+        ...(typeof (entry.definition as any).version === 'number'
+          ? { version: (entry.definition as any).version }
+          : {}),
+        ...(usesPasteOrVault(entry.definition) ? { sensitive: true } : {}),
+      });
+    }
     if (entry.error || !entry.definition)
       return errorResult(`${name}: ${entry.error} (${entry.file})`);
     if (isHelperName(name)) return errorResult(`${name} is a helper library, not a function`);
@@ -847,6 +920,12 @@ async function handleRun(
   const check = checkParams(def.params, args.params ?? {}, pausedParams(def));
   if (!check.ok) return errorResult(`params:\n- ${check.errors.join('\n- ')}`);
   const profile = pickProfile(def, ctx, deps);
+  ctx.onActionMeta?.({
+    fn: def.name,
+    ...(inline ? {} : { version: def.version ?? 0 }),
+    profile,
+    ...(usesPasteOrVault(def) ? { sensitive: true } : {}),
+  });
   const helpers = deps.registry.helpers(def.helpers ?? []);
   const state = newRunState(newRunId(), def, helpers, check.value, inline);
   state.confirmed = def.kind === 'read' || confirm;
@@ -860,6 +939,7 @@ async function handleRun(
     signal: ctx.signal,
     deps,
     dedupe: claim ?? undefined,
+    onActionMeta: ctx.onActionMeta,
   });
 }
 
@@ -871,6 +951,7 @@ interface RunOptions {
   deps: FnDeps;
   /** A claimed dedupe slot, released when the run ends. */
   dedupe?: { key: string; slot: string };
+  onActionMeta?: (meta: FnActionMeta) => void;
 }
 
 function failedBeforeRun(state: RunState, error: Record<string, unknown>): CallToolResult {
@@ -906,9 +987,25 @@ async function runToEnd(
         releaseFocus = await acquireFocusLock(profile, opts.signal);
       } catch (err: any) {
         if (err instanceof FocusBusyError) {
+          opts.onActionMeta?.({
+            fn: state.def.name,
+            ...(state.inline ? {} : { version: state.def.version ?? 0 }),
+            phase,
+            status: 'failed',
+            profile,
+            ...(usesPasteOrVault(state.def) ? { sensitive: true } : {}),
+          });
           return failedBeforeRun(state, { code: 'focus_busy', message: err.message });
         }
         if (err instanceof FocusCancelledError) {
+          opts.onActionMeta?.({
+            fn: state.def.name,
+            ...(state.inline ? {} : { version: state.def.version ?? 0 }),
+            phase,
+            status: 'failed',
+            profile,
+            ...(usesPasteOrVault(state.def) ? { sensitive: true } : {}),
+          });
           return failedBeforeRun(state, { step: 'open', message: err.message });
         }
         throw err;
@@ -958,6 +1055,14 @@ async function finishRun(
   const status: FnRunStatus = outcome.status === 'done' ? 'ok' : outcome.status;
   const logPhase: FnRunPhase =
     outcome.status === 'preview' ? 'preview' : outcome.status === 'paused' ? 'paused' : phase;
+  opts.onActionMeta?.({
+    fn: def.name,
+    ...(state.inline ? {} : { version: def.version ?? 0 }),
+    phase: logPhase,
+    status,
+    profile,
+    ...(usesPasteOrVault(def) ? { sensitive: true } : {}),
+  });
 
   let windowNote: Record<string, unknown> = {};
   if (outcome.status === 'preview') state.previewed = true;

@@ -37,6 +37,11 @@ if (!process.env.MOKUTAB_FN_STATE_DIR) {
   );
 }
 
+if (!process.env.MOKUTAB_ACTION_LOG_DIR) {
+  const unique = `${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  process.env.MOKUTAB_ACTION_LOG_DIR = path.join(os.tmpdir(), `mokutab-jest-action-log-${unique}`);
+}
+
 // The machine's own vault and profile settings must not reach the tests: a
 // session file or a pinned default set on a dev box or a server changes what
 // the vault and the profile registry do.
@@ -51,6 +56,7 @@ for (const name of [
   'WORKATOMCP_SELF_UPDATE',
   'MOKUTAB_AGENT_PANE',
   'MOKUTAB_AGENT_SESSION',
+  'MOKUTAB_ACTION_LOG',
 ]) {
   delete process.env[name];
 }

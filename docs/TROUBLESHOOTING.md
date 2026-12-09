@@ -13,7 +13,7 @@ If you need to file an issue, attach a redacted diagnostic report:
 mokutab-bridge report --copy   # Markdown report, secrets redacted, on the clipboard
 ```
 
-The bridge's wrapper logs are in `%LOCALAPPDATA%\mokutab-bridge\logs` on Windows, `~/Library/Logs/mokutab-bridge` on macOS and `$XDG_STATE_HOME/mokutab-bridge/logs` (or `~/.local/state/mokutab-bridge/logs`) on Linux. The bridge state dir (update flag, default profile, watches, function run log, operations journal) keeps its 1.x name: `%LOCALAPPDATA%\mcp-chrome-bridge`, `~/Library/Logs/mcp-chrome-bridge`, `$XDG_STATE_HOME/mcp-chrome-bridge`.
+The bridge's wrapper logs are in `%LOCALAPPDATA%\mokutab-bridge\logs` on Windows, `~/Library/Logs/mokutab-bridge` on macOS and `$XDG_STATE_HOME/mokutab-bridge/logs` (or `~/.local/state/mokutab-bridge/logs`) on Linux. The bridge state dir (update flag, default profile, watches, action log, function run log, operations journal) keeps its 1.x name: `%LOCALAPPDATA%\mcp-chrome-bridge`, `~/Library/Logs/mcp-chrome-bridge`, `$XDG_STATE_HOME/mcp-chrome-bridge`.
 
 ## Upgrading from 1.x
 

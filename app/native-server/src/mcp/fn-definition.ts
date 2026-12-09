@@ -210,6 +210,26 @@ export function usesFocusOrPaste(
   return Array.isArray(def.steps) && def.steps.some((step) => step?.type === 'paste');
 }
 
+const VAULT_TEMPLATE_REF = /\{vault\.[a-z_][a-z0-9_]*\}/i;
+
+function hasVaultTemplateRef(value: unknown): boolean {
+  if (typeof value === 'string') return VAULT_TEMPLATE_REF.test(value);
+  if (Array.isArray(value)) return value.some((item) => hasVaultTemplateRef(item));
+  if (value && typeof value === 'object') {
+    return Object.values(value).some((item) => hasVaultTemplateRef(item));
+  }
+  return false;
+}
+
+/** Whether a function definition uses a paste step, a vault block, or a {vault.*} ref. */
+export function usesPasteOrVault(def: unknown): boolean {
+  if (!def || typeof def !== 'object' || Array.isArray(def)) return false;
+  const obj = def as Partial<Pick<FnDefinition, 'vault' | 'steps'>>;
+  if (obj.vault !== undefined) return true;
+  if (Array.isArray(obj.steps) && obj.steps.some((step) => step?.type === 'paste')) return true;
+  return hasVaultTemplateRef(def);
+}
+
 export interface HelperDefinition {
   name: string;
   description: string;
