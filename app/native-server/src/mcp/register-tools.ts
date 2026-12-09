@@ -98,6 +98,7 @@ import { FnRunsLog } from './fn-runs-log';
 import { bitwardenVault } from './fn-vault';
 import { FN_BRIDGE_TOOL_ALLOWLIST } from './fn-definition';
 import { bridgeJournals, isJournalableTool } from './fn-journal';
+import { ActionLog, bridgeActionLog, type FnActionMeta } from './action-log';
 import {
   heldByPersonErrorPayload,
   heldByPersonResult,
@@ -280,6 +281,16 @@ export interface ToolRouterOptions {
   sessionProfile?: string;
   /** Opaque agent identity headers recorded on this session's leases and opened tabs. */
   agentIdentity?: AgentIdentity;
+  /** Override the bridge-wide action log (for tests). */
+  actionLog?: ActionLog;
+}
+
+interface ActionLogCallMeta {
+  realTool: string;
+  profile: string | null;
+  tabId: number | null;
+  rawArgs: Record<string, unknown>;
+  fnMeta?: FnActionMeta;
 }
 
 const CANCELLED_TEXT =
@@ -531,6 +542,7 @@ export const setupTools = (server: Server, options: ToolRouterOptions = {}) => {
 export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
   const installed = options.modules ?? INSTALLED_MODULES;
   const switches = options.switch ?? moduleSwitch;
+  const actionLog = options.actionLog ?? bridgeActionLog;
   const autoFileRules = autoFileRulesFor(installed);
 
   const enabledModules = (): BridgeModule[] =>
@@ -1013,10 +1025,14 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
     requested: string,
     args: any,
     signal?: AbortSignal,
+    callMeta?: ActionLogCallMeta,
   ): Promise<CallToolResult> => {
     try {
       const sessionRefusal = startSessionProfile();
-      if (sessionRefusal) return sessionRefusal;
+      if (sessionRefusal) {
+        if (callMeta) callMeta.profile = sessionProfileOption;
+        return sessionRefusal;
+      }
 
       // 0. An alias runs the tool it names, while the module keeping it is on.
       // Everything below sees the real name, so routing, the pin, strict mode
@@ -1026,6 +1042,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
         return routeError(aliasOffMessage(alias.module, requested, alias.target));
       }
       const name = alias ? alias.target : requested;
+      if (callMeta) callMeta.realTool = name;
 
       // A module switched off on this machine refuses its tools, named, so
       // a session that still has the old tool list learns why.
@@ -1039,6 +1056,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
         const now = Date.now();
         void sweepBridgeTabs(now);
         const defaultProfile = profileRegistry.getActiveProfile();
+        if (callMeta) callMeta.profile = session?.profile || defaultProfile;
         const connected = profileRegistry.getConnectedProfiles();
         const agentProfiles = allowedProfiles();
         return {
@@ -1081,6 +1099,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
         if (!targetProfile) {
           return routeError('Error: target profile parameter is required.');
         }
+        if (callMeta) callMeta.profile = targetProfile;
         assertProfileAllowed(targetProfile);
         const switchLocked = lockRefusal(targetProfile);
         if (switchLocked) return routeError(switchLocked);
@@ -1092,6 +1111,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
           );
         }
         const nextSessionTabId = normalizeTabId(args?.tabId);
+        if (callMeta && nextSessionTabId !== null) callMeta.tabId = nextSessionTabId;
         const foreignPin = foreignLeaseRefusal(nextSessionTabId, targetProfile);
         if (foreignPin) return routeError(foreignPin);
         if (nextSessionTabId !== null) {
@@ -1130,6 +1150,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
           }
         }
         session = next;
+        if (callMeta) callMeta.tabId = next.tabId;
 
         const summary = sessionSummary();
         const tabLabel =
@@ -1161,6 +1182,9 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
           typeof args?.profile === 'string' && args.profile.trim() !== ''
             ? args.profile.trim()
             : null;
+        if (callMeta) {
+          callMeta.profile = reloadNamed ?? session?.profile ?? profileRegistry.getActiveProfile();
+        }
         const reloadLocked = lockRefusal(reloadNamed);
         if (reloadLocked) return routeError(reloadLocked);
         return handleReloadExtensionCall(args, {
@@ -1187,22 +1211,48 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       void sweepBridgeTabs();
       const routed = extractRoutedArgs(args);
       if (routed.profile !== null && !isBridgeInfoTool(name)) {
+        if (callMeta) callMeta.profile = routed.profile;
         assertProfileAllowed(routed.profile);
         const locked = lockRefusal(routed.profile);
         if (locked) return routeError(locked);
       }
       if (name === LEASE_TAB_TOOL) {
+        const leaseTarget = getRoutingProfile(routed.profile);
+        if (callMeta) {
+          callMeta.profile = leaseTarget ?? profileRegistry.getActiveProfile();
+          if (typeof routed.args.adopt_tab_id === 'number') {
+            callMeta.tabId = routed.args.adopt_tab_id;
+          }
+        }
         // Awaited here so a rejection becomes a tool error, not a protocol error.
-        return await handleLeaseTab(routed.args, getRoutingProfile(routed.profile), signal);
+        return await handleLeaseTab(routed.args, leaseTarget, signal);
       }
-      if (name === RELEASE_TAB_TOOL) return await handleReleaseTab(routed.args);
-      if (name === SESSION_TABS_TOOL) return await sessionTabs.handle(routed.args, routed.profile);
+      if (name === RELEASE_TAB_TOOL) {
+        if (callMeta && typeof routed.args.lease === 'string') {
+          const held = leases.get(routed.args.lease.trim());
+          if (held) {
+            callMeta.profile = held.profile;
+            callMeta.tabId = held.tabId;
+          }
+        }
+        return await handleReleaseTab(routed.args);
+      }
+      if (name === SESSION_TABS_TOOL) {
+        if (callMeta) {
+          callMeta.profile = routed.profile ?? session?.profile ?? null;
+        }
+        return await sessionTabs.handle(routed.args, routed.profile);
+      }
 
       // A lease names both the profile and the tab of this call.
       let leaseProfile: string | null = null;
       if (routed.args[LEASE_ARG] !== undefined) {
         const applied = applyLease(name, routed.args, leases, Date.now(), sessionKey, sessionStamp);
         if (!applied.ok) return routeError(`Error: ${applied.error}`);
+        if (callMeta) {
+          callMeta.profile = applied.lease.profile;
+          callMeta.tabId = applied.lease.tabId;
+        }
         if (routed.profile && routed.profile !== applied.lease.profile) {
           return routeError(
             `Error: lease ${applied.lease.lease} is in profile "${applied.lease.profile}", ` +
@@ -1216,6 +1266,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       }
       const routingProfile = getRoutingProfile(leaseProfile ?? routed.profile);
       const effectiveProfile = routingProfile ?? profileRegistry.getActiveProfile();
+      if (callMeta) callMeta.profile = effectiveProfile;
 
       // Watches live in the bridge, outside any one session; start reads its tabs
       // in the routed profile.
@@ -1252,6 +1303,12 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
             sessionLocked: session?.locked === true,
             journal: bridgeJournals.get(sessionKey),
             signal,
+            onActionMeta: callMeta
+              ? (meta) => {
+                  callMeta.fnMeta = { ...callMeta.fnMeta, ...meta };
+                  if (meta.profile !== undefined) callMeta.profile = meta.profile;
+                }
+              : undefined,
           },
           fnDeps(),
         );
@@ -1301,6 +1358,9 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       const closeRefusal = leasedTabCloseGuard(name, routed.args || {}, routingProfile);
       if (closeRefusal) return routeError(closeRefusal);
       let effectiveArgs: any = withSessionTarget(name, routed.args || {}, routingProfile);
+      if (callMeta && typeof effectiveArgs?.tabId === 'number') {
+        callMeta.tabId = effectiveArgs.tabId;
+      }
       const allowedOnHeld = isAllowedOnHeldTab(name, effectiveArgs, installed);
       if (!allowedOnHeld && effectiveProfile) {
         const ownerNoteTabId =
@@ -1542,8 +1602,43 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
 
   // Every way out of a call (a refusal, a bridge-side tool, a routed reply, a
   // cancel) leaves as one JSON object: see foldToolResult.
-  const handleToolCallWithCancel = (name: string, args: any, signal?: AbortSignal) =>
-    raceAbort(handleToolCall(name, args, signal), signal).then(foldToolResult);
+  const handleToolCallWithCancel = (name: string, args: any, signal?: AbortSignal) => {
+    const startedAt = Date.now();
+    const rawArgs =
+      args && typeof args === 'object' && !Array.isArray(args)
+        ? (args as Record<string, unknown>)
+        : {};
+    const initialAlias = aliases.get(name);
+    const callMeta: ActionLogCallMeta = {
+      realTool: initialAlias ? initialAlias.target : name,
+      profile: session?.profile ?? null,
+      tabId: typeof rawArgs.tabId === 'number' ? rawArgs.tabId : null,
+      rawArgs,
+    };
+    return raceAbort(handleToolCall(name, args, signal, callMeta), signal).then((result) => {
+      const folded = foldToolResult(result);
+      try {
+        actionLog.record({
+          startedAt,
+          finishedAt: Date.now(),
+          session: {
+            key: sessionKey,
+            pane: sessionStamp.pane,
+            session: sessionStamp.session,
+          },
+          profile: callMeta.profile,
+          tool: callMeta.realTool,
+          tabId: callMeta.tabId,
+          rawArgs: callMeta.rawArgs,
+          fnMeta: callMeta.fnMeta,
+          result: folded,
+        });
+      } catch {
+        // Never delay or alter the tool result.
+      }
+      return folded;
+    });
+  };
 
   const close = () => {
     if (closed) return;

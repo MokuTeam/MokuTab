@@ -4,6 +4,12 @@ All notable changes to MokuTab, called WorkatoMCP before 2.0. Versions refer to 
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions. Dates are the commit dates of the corresponding release.
 
+## Unreleased
+
+### Added
+
+- **Bridge-wide redacted action log.** Every MCP tool call (success, error, refusal, bridge-side tool, or cancel) is appended via an unawaited async queue to `<state dir>/action-log/YYYY-MM-DD.jsonl` (UTC date; override with `MOKUTAB_ACTION_LOG_DIR`). Records `v: 1`, `ts`, `bridge_version`, `ms`, `session` (`key`, `pane`, `session`), `profile`, `tool`, `tab_id`, templated `host`/`path`/`query_keys`, `outcome`, `error_code`, and redacted `step` for action and function tools. Fill/type/dialog values become `{redacted: true, length}`, `chrome_javascript` stores only `code_sha256` (16 hex) and `code_bytes`, selectors cap at 300 chars, vault/paste calls drop URL/tab/args to `tool`/`fn`/`outcome`, and reads record no args or results. Enforces an 8 KB line cap, a 50 MB daily file cap (`day_cap_reached` marker), and 30-day retention; disable with `"action_log": false` in `config.json` or `MOKUTAB_ACTION_LOG=0`.
+
 ## bridge 2.8.0 · shared 2.8.0 (2026-12-08)
 
 ### Added

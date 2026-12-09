@@ -466,10 +466,7 @@ function stringHint(...candidates: unknown[]): string | undefined {
   return undefined;
 }
 
-function sanitizeToolArgs(
-  tool: string,
-  rawArgs: Record<string, unknown>,
-): {
+export interface SanitizedToolArgs {
   args: Record<string, unknown>;
   paramSlots: JournalParamSlot[];
   redactedKeys: string[];
@@ -477,7 +474,12 @@ function sanitizeToolArgs(
   nonReplayable?: boolean;
   truncated?: boolean;
   hadUids?: boolean;
-} {
+}
+
+export function sanitizeToolArgs(
+  tool: string,
+  rawArgs: Record<string, unknown>,
+): SanitizedToolArgs {
   if (JOURNAL_NON_REPLAYABLE_TOOLS.has(tool)) {
     switch (tool) {
       case 'chrome_snapshot_click':

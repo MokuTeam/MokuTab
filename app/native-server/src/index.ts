@@ -8,6 +8,7 @@ import { watchManager } from './mcp/watch-instance';
 import { installModuleSync } from './server/module-sync';
 import { installTabHygieneSync } from './mcp/tab-hygiene';
 import { wireToolListChanged } from './mcp/mcp-server';
+import { bridgeActionLog } from './mcp/action-log';
 import { migrateOnStart } from './startup-migration';
 
 // First, before anything reads the data dir or writes the state dir: the
@@ -30,6 +31,7 @@ try {
   installModuleSync();
   installTabHygieneSync();
   wireToolListChanged();
+  bridgeActionLog.pruneOnStart();
   serverInstance.setNativeHost(nativeMessagingHostInstance); // Server needs setNativeHost method
   nativeMessagingHostInstance.setServer(serverInstance); // NativeHost needs setServer method
   nativeMessagingHostInstance.start();
