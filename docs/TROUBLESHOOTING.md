@@ -13,6 +13,13 @@ If you need to file an issue, attach a redacted diagnostic report:
 mokutab-bridge report --copy   # Markdown report, secrets redacted, on the clipboard
 ```
 
+To review repeated workflows, stuck error points, and retry bursts from the local action log without starting the bridge:
+
+```bash
+mokutab-bridge insights                  # last 14 UTC days; reads MOKUTAB_FN_DIR for coverage hints
+mokutab-bridge insights --no-registry    # skip reading the saved function registry
+```
+
 The bridge's wrapper logs are in `%LOCALAPPDATA%\mokutab-bridge\logs` on Windows, `~/Library/Logs/mokutab-bridge` on macOS and `$XDG_STATE_HOME/mokutab-bridge/logs` (or `~/.local/state/mokutab-bridge/logs`) on Linux. The bridge state dir (update flag, default profile, watches, action log, function run log, operations journal) keeps its 1.x name: `%LOCALAPPDATA%\mcp-chrome-bridge`, `~/Library/Logs/mcp-chrome-bridge`, `$XDG_STATE_HOME/mcp-chrome-bridge`.
 
 ## Upgrading from 1.x

@@ -167,8 +167,10 @@ npm install -g @mokuhub/mokutab-bridge
 Postinstall registers the native-messaging host for detected browsers. To verify:
 
 ```bash
-mokutab-bridge doctor        # diagnose
-mokutab-bridge doctor --fix  # repair registration
+mokutab-bridge doctor                    # diagnose
+mokutab-bridge doctor --fix              # repair registration
+mokutab-bridge report --copy             # redacted diagnostic report for bug reports
+mokutab-bridge insights                  # action log insights (reads MOKUTAB_FN_DIR unless --no-registry)
 ```
 
 Upgrading from 1.x? Follow [the upgrade steps](#upgrade-from-workatomcp-1x) instead: the old package has to be removed first.
