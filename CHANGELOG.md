@@ -4,11 +4,11 @@ All notable changes to MokuTab, called WorkatoMCP before 2.0. Versions refer to 
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions. Dates are the commit dates of the corresponding release.
 
-## Unreleased
+## bridge 2.10.0 · shared 2.10.0 (2026-12-09)
 
 ### Added
 
-- **Action log insights (`mokutab-bridge insights`).** Added a read-only streaming analyzer (`action-insights.ts`) and CLI command (`insights [--days <n>] [--json] [--dir <path>] [--no-registry]`) that scans the last N UTC day files (default 14, budgeted at 1,000,000 action steps by dropping oldest days) one file at a time without starting the bridge. Reports maximal 3 to 12 step action sequences repeated across 3+ sessions (normalizing selector digits, requiring an identifying step, collapsing shifted 12-step chains with `longer_than_max`, ranked by `support * length`, with read-only coverage hints from `MOKUTAB_FN_DIR`), stuck error points (3+ errors per `host + path + tool + error_code`), and per-session retry bursts (3+ action or error calls within 60 s gaps and 10 min total span, error bursts first), each capped at 20. Exits 0 with `"no action log yet"` when the log directory does not exist.
+- **`mokutab-bridge insights`.** A read-only report over the action log: step sequences of 3 to 12 steps that at least 3 sessions repeated (candidates for saved functions, with a hint when a saved function may already cover one), places where calls keep failing, and retry loops. `insights [--days <n>] [--json] [--dir <path>] [--no-registry]`, 14 days by default. It streams one day file at a time, needs no running bridge and never writes. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## bridge 2.9.0 · shared 2.9.0 (2026-12-09)
 
