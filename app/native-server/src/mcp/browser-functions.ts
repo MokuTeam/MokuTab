@@ -32,6 +32,7 @@ import {
   renderTemplate,
   stableJson,
   usesFocusOrPaste,
+  usesPasteOrVault,
   validateDefinition,
   type FnDefinition,
   type HelperDefinition,
@@ -50,7 +51,7 @@ import {
   type StepsOutcome,
 } from './fn-runner';
 import { handleDraft } from './fn-draft';
-import { containsVaultRef, type SessionJournal } from './fn-journal';
+import type { SessionJournal } from './fn-journal';
 import type { FnActionMeta } from './action-log';
 import { heldByPersonResult } from '../server/viewer-stream';
 
@@ -352,13 +353,6 @@ export function resetFnRuntime(): void {
   sweepTimer = null;
 }
 
-function defHasPasteOrVault(def: any): { hasPaste: boolean; hasVault: boolean } {
-  if (!def || typeof def !== 'object') return { hasPaste: false, hasVault: false };
-  const hasPaste = Array.isArray(def.steps) && def.steps.some((s: any) => s?.type === 'paste');
-  const hasVault = def.vault !== undefined || containsVaultRef(def);
-  return { hasPaste, hasVault };
-}
-
 export interface FnCallContext {
   /** Profile named on this call (routing arg), if any. */
   callProfile: string | null;
@@ -481,7 +475,7 @@ async function handleGet(
       ...(typeof (entry.definition as any).version === 'number'
         ? { version: (entry.definition as any).version }
         : {}),
-      ...defHasPasteOrVault(entry.definition),
+      ...(usesPasteOrVault(entry.definition) ? { sensitive: true } : {}),
     });
   }
   if (entry.error) return errorResult(`${name}: ${entry.error} (${entry.file})`);
@@ -494,7 +488,7 @@ async function handleGet(
     ...(typeof (definition as any)?.version === 'number'
       ? { version: (definition as any).version }
       : {}),
-    ...defHasPasteOrVault(definition),
+    ...(usesPasteOrVault(definition) ? { sensitive: true } : {}),
   });
   const history = args.history === true ? await deps.registry.history(name) : undefined;
   const runs = deps.log.state()[name];
@@ -540,7 +534,7 @@ async function handleSave(
   if (!name) return errorResult('name is required');
   ctx.onActionMeta?.({
     fn: name,
-    ...(args.definition ? defHasPasteOrVault(args.definition) : {}),
+    ...(usesPasteOrVault(args.definition) ? { sensitive: true } : {}),
   });
   const changelog = typeof args.changelog === 'string' ? args.changelog : '';
   const base = typeof args.base_version === 'number' ? args.base_version : undefined;
@@ -565,7 +559,10 @@ async function handleSave(
     definition = await deps.registry.getVersion(name, args.from_version);
   }
   if (!definition || typeof definition !== 'object') return errorResult('the definition is empty');
-  ctx.onActionMeta?.({ fn: name, ...defHasPasteOrVault(definition) });
+  ctx.onActionMeta?.({
+    fn: name,
+    ...(usesPasteOrVault(definition) ? { sensitive: true } : {}),
+  });
   if (definition.name === undefined) definition = { ...definition, name };
   if (definition.name !== name) {
     return errorResult(`the definition is named "${definition.name}", the call "${name}"`);
@@ -582,7 +579,7 @@ async function handleSave(
   ctx.onActionMeta?.({
     fn: saved.name,
     version: saved.version,
-    ...defHasPasteOrVault(definition),
+    ...(usesPasteOrVault(definition) ? { sensitive: true } : {}),
   });
   const state = deps.log.state()[name];
   return textResult({
@@ -731,7 +728,7 @@ async function handleRun(
       fn: run.state.def.name,
       ...(run.state.inline ? {} : { version: run.state.def.version ?? 0 }),
       profile: run.profile,
-      ...defHasPasteOrVault(run.state.def),
+      ...(usesPasteOrVault(run.state.def) ? { sensitive: true } : {}),
       ...(args.cancel === true ? { phase: 'cancel', status: 'cancelled' } : {}),
     });
     if (run.state.tabId !== null && deps.isTabHeld?.(run.profile, run.state.tabId)) {
@@ -827,7 +824,7 @@ async function handleRun(
       ...(typeof inlineDef?.name === 'string' && inlineDef.name.trim()
         ? { fn: inlineDef.name.trim() }
         : {}),
-      ...defHasPasteOrVault(inlineDef),
+      ...(usesPasteOrVault(inlineDef) ? { sensitive: true } : {}),
     });
     if (!inlineDef) {
       return errorResult('definition must be an object');
@@ -884,7 +881,7 @@ async function handleRun(
         ...(typeof (entry.definition as any).version === 'number'
           ? { version: (entry.definition as any).version }
           : {}),
-        ...defHasPasteOrVault(entry.definition),
+        ...(usesPasteOrVault(entry.definition) ? { sensitive: true } : {}),
       });
     }
     if (entry.error || !entry.definition)
@@ -927,7 +924,7 @@ async function handleRun(
     fn: def.name,
     ...(inline ? {} : { version: def.version ?? 0 }),
     profile,
-    ...defHasPasteOrVault(def),
+    ...(usesPasteOrVault(def) ? { sensitive: true } : {}),
   });
   const helpers = deps.registry.helpers(def.helpers ?? []);
   const state = newRunState(newRunId(), def, helpers, check.value, inline);
@@ -996,7 +993,7 @@ async function runToEnd(
             phase,
             status: 'failed',
             profile,
-            ...defHasPasteOrVault(state.def),
+            ...(usesPasteOrVault(state.def) ? { sensitive: true } : {}),
           });
           return failedBeforeRun(state, { code: 'focus_busy', message: err.message });
         }
@@ -1007,7 +1004,7 @@ async function runToEnd(
             phase,
             status: 'failed',
             profile,
-            ...defHasPasteOrVault(state.def),
+            ...(usesPasteOrVault(state.def) ? { sensitive: true } : {}),
           });
           return failedBeforeRun(state, { step: 'open', message: err.message });
         }
@@ -1064,7 +1061,7 @@ async function finishRun(
     phase: logPhase,
     status,
     profile,
-    ...defHasPasteOrVault(def),
+    ...(usesPasteOrVault(def) ? { sensitive: true } : {}),
   });
 
   let windowNote: Record<string, unknown> = {};

@@ -12,6 +12,7 @@ import {
   ACTION_LOG_MAX_LINE_BYTES,
   ACTION_LOG_VERSION,
   buildActionLogRecord,
+  sanitizeSelector,
   serializeCappedLine,
   templateUrl,
   type ActionLogRecord,
@@ -483,6 +484,209 @@ describe('action-log', () => {
       expect(rows[15].tool).toBe('chrome_screenshot');
       expect(rows[15].step).toBeUndefined();
     });
+
+    test('redacts free-text search/wait args, selector literals, snapshot/act values, paths, bare queries, tool names, and numeric error codes through createToolRouter', async () => {
+      const root = trackTempDir();
+      const logDir = path.join(root, 'action-log');
+      const nowMs = Date.UTC(2026, 11, 9, 16, 0, 0);
+      const actionLog = new ActionLog({
+        dir: logDir,
+        switch: new ActionLogSwitch({
+          file: () => path.join(root, 'missing.json'),
+          env: () => ({}),
+        }),
+        now: () => nowMs,
+        bridgeVersion: () => '2.8.0',
+      });
+
+      const sentinels = [
+        'SENTINEL_SEARCH_QUERY',
+        'SENTINEL_WAIT_FOR_TEXT',
+        'SENTINEL_COMP_WAIT_TEXT',
+        'SENTINEL_CONTAINS',
+        'SENTINEL_HASTEXT',
+        'SENTINEL_ATTR_VAL',
+        'SENTINEL_CSS_SCOPE',
+        'SENTINEL_EMAIL_SEG',
+        'SENTINEL_RESET_TOKEN_ABCDEF1234',
+        'SENTINEL_JWT_SUB',
+        'SENTINELTOKEN_BARE_99',
+        'SENTINEL_TOOL',
+        'ord12345678',
+        'SENTINEL_SNAP_FILL',
+        'SENTINEL_SNAP_FORM_A',
+        'SENTINEL_SNAP_FORM_B',
+        'SENTINEL_ACT_TYPE',
+        'SENTINEL_ACT_KEYS',
+      ];
+
+      jest.spyOn(profileRegistry, 'getConnectedProfiles').mockReturnValue(['work']);
+      jest.spyOn(profileRegistry, 'getActiveProfile').mockReturnValue('work');
+      jest
+        .spyOn(profileRegistry, 'sendRequest')
+        .mockImplementation(async (_profile: any, payload: any) => {
+          if (payload?.name === 'chrome_navigate') {
+            return {
+              status: 'success',
+              data: { content: [{ type: 'text', text: JSON.stringify({ tabId: 9 }) }] },
+            };
+          }
+          if (payload?.name === 'chrome_SENTINEL_TOOL') {
+            return {
+              status: 'success',
+              data: {
+                content: [
+                  {
+                    type: 'text',
+                    text: JSON.stringify({ error: { code: 'ord12345678', message: 'failed' } }),
+                  },
+                ],
+                isError: true,
+              },
+            };
+          }
+          return {
+            status: 'success',
+            data: { content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] },
+          };
+        });
+
+      const router = createToolRouter({ actionLog });
+      try {
+        await router.handleToolCall('chrome_search_page', {
+          tabId: 9,
+          query: 'SENTINEL_SEARCH_QUERY',
+          regex: true,
+          caseSensitive: false,
+          cssScope: 'div[data-testid="results"][data-user="SENTINEL_CSS_SCOPE"]',
+        });
+        await router.handleToolCall('chrome_snapshot_wait_for', {
+          tabId: 9,
+          text: 'SENTINEL_WAIT_FOR_TEXT',
+          role: 'button',
+          timeoutMs: 3000,
+        });
+        await router.handleToolCall('chrome_computer', {
+          tabId: 9,
+          action: 'wait',
+          text: 'SENTINEL_COMP_WAIT_TEXT',
+          duration: 2,
+          appear: true,
+        });
+        await router.handleToolCall('chrome_click_element', {
+          tabId: 9,
+          selector:
+            'button[name="email"][data-testid="submit"][value="SENTINEL_ATTR_VAL"]:contains("SENTINEL_CONTAINS"):has-text(\'SENTINEL_HASTEXT\')',
+        });
+        await router.handleToolCall('chrome_navigate', {
+          tabId: 9,
+          url: 'https://example.com/users/SENTINEL_EMAIL_SEG@example.com/profile?ok_key=1&SENTINELTOKEN_BARE_99',
+        });
+        await router.handleToolCall('chrome_navigate', {
+          tabId: 9,
+          url: 'https://example.com/reset/SENTINEL_RESET_TOKEN_ABCDEF1234',
+        });
+        await router.handleToolCall('chrome_navigate', {
+          tabId: 9,
+          url: 'https://example.com/auth/eyJhbGciOiJIUzI1NiJ9.SENTINEL_JWT_SUB.sig123456',
+        });
+        await router.handleToolCall('chrome_SENTINEL_TOOL', { tabId: 9 });
+        await router.handleToolCall('chrome_snapshot_fill', {
+          tabId: 9,
+          uid: 10,
+          value: 'SENTINEL_SNAP_FILL',
+        });
+        await router.handleToolCall('chrome_snapshot_fill_form', {
+          tabId: 9,
+          fields: [
+            { uid: 11, value: 'SENTINEL_SNAP_FORM_A' },
+            { uid: 12, value: 'SENTINEL_SNAP_FORM_B' },
+          ],
+        });
+        await router.handleToolCall('chrome_act', {
+          tabId: 9,
+          actions: [
+            { action: 'fill', uid: 13, value: 'SENTINEL_ACT_TYPE' },
+            { action: 'type', uid: 14, keys: 'SENTINEL_ACT_KEYS' },
+          ],
+        });
+      } finally {
+        router.close();
+        await actionLog.flush();
+      }
+
+      const logFile = path.join(logDir, utcDayFilename(nowMs));
+      if (process.platform !== 'win32') {
+        expect(fs.statSync(logDir).mode & 0o777).toBe(0o700);
+        expect(fs.statSync(logFile).mode & 0o777).toBe(0o600);
+      }
+
+      const rawContent = fs.readFileSync(logFile, 'utf8');
+      for (const sentinel of sentinels) {
+        expect(rawContent).not.toContain(sentinel);
+      }
+
+      const rows = readJsonl(logFile);
+      expect(rows).toHaveLength(11);
+
+      expect(rows[0].step.args).toEqual({
+        query: { redacted: true, length: 'SENTINEL_SEARCH_QUERY'.length },
+        regex: true,
+        caseSensitive: false,
+        cssScope: 'div[data-testid="results"][data-user="*"]',
+      });
+      expect(rows[1].step.args).toEqual({
+        text: { redacted: true, length: 'SENTINEL_WAIT_FOR_TEXT'.length },
+        role: 'button',
+        timeoutMs: 3000,
+      });
+      expect(rows[2].step.args).toEqual({
+        action: 'wait',
+        duration: 2,
+        text: { redacted: true, length: 'SENTINEL_COMP_WAIT_TEXT'.length },
+        appear: true,
+      });
+      expect(rows[3].step.args.selector).toBe(
+        'button[name="email"][data-testid="submit"][value="*"]:contains("*"):has-text("*")',
+      );
+      expect(rows[4]).toMatchObject({
+        tool: 'chrome_navigate',
+        path: '/users/:id/profile',
+        query_keys: ['ok_key'],
+      });
+      expect(rows[5]).toMatchObject({ tool: 'chrome_navigate', path: '/reset/:id' });
+      expect(rows[6]).toMatchObject({ tool: 'chrome_navigate', path: '/auth/:id' });
+      expect(rows[7]).toMatchObject({ tool: 'unknown', outcome: 'error' });
+      expect(rows[7].error_code).toBeUndefined();
+      expect(rows[8].step).toEqual({
+        args: { uid: 10, value: { redacted: true, length: 'SENTINEL_SNAP_FILL'.length } },
+        non_replayable: true,
+      });
+      expect(rows[9].step).toEqual({
+        args: {
+          uids: [11, 12],
+          value_lengths: ['SENTINEL_SNAP_FORM_A'.length, 'SENTINEL_SNAP_FORM_B'.length],
+        },
+        non_replayable: true,
+      });
+      expect(rows[10].step).toEqual({
+        args: {
+          actions: [
+            {
+              action: 'fill',
+              uid: 13,
+              value: { redacted: true, length: 'SENTINEL_ACT_TYPE'.length },
+            },
+            {
+              action: 'type',
+              uid: 14,
+              keys: { redacted: true, length: 'SENTINEL_ACT_KEYS'.length },
+            },
+          ],
+        },
+        non_replayable: true,
+      });
+    });
   });
 
   describe('errors, refusals, cancels, aliases, and selector cap', () => {
@@ -638,6 +842,47 @@ describe('action-log', () => {
       expect(templateUrl('chrome://extensions')).toBeNull();
       expect(templateUrl('javascript:alert(1)')).toBeNull();
       expect(templateUrl('file:///etc/passwd')).toBeNull();
+
+      // Email, %40, base64url reset token, JWT, Salesforce 18-char ID, and NetSuite paths
+      expect(
+        templateUrl(
+          'https://example.com/users/jane.doe@example.com/a%40b.com/reset/rEsEt_ToKeN-01234567/jwt/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig/dotted/part1.part2.part3/sf/0015g00000XYZ123AA',
+        ),
+      ).toEqual({
+        host: 'example.com',
+        path: '/users/:id/:id/reset/:id/jwt/:id/dotted/:id/sf/:id',
+        query_keys: [],
+      });
+
+      expect(
+        templateUrl(
+          'https://1234567.app.netsuite.com/app/accounting/transactions/salesord.nl?id=99&user@mail=x&shortbare&longbaretokenvalue16',
+        ),
+      ).toEqual({
+        host: '1234567.app.netsuite.com',
+        path: '/app/accounting/transactions/salesord.nl',
+        query_keys: ['id', 'shortbare'],
+      });
+
+      expect(templateUrl('https://1234567.app.netsuite.com/pages/customerlogin.jsp')).toEqual({
+        host: '1234567.app.netsuite.com',
+        path: '/pages/customerlogin.jsp',
+        query_keys: [],
+      });
+    });
+
+    test('sanitizeSelector keeps structural attributes and redacts data literals', () => {
+      expect(
+        sanitizeSelector(
+          'input[id="user-id"][type="email"][autocomplete="username"][data-qa="login"][placeholder="Enter secret"]:text-is("Submit Secret")',
+        ),
+      ).toBe(
+        'input[id="user-id"][type="email"][autocomplete="username"][data-qa="login"][placeholder="*"]:text-is("*")',
+      );
+      expect(sanitizeSelector('//input[@role="textbox" and @value="SecretPass"]')).toBe(
+        '//input[@role="textbox" and @value="*"]',
+      );
+      expect(sanitizeSelector('div:contains(raw text (inner))')).toBe('div:contains("*")');
     });
   });
 
@@ -764,9 +1009,64 @@ describe('action-log', () => {
       const day2Rows = readJsonl(path.join(logDir, utcDayFilename(nowMs)));
       expect(day2Rows).toHaveLength(1);
       expect(day2Rows[0].tool).toBe('get_windows_and_tabs');
+
+      // Reopening a capped day file on restart writes no second marker and no extra lines.
+      const capDayMs = Date.UTC(2026, 11, 11, 10, 0, 0);
+      const restartedDir = path.join(root, 'action-log-restart');
+      const firstRun = new ActionLog({
+        dir: restartedDir,
+        switch: new ActionLogSwitch({
+          file: () => path.join(root, 'missing.json'),
+          env: () => ({}),
+        }),
+        maxLineBytes: 400,
+        maxDayBytes: 1200,
+        now: () => capDayMs,
+        bridgeVersion: () => '2.8.0',
+      });
+      for (let i = 0; i < 6; i++) {
+        firstRun.record({
+          startedAt: capDayMs + i,
+          finishedAt: capDayMs + i + 1,
+          session: { key: 's1', pane: null, session: null },
+          profile: 'work',
+          tool: 'get_windows_and_tabs',
+          tabId: null,
+          rawArgs: {},
+          result: { content: [{ type: 'text', text: '{"windows":[]}' }] },
+        });
+      }
+      await firstRun.flush();
+
+      const secondRun = new ActionLog({
+        dir: restartedDir,
+        switch: new ActionLogSwitch({
+          file: () => path.join(root, 'missing.json'),
+          env: () => ({}),
+        }),
+        maxLineBytes: 400,
+        maxDayBytes: 1200,
+        now: () => capDayMs + 1000,
+        bridgeVersion: () => '2.8.0',
+      });
+      secondRun.record({
+        startedAt: capDayMs + 1000,
+        finishedAt: capDayMs + 1002,
+        session: { key: 's2', pane: null, session: null },
+        profile: 'work',
+        tool: 'get_windows_and_tabs',
+        tabId: null,
+        rawArgs: {},
+        result: { content: [{ type: 'text', text: '{"windows":[]}' }] },
+      });
+      await secondRun.flush();
+
+      const restartRows = readJsonl(path.join(restartedDir, utcDayFilename(capDayMs)));
+      expect(restartRows.filter((r) => r.event === 'day_cap_reached')).toHaveLength(1);
+      expect(restartRows.every((r) => r.session?.key !== 's2')).toBe(true);
     });
 
-    test('creates no dir, file, or queue when disabled via config.json or env', async () => {
+    test('creates no dir, file, or queue when disabled via config.json, router, or non-boolean action_log', async () => {
       const root = trackTempDir();
       const logDirConfig = path.join(root, 'log-from-config');
       const configPath = path.join(root, 'config.json');
@@ -777,8 +1077,39 @@ describe('action-log', () => {
         switch: new ActionLogSwitch({ file: () => configPath, env: () => ({}) }),
         bridgeVersion: () => '2.8.0',
       });
-      logFromConfig.pruneOnStart();
-      logFromConfig.record({
+      jest.spyOn(profileRegistry, 'getConnectedProfiles').mockReturnValue(['work']);
+      jest.spyOn(profileRegistry, 'getActiveProfile').mockReturnValue('work');
+      jest.spyOn(profileRegistry, 'sendRequest').mockResolvedValue({
+        status: 'success',
+        data: { content: [{ type: 'text', text: '{"windows":[]}' }] },
+      });
+      const disabledRouter = createToolRouter({ actionLog: logFromConfig });
+      const res = await disabledRouter.handleToolCall('get_windows_and_tabs', {});
+      expect(res.isError).not.toBe(true);
+      expect(logFromConfig.pendingCount).toBe(0);
+      await logFromConfig.flush();
+      disabledRouter.close();
+      expect(fs.existsSync(logDirConfig)).toBe(false);
+
+      // Non-boolean "action_log": "off" fails closed and logs once per signature.
+      const offDir = path.join(root, 'log-from-nonbool');
+      const nonBoolConfig = path.join(root, 'nonbool-config.json');
+      fs.writeFileSync(nonBoolConfig, JSON.stringify({ action_log: 'off' }));
+      const nonBoolWarn = jest.fn<(msg: string) => void>();
+      const logFromNonBool = new ActionLog({
+        dir: offDir,
+        switch: new ActionLogSwitch({
+          file: () => nonBoolConfig,
+          env: () => ({}),
+          recheckMs: 0,
+          log: nonBoolWarn,
+        }),
+        bridgeVersion: () => '2.8.0',
+      });
+      expect(logFromNonBool.isEnabled()).toBe(false);
+      expect(logFromNonBool.isEnabled()).toBe(false);
+      expect(nonBoolWarn).toHaveBeenCalledTimes(1);
+      logFromNonBool.record({
         startedAt: 1000,
         finishedAt: 1005,
         session: { key: 's1', pane: null, session: null },
@@ -788,9 +1119,9 @@ describe('action-log', () => {
         rawArgs: {},
         result: { content: [{ type: 'text', text: '{"windows":[]}' }] },
       });
-      expect(logFromConfig.pendingCount).toBe(0);
-      await logFromConfig.flush();
-      expect(fs.existsSync(logDirConfig)).toBe(false);
+      expect(logFromNonBool.pendingCount).toBe(0);
+      await logFromNonBool.flush();
+      expect(fs.existsSync(offDir)).toBe(false);
 
       const logDirEnv = path.join(root, 'log-from-env');
       const logFromEnv = new ActionLog({
@@ -829,6 +1160,34 @@ describe('action-log', () => {
       expect(sw.isEnabled()).toBe(true);
       expect(sw.isEnabled()).toBe(true);
       expect(warnLog).toHaveBeenCalledTimes(1);
+    });
+
+    test('leaves tool result unchanged when actionLog.record throws inside the router hook', async () => {
+      const root = trackTempDir();
+      const throwingLog = new ActionLog({
+        dir: path.join(root, 'unused'),
+        switch: new ActionLogSwitch({
+          file: () => path.join(root, 'missing.json'),
+          env: () => ({}),
+        }),
+      });
+      jest.spyOn(throwingLog, 'record').mockImplementation(() => {
+        throw new Error('boom inside record');
+      });
+
+      jest.spyOn(profileRegistry, 'getConnectedProfiles').mockReturnValue(['work']);
+      jest.spyOn(profileRegistry, 'getActiveProfile').mockReturnValue('work');
+      jest.spyOn(profileRegistry, 'sendRequest').mockResolvedValue({
+        status: 'success',
+        data: { content: [{ type: 'text', text: JSON.stringify({ windows: [{ id: 42 }] }) }] },
+      });
+
+      const router = createToolRouter({ actionLog: throwingLog });
+      const res = await router.handleToolCall('get_windows_and_tabs', {});
+      router.close();
+
+      expect(res.isError).not.toBe(true);
+      expect(JSON.parse((res.content[0] as any).text)).toEqual({ windows: [{ id: 42 }] });
     });
 
     test('leaves tool result unchanged when write directory is unwritable and rate-limits error logs', async () => {

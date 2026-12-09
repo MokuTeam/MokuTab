@@ -2,10 +2,12 @@
  * Bridge-wide action log: one redacted JSON line per MCP tool call in
  * `<state dir>/action-log/YYYY-MM-DD.jsonl` (UTC date).
  *
- * Writes run through a single unawaited in-process async queue so logging never
- * delays or alters a tool result. Secret values (typed input, fill values,
- * JS source code, URL query/fragment values, basic-auth, function params,
- * vault/paste details, and read payloads) are never written to disk.
+ * Record building and disk writes are deferred off the tool call hot path and
+ * run through a single unawaited in-process async queue so logging never delays
+ * or alters a tool result. Secret values (typed input, fill values, search
+ * queries, wait text, non-allowlisted selector literals, JS source code, URL
+ * query/fragment values, basic-auth, function params, vault/paste details, and
+ * read payloads) are never written to disk.
  */
 
 import * as fs from 'fs';
@@ -15,11 +17,10 @@ import { performance } from 'perf_hooks';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { CORE_TOOL_NAMES } from '@mokuhub/mokutab-shared';
 import { configFile } from '../data-dir';
-import { readEnv } from '../env';
 import { updateStateDir } from '../update-checker';
+import { usesPasteOrVault } from './fn-definition';
 import { containsVaultRef, isJournalableTool, sanitizeToolArgs } from './fn-journal';
 import { serverVersion } from './server-identity';
-import { extractResultTabId } from './tab-leases';
 import { firstText, readContextBlock } from './tool-result';
 
 export const ACTION_LOG_DIR_ENV = 'MOKUTAB_ACTION_LOG_DIR';
@@ -35,9 +36,29 @@ export const ACTION_LOG_RECHECK_MS = 250;
 
 const MAX_PATH_CHARS = 500;
 const MAX_QUERY_KEYS = 50;
-const MAX_QUERY_KEY_CHARS = 100;
+const MAX_BARE_QUERY_KEY_CHARS = 16;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const DAY_FILE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})\.jsonl$/;
+
+const SAFE_TOOL_NAME = /^[a-z0-9_.-]{1,64}$/;
+const SAFE_ERROR_CODE = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
+const DIGIT_RUN_4 = /\d{4}/;
+const SAFE_QUERY_KEY = /^[A-Za-z0-9_.[\]-]{1,40}$/;
+const SAFE_ATTR_NAME = /^[A-Za-z0-9_:-]{1,64}$/;
+const SAFE_ACTION_TOKEN = /^[a-z_]{1,32}$/;
+const SAFE_ROLE_TOKEN = /^[a-zA-Z0-9_:-]{1,40}$/;
+
+const ALLOWED_SELECTOR_ATTRS: ReadonlySet<string> = new Set([
+  'name',
+  'id',
+  'type',
+  'role',
+  'for',
+  'autocomplete',
+  'data-testid',
+  'data-test',
+  'data-qa',
+]);
 
 const FN_TOOL_SET: ReadonlySet<string> = new Set([
   CORE_TOOL_NAMES.BROWSER.FN_LIST,
@@ -49,8 +70,8 @@ const FN_TOOL_SET: ReadonlySet<string> = new Set([
 ]);
 
 export function defaultActionLogDir(env: NodeJS.ProcessEnv = process.env): string {
-  const override = readEnv(ACTION_LOG_DIR_ENV, env);
-  return override ? path.resolve(override.trim()) : path.join(updateStateDir(), 'action-log');
+  const override = env[ACTION_LOG_DIR_ENV]?.trim();
+  return override ? path.resolve(override) : path.join(updateStateDir(), 'action-log');
 }
 
 export interface ActionLogSwitchIo {
@@ -81,8 +102,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 /**
  * Config switch for the action log: on by default, off when
  * MOKUTAB_ACTION_LOG=0 (or "false") or `"action_log": false` in config.json.
- * Mirrors module-switch.ts stat-cached config reading without touching disk
- * when the env var already disables logging.
+ * Non-boolean values of `"action_log"` fail closed (disabled, logged once);
+ * unparseable config.json keeps the last known state.
  */
 export class ActionLogSwitch {
   private enabled = true;
@@ -106,17 +127,10 @@ export class ActionLogSwitch {
   }
 
   isEnabled(): boolean {
-    const rawEnv = readEnv(ACTION_LOG_ENV, this.env())?.trim().toLowerCase();
+    const rawEnv = this.env()[ACTION_LOG_ENV]?.trim().toLowerCase();
     if (rawEnv === '0' || rawEnv === 'false') return false;
     this.refresh();
     return this.enabled;
-  }
-
-  reset(): void {
-    this.enabled = true;
-    this.signature = undefined;
-    this.reportedBad = null;
-    this.lastCheckAt = Number.NEGATIVE_INFINITY;
   }
 
   private statFile(file: string): FileSignature {
@@ -179,19 +193,19 @@ export class ActionLogSwitch {
     const value = parsed.action_log;
     if (value === undefined) {
       this.enabled = true;
+      this.reportedBad = null;
     } else if (typeof value === 'boolean') {
       this.enabled = value;
+      this.reportedBad = null;
     } else {
+      // Fail closed when "action_log" is present with an unrecognized value.
+      this.enabled = false;
       if (this.reportedBad !== signature) {
         this.reportedBad = signature;
-        this.log(`${file}: action_log is not true or false; using default true`);
+        this.log(`${file}: action_log is not true or false; failing closed (disabled)`);
       }
-      this.enabled = true;
     }
     this.signature = signature;
-    if (value === undefined || typeof value === 'boolean') {
-      this.reportedBad = null;
-    }
   }
 }
 
@@ -203,7 +217,9 @@ export interface TemplatedUrl {
 
 const UUID_SEGMENT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NUMERIC_SEGMENT = /^\d+$/;
-const HEX_ID_SEGMENT = /^(?:[0-9a-f]{16,}|(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{8,})$/i;
+const DOTTED_BASE64URL_SEGMENT = /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){2,}$/;
+const LONG_TOKEN_SEGMENT = /^[A-Za-z0-9_-]{16,}$/;
+const MIXED_ALNUM_SEGMENT = /^(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{8,}$/;
 
 function capString(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
@@ -229,10 +245,13 @@ function extractQueryKeys(rawQuery: string, out: string[]): void {
     if (!part) continue;
     if (out.length >= MAX_QUERY_KEYS) break;
     const eq = part.indexOf('=');
-    const rawKey = eq >= 0 ? part.slice(0, eq) : part;
+    const hasEq = eq >= 0;
+    const rawKey = hasEq ? part.slice(0, eq) : part;
     if (!rawKey) continue;
-    const decoded = capString(decodeKeyName(rawKey).trim(), MAX_QUERY_KEY_CHARS);
-    if (decoded && !out.includes(decoded)) {
+    const decoded = decodeKeyName(rawKey).trim();
+    if (!decoded || decoded.includes('@') || !SAFE_QUERY_KEY.test(decoded)) continue;
+    if (!hasEq && decoded.length >= MAX_BARE_QUERY_KEY_CHARS) continue;
+    if (!out.includes(decoded)) {
       out.push(decoded);
     }
   }
@@ -240,16 +259,25 @@ function extractQueryKeys(rawQuery: string, out: string[]): void {
 
 function templatePathSegment(segment: string): string {
   if (!segment) return segment;
-  if (NUMERIC_SEGMENT.test(segment) || UUID_SEGMENT.test(segment) || HEX_ID_SEGMENT.test(segment)) {
+  if (
+    NUMERIC_SEGMENT.test(segment) ||
+    UUID_SEGMENT.test(segment) ||
+    segment.includes('@') ||
+    /%40/i.test(segment) ||
+    segment.startsWith('eyJ') ||
+    DOTTED_BASE64URL_SEGMENT.test(segment) ||
+    LONG_TOKEN_SEGMENT.test(segment) ||
+    MIXED_ALNUM_SEGMENT.test(segment)
+  ) {
     return ':id';
   }
   return segment;
 }
 
 /**
- * Reduce an HTTP(S) URL to host, templated path, and query/fragment parameter
- * key names. Basic-auth, parameter values, and plain anchors are always dropped;
- * non-HTTP(S) URLs return null.
+ * Reduce an HTTP(S) URL to host, templated path, and allowlisted query/fragment
+ * parameter key names. Basic-auth, parameter values, bare token queries, and
+ * plain anchors are always dropped; non-HTTP(S) URLs return null.
  */
 export function templateUrl(raw: string): TemplatedUrl | null {
   if (typeof raw !== 'string') return null;
@@ -293,13 +321,128 @@ export function templateUrl(raw: string): TemplatedUrl | null {
   return { host, path: normalizedPath, query_keys: keys };
 }
 
+const TEXT_PSEUDO_PREFIX = /:(?:i?contains|has-text|text(?:-[a-z-]+)?)\(/iy;
+const CSS_ATTR_SELECTOR = /\[([A-Za-z0-9_.:-]+)\s*([~|^$*]?=)/y;
+const XPATH_ALLOWED_ATTR = /@([A-Za-z0-9_:-]+)\s*=\s*$/;
+
+function skipQuotedLiteral(text: string, quoteIndex: number): number {
+  const quote = text[quoteIndex];
+  let i = quoteIndex + 1;
+  while (i < text.length) {
+    if (text[i] === '\\' && i + 1 < text.length) {
+      i += 2;
+      continue;
+    }
+    if (text[i] === quote) return i + 1;
+    i += 1;
+  }
+  return text.length;
+}
+
+function consumeBalancedParenEnd(text: string, startAfterOpenParen: number): number {
+  let depth = 1;
+  let i = startAfterOpenParen;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '"' || ch === "'") {
+      i = skipQuotedLiteral(text, i);
+      continue;
+    }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+/**
+ * Strip literal data from CSS/XPath/text selectors while keeping structure.
+ * Quoted strings become "*" except values of allowlisted structural attributes;
+ * text pseudo-classes (:contains, :has-text, :text, ...) always become "*".
+ */
+export function sanitizeSelector(raw: string): string {
+  let out = '';
+  let i = 0;
+
+  while (i < raw.length) {
+    if (raw[i] === ':') {
+      TEXT_PSEUDO_PREFIX.lastIndex = i;
+      const pseudo = TEXT_PSEUDO_PREFIX.exec(raw);
+      if (pseudo) {
+        const closeParen = consumeBalancedParenEnd(raw, i + pseudo[0].length);
+        if (closeParen >= 0) {
+          out += `${pseudo[0]}"*")`;
+          i = closeParen + 1;
+          continue;
+        }
+        out += `${pseudo[0]}"*"`;
+        i = raw.length;
+        break;
+      }
+    }
+
+    if (raw[i] === '[') {
+      CSS_ATTR_SELECTOR.lastIndex = i;
+      const attrMatch = CSS_ATTR_SELECTOR.exec(raw);
+      if (attrMatch) {
+        const attrName = attrMatch[1];
+        const op = attrMatch[2];
+        let j = i + attrMatch[0].length;
+        while (j < raw.length && /\s/.test(raw[j])) j += 1;
+        if (j < raw.length && (raw[j] === '"' || raw[j] === "'")) {
+          j = skipQuotedLiteral(raw, j);
+          while (j < raw.length && /\s/.test(raw[j])) j += 1;
+          if (
+            j < raw.length &&
+            (raw[j] === 'i' || raw[j] === 's' || raw[j] === 'I' || raw[j] === 'S')
+          ) {
+            j += 1;
+            while (j < raw.length && /\s/.test(raw[j])) j += 1;
+          }
+        } else {
+          while (j < raw.length && raw[j] !== ']' && raw[j] !== '"' && raw[j] !== "'") j += 1;
+        }
+        if (j < raw.length && raw[j] === ']') {
+          if (ALLOWED_SELECTOR_ATTRS.has(attrName.toLowerCase())) {
+            out += raw.slice(i, j + 1);
+          } else {
+            out += `[${attrName}${op}"*"]`;
+          }
+          i = j + 1;
+          continue;
+        }
+      }
+    }
+
+    if (raw[i] === '"' || raw[i] === "'") {
+      const endQuote = skipQuotedLiteral(raw, i);
+      const before = raw.slice(Math.max(0, i - 48), i);
+      const xpathAttr = XPATH_ALLOWED_ATTR.exec(before);
+      if (xpathAttr && ALLOWED_SELECTOR_ATTRS.has(xpathAttr[1].toLowerCase())) {
+        out += raw.slice(i, endQuote);
+      } else {
+        out += '"*"';
+      }
+      i = endQuote;
+      continue;
+    }
+
+    out += raw[i];
+    i += 1;
+  }
+
+  return capString(out, ACTION_LOG_MAX_SELECTOR_CHARS);
+}
+
 export interface FnActionMeta {
   fn?: string;
   version?: number;
   phase?: string;
   status?: string;
-  hasPaste?: boolean;
-  hasVault?: boolean;
+  sensitive?: boolean;
   profile?: string | null;
 }
 
@@ -339,15 +482,6 @@ export interface ActionLogRecord {
   truncated?: true;
 }
 
-function definitionHasPasteOrVault(def: unknown): boolean {
-  if (!isRecord(def)) return false;
-  if (def.vault !== undefined) return true;
-  if (Array.isArray(def.steps) && def.steps.some((s) => isRecord(s) && s.type === 'paste')) {
-    return true;
-  }
-  return false;
-}
-
 function stringField(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
 }
@@ -382,6 +516,10 @@ function rawValueLength(value: unknown): number {
   }
 }
 
+function redactedMarker(value: unknown): { redacted: true; length: number } {
+  return { redacted: true, length: rawValueLength(value) };
+}
+
 function readPath(root: unknown, segments: Array<string | number>): unknown {
   let cur = root;
   for (const seg of segments) {
@@ -408,17 +546,17 @@ function writePath(
   cur[segments[segments.length - 1]] = value;
 }
 
-function capSelectors(value: unknown): unknown {
+function sanitizeSelectors(value: unknown): unknown {
   if (Array.isArray(value)) {
-    return value.map((item) => capSelectors(item));
+    return value.map((item) => sanitizeSelectors(item));
   }
   if (isRecord(value)) {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value)) {
       if ((k === 'selector' || k === 'cssScope') && typeof v === 'string') {
-        out[k] = capString(v, ACTION_LOG_MAX_SELECTOR_CHARS);
+        out[k] = sanitizeSelector(v);
       } else {
-        out[k] = capSelectors(v);
+        out[k] = sanitizeSelectors(v);
       }
     }
     return out;
@@ -427,18 +565,20 @@ function capSelectors(value: unknown): unknown {
 }
 
 function buildJournalStep(tool: string, rawArgs: Record<string, unknown>): Record<string, unknown> {
-  const sanitized = sanitizeToolArgs(tool, rawArgs);
-
+  // Hash JS directly without running sanitizeToolArgs (avoids copying up to 64 KB of code).
   if (tool === CORE_TOOL_NAMES.BROWSER.JAVASCRIPT) {
     const rawCode = typeof rawArgs.code === 'string' ? rawArgs.code : '';
     const codeSha256 = createHash('sha256').update(rawCode, 'utf8').digest('hex').slice(0, 16);
     const codeBytes = Buffer.byteLength(rawCode, 'utf8');
+    const hadUids = Array.isArray(rawArgs.uids) && rawArgs.uids.length > 0;
     return {
       code_sha256: codeSha256,
       code_bytes: codeBytes,
-      ...(sanitized.hadUids ? { had_uids: true } : {}),
+      ...(hadUids ? { had_uids: true } : {}),
     };
   }
+
+  const sanitized = sanitizeToolArgs(tool, rawArgs);
 
   if (tool === CORE_TOOL_NAMES.BROWSER.NAVIGATE) {
     const navArgs: Record<string, unknown> = {};
@@ -454,15 +594,35 @@ function buildJournalStep(tool: string, rawArgs: Record<string, unknown>): Recor
     return { args: navArgs };
   }
 
-  const stepArgs = capSelectors(sanitized.args) as Record<string, unknown>;
+  const stepArgs = sanitizeSelectors(sanitized.args) as Record<string, unknown>;
   for (const slot of sanitized.paramSlots) {
     const rawVal = readPath(rawArgs, slot.path);
-    writePath(stepArgs, slot.path, { redacted: true, length: rawValueLength(rawVal) });
+    writePath(stepArgs, slot.path, redactedMarker(rawVal));
   }
 
-  // Non-replayable fill/act tools drop typed values without creating paramSlots.
-  if (tool === CORE_TOOL_NAMES.BROWSER.SNAPSHOT_FILL && rawArgs.value !== undefined) {
-    stepArgs.value = { redacted: true, length: rawValueLength(rawArgs.value) };
+  // Redact free-text arguments that fn-journal keeps verbatim for drafting.
+  if (tool === CORE_TOOL_NAMES.BROWSER.SEARCH_PAGE && rawArgs.query !== undefined) {
+    stepArgs.query = redactedMarker(rawArgs.query);
+  } else if (tool === CORE_TOOL_NAMES.BROWSER.SNAPSHOT_WAIT_FOR) {
+    if (rawArgs.text !== undefined) {
+      stepArgs.text = redactedMarker(rawArgs.text);
+    }
+    if (typeof stepArgs.role === 'string' && !SAFE_ROLE_TOKEN.test(stepArgs.role)) {
+      stepArgs.role = redactedMarker(stepArgs.role);
+    }
+  } else if (tool === CORE_TOOL_NAMES.BROWSER.COMPUTER) {
+    if (typeof stepArgs.action === 'string' && !SAFE_ACTION_TOKEN.test(stepArgs.action)) {
+      stepArgs.action = redactedMarker(stepArgs.action);
+    }
+    if (rawArgs.action === 'wait' && rawArgs.text !== undefined) {
+      stepArgs.text = redactedMarker(rawArgs.text);
+    }
+  } else if (tool === CORE_TOOL_NAMES.BROWSER.FIND_ELEMENTS && Array.isArray(stepArgs.attributes)) {
+    stepArgs.attributes = stepArgs.attributes.map((item) =>
+      typeof item === 'string' && SAFE_ATTR_NAME.test(item) ? item : redactedMarker(item),
+    );
+  } else if (tool === CORE_TOOL_NAMES.BROWSER.SNAPSHOT_FILL && rawArgs.value !== undefined) {
+    stepArgs.value = redactedMarker(rawArgs.value);
   } else if (tool === CORE_TOOL_NAMES.BROWSER.SNAPSHOT_FILL_FORM && Array.isArray(rawArgs.fields)) {
     stepArgs.value_lengths = rawArgs.fields.map((field: any) => rawValueLength(field?.value));
   } else if (
@@ -474,9 +634,12 @@ function buildJournalStep(tool: string, rawArgs: Record<string, unknown>): Recor
       const rawAct = rawArgs.actions[i];
       const outAct = stepArgs.actions[i];
       if (!isRecord(rawAct) || !isRecord(outAct)) continue;
-      for (const key of ['value', 'text', 'keys'] as const) {
+      if (typeof outAct.action === 'string' && !SAFE_ACTION_TOKEN.test(outAct.action)) {
+        outAct.action = redactedMarker(outAct.action);
+      }
+      for (const key of ['value', 'text', 'keys', 'query', 'promptText'] as const) {
         if (rawAct[key] !== undefined) {
-          outAct[key] = { redacted: true, length: rawValueLength(rawAct[key]) };
+          outAct[key] = redactedMarker(rawAct[key]);
         }
       }
     }
@@ -540,14 +703,13 @@ function extractUrlInfo(
   tool: string,
   rawArgs: Record<string, unknown>,
   parsedResult: Record<string, unknown> | null,
-  result: CallToolResult,
+  trailingCtx: Record<string, unknown> | null,
 ): { host: string | null; path: string | null; query_keys: string[] } {
   const ctx = isRecord(parsedResult?.context)
     ? parsedResult!.context
     : isRecord(parsedResult?._context)
       ? parsedResult!._context
       : null;
-  const trailingCtx = readContextBlock(result);
   const candidates: unknown[] = [ctx?.url, trailingCtx?.url];
 
   if (!FN_TOOL_SET.has(tool)) {
@@ -576,12 +738,18 @@ function extractUrlInfo(
 function extractTabId(
   inputTabId: number | null,
   parsedResult: Record<string, unknown> | null,
-  result: CallToolResult,
+  trailingCtx: Record<string, unknown> | null,
+  isError: boolean,
 ): number | null {
   if (isTabId(inputTabId)) return inputTabId;
-  const fromResult = extractResultTabId(result);
-  if (fromResult !== null) return fromResult;
+  if (isError) return null;
+  if (trailingCtx) {
+    if (isTabId(trailingCtx.tab_id)) return trailingCtx.tab_id;
+    if (isTabId(trailingCtx.tabId)) return trailingCtx.tabId;
+  }
   if (!parsedResult) return null;
+  if (isTabId(parsedResult.tabId)) return parsedResult.tabId;
+  if (isTabId(parsedResult.tab_id)) return parsedResult.tab_id;
   const ctx = isRecord(parsedResult.context)
     ? parsedResult.context
     : isRecord(parsedResult._context)
@@ -589,8 +757,8 @@ function extractTabId(
       : null;
   if (isTabId(ctx?.tab_id)) return ctx!.tab_id;
   if (isTabId(ctx?.tabId)) return ctx!.tabId;
-  if (isTabId(parsedResult.window && (parsedResult.window as any).tabId)) {
-    return (parsedResult.window as any).tabId;
+  if (isRecord(parsedResult.window) && isTabId(parsedResult.window.tabId)) {
+    return parsedResult.window.tabId;
   }
   return null;
 }
@@ -603,7 +771,7 @@ function extractErrorCode(
   const err = parsedResult.error;
   if (!isRecord(err)) return undefined;
   const code = stringField(err.code);
-  if (!code || !/^[A-Za-z0-9_.-]{1,64}$/.test(code)) return undefined;
+  if (!code || !SAFE_ERROR_CODE.test(code) || DIGIT_RUN_4.test(code)) return undefined;
   return code;
 }
 
@@ -620,15 +788,19 @@ export function buildActionLogRecord(
   bridgeVersion: string = defaultBridgeVersion(),
 ): ActionLogRecord {
   const rawArgs = isRecord(input.rawArgs) ? input.rawArgs : {};
+  const tool = SAFE_TOOL_NAME.test(input.tool) ? input.tool : 'unknown';
   const parsedResult = parseResultJson(input.result);
+  const trailingCtx =
+    Array.isArray(input.result?.content) && input.result.content.length > 1
+      ? readContextBlock(input.result)
+      : null;
   const outcome: 'ok' | 'error' = input.result?.isError === true ? 'error' : 'ok';
   const errorCode = extractErrorCode(outcome, parsedResult);
 
   const isVaultOrPaste =
     containsVaultRef(rawArgs) ||
-    input.fnMeta?.hasVault === true ||
-    input.fnMeta?.hasPaste === true ||
-    definitionHasPasteOrVault(rawArgs.definition);
+    input.fnMeta?.sensitive === true ||
+    usesPasteOrVault(rawArgs.definition);
 
   let tabId: number | null = null;
   let host: string | null = null;
@@ -639,7 +811,7 @@ export function buildActionLogRecord(
   if (isVaultOrPaste) {
     const fnName =
       stringField(input.fnMeta?.fn) ??
-      (FN_TOOL_SET.has(input.tool)
+      (FN_TOOL_SET.has(tool)
         ? (stringField(parsedResult?.function) ??
           stringField(parsedResult?.saved) ??
           stringField(rawArgs.name) ??
@@ -649,16 +821,16 @@ export function buildActionLogRecord(
       step = { fn: fnName };
     }
   } else {
-    tabId = extractTabId(input.tabId, parsedResult, input.result);
-    const urlInfo = extractUrlInfo(input.tool, rawArgs, parsedResult, input.result);
+    tabId = extractTabId(input.tabId, parsedResult, trailingCtx, outcome === 'error');
+    const urlInfo = extractUrlInfo(tool, rawArgs, parsedResult, trailingCtx);
     host = urlInfo.host;
     templatedPath = urlInfo.path;
     queryKeys = urlInfo.query_keys;
 
-    if (FN_TOOL_SET.has(input.tool)) {
-      step = buildFnStep(input.tool, rawArgs, input.fnMeta, parsedResult);
-    } else if (isJournalableTool(input.tool)) {
-      step = buildJournalStep(input.tool, rawArgs);
+    if (FN_TOOL_SET.has(tool)) {
+      step = buildFnStep(tool, rawArgs, input.fnMeta, parsedResult);
+    } else if (isJournalableTool(tool)) {
+      step = buildJournalStep(tool, rawArgs);
     }
   }
 
@@ -673,7 +845,7 @@ export function buildActionLogRecord(
       session: input.session.session,
     },
     profile: input.profile,
-    tool: input.tool,
+    tool,
     tab_id: tabId,
     host,
     path: templatedPath,
@@ -775,6 +947,8 @@ export class ActionLog {
 
   private pending: QueuedLine[] = [];
   private drainPromise: Promise<void> | null = null;
+  private deferredCount = 0;
+  private deferredWaiters: Array<() => void> = [];
   private currentDir: string | null = null;
   private currentDay: string | null = null;
   private currentDayBytes = 0;
@@ -800,36 +974,54 @@ export class ActionLog {
   }
 
   get pendingCount(): number {
-    return this.pending.length;
+    return this.pending.length + this.deferredCount;
   }
 
   isEnabled(): boolean {
     return this.switch.isEnabled();
   }
 
-  /** Record one tool call without awaiting disk I/O or throwing. */
+  /** Defer record building and enqueueing off the hot path; never throws. */
   record(input: ActionLogCallInput): void {
     try {
       if (!this.switch.isEnabled()) return;
-      const record = buildActionLogRecord(input, this.bridgeVersion());
-      const line = serializeCappedLine(record, this.maxLineBytes);
-      const dayKey = utcDayKey(new Date(input.finishedAt));
-      const dir = this.resolveDir();
-      if (this.pending.length >= ACTION_LOG_MAX_PENDING) {
-        this.reportError('queue_full', 'action log queue is full; dropping record');
-        return;
-      }
-      this.pending.push({ dir, dayKey, ts: input.finishedAt, line });
-      this.scheduleDrain();
+      this.deferredCount += 1;
+      const timer = setImmediate(() => {
+        try {
+          const record = buildActionLogRecord(input, this.bridgeVersion());
+          const line = serializeCappedLine(record, this.maxLineBytes);
+          const dayKey = utcDayKey(new Date(input.finishedAt));
+          const dir = this.resolveDir();
+          if (this.pending.length >= ACTION_LOG_MAX_PENDING) {
+            this.reportError('queue_full', 'action log queue is full; dropping record');
+            return;
+          }
+          this.pending.push({ dir, dayKey, ts: input.finishedAt, line });
+          this.scheduleDrain();
+        } catch (err: any) {
+          this.reportError('build', err?.message || String(err));
+        } finally {
+          this.deferredCount -= 1;
+          if (this.deferredCount === 0 && this.deferredWaiters.length > 0) {
+            for (const resolve of this.deferredWaiters.splice(0)) resolve();
+          }
+        }
+      });
+      timer.unref?.();
     } catch (err: any) {
-      this.reportError('build', err?.message || String(err));
+      this.reportError('schedule', err?.message || String(err));
     }
   }
 
-  /** Wait until all queued writes finish (for tests). */
+  /** Wait until all deferred builds and queued writes finish (for tests). */
   async flush(): Promise<void> {
-    while (this.drainPromise) {
-      await this.drainPromise;
+    while (this.deferredCount > 0 || this.drainPromise) {
+      if (this.deferredCount > 0) {
+        await new Promise<void>((resolve) => this.deferredWaiters.push(resolve));
+      }
+      if (this.drainPromise) {
+        await this.drainPromise;
+      }
     }
   }
 
@@ -848,18 +1040,6 @@ export class ActionLog {
     } catch (err: any) {
       this.reportError('prune', err?.message || String(err));
     }
-  }
-
-  /** @internal Reset cached state for tests. */
-  resetForTest(): void {
-    this.switch.reset();
-    this.pending = [];
-    this.currentDir = null;
-    this.currentDay = null;
-    this.currentDayBytes = 0;
-    this.currentDayCapped = false;
-    this.lastPrunedDay = null;
-    this.lastErrorByKind.clear();
   }
 
   private scheduleDrain(): void {
@@ -887,7 +1067,7 @@ export class ActionLog {
   private async writeOne(item: QueuedLine): Promise<void> {
     const filePath = path.join(item.dir, `${item.dayKey}.jsonl`);
     if (item.dir !== this.currentDir || item.dayKey !== this.currentDay) {
-      await fs.promises.mkdir(item.dir, { recursive: true });
+      await fs.promises.mkdir(item.dir, { recursive: true, mode: 0o700 });
       if (item.dir !== this.currentDir || item.dayKey !== this.lastPrunedDay) {
         await this.pruneInDir(item.dir, new Date(item.ts));
         this.lastPrunedDay = item.dayKey;
@@ -902,7 +1082,9 @@ export class ActionLog {
       this.currentDir = item.dir;
       this.currentDay = item.dayKey;
       this.currentDayBytes = existingSize;
-      this.currentDayCapped = existingSize >= this.maxDayBytes;
+      // Reopening a file that already reached the cap stops at once without a second marker.
+      this.currentDayCapped =
+        existingSize > 0 && existingSize + this.maxLineBytes > this.maxDayBytes;
     }
 
     if (this.currentDayCapped) return;
@@ -920,12 +1102,12 @@ export class ActionLog {
           cap_bytes: this.maxDayBytes,
           bytes: this.currentDayBytes,
         }) + '\n';
-      await fs.promises.appendFile(filePath, marker, 'utf8');
+      await fs.promises.appendFile(filePath, marker, { encoding: 'utf8', mode: 0o600 });
       this.currentDayBytes += Buffer.byteLength(marker, 'utf8');
       return;
     }
 
-    await fs.promises.appendFile(filePath, item.line, 'utf8');
+    await fs.promises.appendFile(filePath, item.line, { encoding: 'utf8', mode: 0o600 });
     this.currentDayBytes += lineBytes;
   }
 
@@ -969,7 +1151,3 @@ export class ActionLog {
 }
 
 export const bridgeActionLog = new ActionLog();
-
-export function resetActionLogForTest(): void {
-  bridgeActionLog.resetForTest();
-}

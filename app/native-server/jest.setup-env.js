@@ -57,8 +57,6 @@ for (const name of [
   'MOKUTAB_AGENT_PANE',
   'MOKUTAB_AGENT_SESSION',
   'MOKUTAB_ACTION_LOG',
-  'WORKATOMCP_ACTION_LOG',
-  'WORKATOMCP_ACTION_LOG_DIR',
 ]) {
   delete process.env[name];
 }
