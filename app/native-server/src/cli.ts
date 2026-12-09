@@ -236,6 +236,7 @@ program
   .option('--days <n>', 'Number of UTC days to scan (default: 14)')
   .option('--json', 'Output insights as JSON')
   .option('--dir <path>', 'Action log directory override')
+  .option('--no-registry', 'Skip reading the saved function registry for coverage hints')
   .action(async (options) => {
     try {
       let days: number | undefined;
@@ -243,18 +244,20 @@ program
         days = Number(options.days);
         if (!Number.isInteger(days) || days < 1) {
           console.error(colorText('Error: --days must be a positive integer', 'red'));
-          process.exit(1);
+          process.exitCode = 1;
+          return;
         }
       }
       const exitCode = await runInsights({
         days,
         json: Boolean(options.json),
         dir: options.dir,
+        registry: options.registry === false ? null : undefined,
       });
-      process.exit(exitCode);
+      process.exitCode = exitCode;
     } catch (error: any) {
       console.error(colorText(`Insights failed: ${error.message}`, 'red'));
-      process.exit(1);
+      process.exitCode = 1;
     }
   });
 
