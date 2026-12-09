@@ -4,6 +4,12 @@ All notable changes to MokuTab, called WorkatoMCP before 2.0. Versions refer to 
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions. Dates are the commit dates of the corresponding release.
 
+## Unreleased
+
+### Added
+
+- **Action log insights (`mokutab-bridge insights`).** Added a read-only streaming analyzer (`action-insights.ts`) and CLI command (`insights [--days <n>] [--json] [--dir <path>]`) that scans the last N UTC day files (default 14) one file at a time without starting the bridge. Reports maximal 3 to 12 step action sequences repeated across 3+ sessions (ranked by `support * length`, with read-only coverage hints from the saved function registry), stuck error points (3+ errors per `host + path + tool + error_code`), and per-session retry loops (3+ identical tokens within 2 minutes), each capped at 20. Exits 0 with `"no action log yet"` when the log directory does not exist.
+
 ## bridge 2.9.0 · shared 2.9.0 (2026-12-09)
 
 ### Added
