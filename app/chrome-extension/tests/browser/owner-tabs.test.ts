@@ -1,9 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   MAX_HIGHLIGHT_ELEMENTS,
+  OWNER_REVIEW_WINDOW_KEY,
   OWNER_TABS_KEY,
   OWNER_TAB_DONE_MESSAGE,
   closeOwnerSet,
+  gatherOwnerSets,
   installOwnerTabListeners,
   listOwnerTabs,
   noteOwnerTab,
@@ -110,6 +112,18 @@ beforeEach(() => {
     }),
     remove: vi.fn(async (id: number) => {
       tabs.delete(id);
+    }),
+    query: vi.fn(async (filter: { windowId?: number }) =>
+      [...tabs.entries()]
+        .filter(([, tab]) => filter.windowId === undefined || tab.windowId === filter.windowId)
+        .map(([id, tab]) => ({ id, windowId: tab.windowId, url: tab.url })),
+    ),
+    move: vi.fn(async (tabIds: number[], props: { windowId: number }) => {
+      for (const tabId of tabIds) tabs.get(tabId)!.windowId = props.windowId;
+      // Chrome closes a window once its last tab is moved out.
+      for (const windowId of [...windows]) {
+        if (![...tabs.values()].some((tab) => tab.windowId === windowId)) windows.delete(windowId);
+      }
     }),
     onUpdated: {
       addListener: (fn: any) => updated.push(fn),
@@ -476,5 +490,116 @@ describe('the tool', () => {
     expect(result.isError).toBe(true);
     const bad = await ownerTabsTool.execute({ action: 'zap' });
     expect(bad.isError).toBe(true);
+  });
+});
+
+describe('review window: one window for every owner set', () => {
+  it("a second set opens as a tab group in the first set's window, not a new window", async () => {
+    const first = await openOwnerTabs({ set: 'acme/one', tabs: [{ url: url('a') }] });
+    const second = await openOwnerTabs({
+      set: 'acme/two',
+      tabs: [{ url: url('b') }, { url: url('c') }],
+    });
+    expect(first.window_id).toBe(10);
+    expect(second.window_id).toBe(10);
+    expect(chromeAny.windows.create).toHaveBeenCalledTimes(1);
+    expect(chromeAny.tabs.create).toHaveBeenCalledWith({
+      windowId: 10,
+      url: url('b'),
+      active: false,
+    });
+    expect(groupCalls.map((call) => call.title)).toEqual(['acme/one', 'acme/two']);
+    expect(store[OWNER_REVIEW_WINDOW_KEY]).toBe(10);
+  });
+
+  it('new_window:true gives the set its own window; the next set still goes to the review window', async () => {
+    await openOwnerTabs({ set: 'shared', tabs: [{ url: url('a') }] });
+    const own = await openOwnerTabs({ set: 'apart', tabs: [{ url: url('b') }], new_window: true });
+    const next = await openOwnerTabs({ set: 'later', tabs: [{ url: url('c') }] });
+    expect(own.window_id).toBe(11);
+    expect(next.window_id).toBe(10);
+    // Adding to the set apart keeps it in its own window.
+    const added = await openOwnerTabs({ set: 'apart', tabs: [{ url: url('d') }] });
+    expect(added.window_id).toBe(11);
+    expect(store[OWNER_REVIEW_WINDOW_KEY]).toBe(10);
+  });
+
+  it('a closed review window is opened again once, by the next set', async () => {
+    await openOwnerTabs({ set: 'one', tabs: [{ url: url('a') }] });
+    windows.delete(10);
+    tabs.clear();
+    const two = await openOwnerTabs({ set: 'two', tabs: [{ url: url('b') }] });
+    const three = await openOwnerTabs({ set: 'three', tabs: [{ url: url('c') }] });
+    expect(two.window_id).toBe(11);
+    expect(three.window_id).toBe(11);
+    expect(chromeAny.windows.create).toHaveBeenCalledTimes(2);
+  });
+
+  it('the browser start forgets the review window with the sets', async () => {
+    installOwnerTabListeners();
+    await openOwnerTabs({ set: 'one', tabs: [{ url: url('a') }] });
+    startups.forEach((fn) => fn());
+    await new Promise((r) => setTimeout(r, 10));
+    expect(store[OWNER_REVIEW_WINDOW_KEY]).toBeNull();
+  });
+});
+
+describe('gather', () => {
+  /** Sets opened before the review window existed: each in a window of its own. */
+  async function openTwoOldSets() {
+    await openOwnerTabs({ set: 'old-a', tabs: [{ url: url('a') }, { url: url('a2') }] });
+    store[OWNER_REVIEW_WINDOW_KEY] = null;
+    await openOwnerTabs({ set: 'old-b', tabs: [{ url: url('b') }] });
+    store[OWNER_REVIEW_WINDOW_KEY] = null;
+    await openOwnerTabs({ set: 'new-c', tabs: [{ url: url('c') }] }); // window 12 becomes the review window
+  }
+
+  it('moves sets whose window holds only owner tabs into the review window, grouped again', async () => {
+    await openTwoOldSets();
+    groupCalls = [];
+    const result = await gatherOwnerSets();
+    expect(result.window_id).toBe(12);
+    expect(result.moved).toEqual([
+      { set: 'old-a', tabs: 2 },
+      { set: 'old-b', tabs: 1 },
+    ]);
+    expect(result.kept).toEqual([]);
+    expect([...tabs.values()].every((tab) => tab.windowId === 12)).toBe(true);
+    expect(groupCalls.map((call) => call.title)).toEqual(['old-a', 'old-b']);
+    expect((await listOwnerTabs({})).sets.every((set) => set.window_id === 12)).toBe(true);
+    // Idempotent: a second gather moves nothing.
+    expect((await gatherOwnerSets()).moved).toEqual([]);
+  });
+
+  it("keeps a set whose window also holds the owner's own tabs, and a set opened with new_window", async () => {
+    await openTwoOldSets();
+    tabs.set(500, { windowId: 10, url: url('mine') }); // the owner's own tab beside old-a
+    await openOwnerTabs({ set: 'apart', tabs: [{ url: url('d') }], new_window: true });
+    const result = await gatherOwnerSets();
+    expect(result.moved).toEqual([{ set: 'old-b', tabs: 1 }]);
+    expect(result.kept.map((entry) => entry.set).sort()).toEqual(['apart', 'old-a']);
+    expect(tabs.get(500)!.windowId).toBe(10);
+    expect(tabs.get(100)!.windowId).toBe(10);
+  });
+
+  it('without a review window, the first set window that holds only owner tabs becomes it', async () => {
+    await openOwnerTabs({ set: 'old-a', tabs: [{ url: url('a') }] });
+    store[OWNER_REVIEW_WINDOW_KEY] = null;
+    await openOwnerTabs({ set: 'old-b', tabs: [{ url: url('b') }] });
+    store[OWNER_REVIEW_WINDOW_KEY] = null;
+    const result = await gatherOwnerSets();
+    expect(result.window_id).toBe(10);
+    expect(result.moved).toEqual([{ set: 'old-b', tabs: 1 }]);
+    expect(store[OWNER_REVIEW_WINDOW_KEY]).toBe(10);
+  });
+
+  it('is reachable as action gather of the tool', async () => {
+    const reply = await ownerTabsTool.execute({ action: 'gather' });
+    expect(reply.isError).toBe(false);
+    expect(JSON.parse((reply.content[0] as any).text)).toEqual({
+      window_id: null,
+      moved: [],
+      kept: [],
+    });
   });
 });

@@ -19,6 +19,8 @@ import { groupAgentTabs } from './agent-tabs';
 import { heldByPersonErrorPayload, isHeldTab } from './held-tabs';
 
 export const OWNER_TABS_KEY = 'ownerTabSets';
+/** The one window that owner sets share unless they are opened with new_window. */
+export const OWNER_REVIEW_WINDOW_KEY = 'ownerReviewWindow';
 export const MAX_SET_NAME_CHARS = 40;
 export const MAX_TABS_PER_CALL = 20;
 export const MAX_NOTE_CHARS = 500;
@@ -37,6 +39,8 @@ export interface OwnerTabEntry {
 
 export interface OwnerSet {
   windowId: number | null;
+  /** Opened with new_window: the set keeps a window of its own and gather leaves it there. */
+  ownWindow?: boolean;
   tabs: Record<string, OwnerTabEntry>;
 }
 
@@ -366,14 +370,51 @@ function waitForLoad(tabId: number): Promise<void> {
   });
 }
 
+// ---------------------------------------------------------------------------
+// The review window: every owner set shares it, so the owner gets one window
+// with a tab group per set instead of a window per set.
+// ---------------------------------------------------------------------------
+
+/** The review window's id while it is still open as a normal window, else null. */
+async function liveReviewWindow(): Promise<number | null> {
+  try {
+    const stored = await chrome.storage.local.get(OWNER_REVIEW_WINDOW_KEY);
+    const windowId = stored?.[OWNER_REVIEW_WINDOW_KEY];
+    if (typeof windowId !== 'number') return null;
+    const window = await chrome.windows.get(windowId);
+    return window?.type === undefined || window.type === 'normal' ? windowId : null;
+  } catch {
+    return null; // The window is gone.
+  }
+}
+
+async function rememberReviewWindow(windowId: number): Promise<void> {
+  await chrome.storage.local.set({ [OWNER_REVIEW_WINDOW_KEY]: windowId });
+}
+
+async function forgetReviewWindow(): Promise<void> {
+  await chrome.storage.local.set({ [OWNER_REVIEW_WINDOW_KEY]: null });
+}
+
+async function liveWindowOrNull(windowId: number | null): Promise<number | null> {
+  if (windowId === null) return null;
+  try {
+    await chrome.windows.get(windowId);
+    return windowId;
+  } catch {
+    return null;
+  }
+}
+
 /** open and add: put tabs into the set's window, in a group titled with the set. */
 export async function openOwnerTabs(
-  args: { set?: unknown; tabs?: unknown; focus?: unknown },
+  args: { set?: unknown; tabs?: unknown; focus?: unknown; new_window?: unknown },
   mode: 'open' | 'add' = 'open',
 ): Promise<{ set: string; window_id: number; tabs: OpenedOwnerTab[] }> {
   const name = setName(args?.set);
   const inputs = tabInputs(args?.tabs);
   const focus = args?.focus === true;
+  const newWindow = args?.new_window === true;
 
   // The registry lock is held while tabs are created, not while they load.
   const opened = await exclusive(async () => {
@@ -384,14 +425,11 @@ export async function openOwnerTabs(
     }
     const set: OwnerSet = getSet(registry, name) ?? { windowId: null, tabs: {} };
 
-    let windowId = set.windowId;
-    if (windowId !== null) {
-      try {
-        await chrome.windows.get(windowId);
-      } catch {
-        windowId = null; // The window is gone: a new one is opened.
-      }
-    }
+    // A set that is open stays in its window. A new set (or one whose window is gone)
+    // goes to the review window, or opens it; with new_window it gets a window of its own.
+    let windowId = await liveWindowOrNull(set.windowId);
+    const sharesReviewWindow = !newWindow && !(windowId !== null && set.ownWindow);
+    if (windowId === null && sharesReviewWindow) windowId = await liveReviewWindow();
 
     const created: Array<{ tabId: number; input: (typeof inputs)[number] }> = [];
     let failure: Error | null = null;
@@ -404,6 +442,7 @@ export async function openOwnerTabs(
           throw new Error('Chrome did not return the new window and its tab.');
         }
         windowId = win.id;
+        if (sharesReviewWindow) await rememberReviewWindow(win.id);
         created.push({ tabId: first.id, input: inputs[0] });
         rest = inputs.slice(1);
       } else if (focus) {
@@ -420,6 +459,10 @@ export async function openOwnerTabs(
 
     // Whatever was opened is registered, even after a failure, so close can reach it.
     if (created.length > 0 && windowId !== null) {
+      if (set.windowId !== windowId) {
+        if (sharesReviewWindow) delete set.ownWindow;
+        else set.ownWindow = true;
+      }
       set.windowId = windowId;
       for (const { tabId, input } of created) {
         set.tabs[String(tabId)] = {
@@ -453,6 +496,70 @@ export async function openOwnerTabs(
     }),
   );
   return { set: name, window_id: opened.windowId, tabs };
+}
+
+/**
+ * gather: move the open sets into the review window. A set moves only when its window
+ * holds nothing but owner tabs, so none of the owner's own tabs is moved and the emptied
+ * window closes by itself; a set opened with new_window stays where it is.
+ */
+export async function gatherOwnerSets(): Promise<{
+  window_id: number | null;
+  moved: Array<{ set: string; tabs: number }>;
+  kept: Array<{ set: string; reason: string }>;
+}> {
+  return exclusive(async () => {
+    const registry = await readRegistry();
+    await prune(registry);
+    const ownerTabIds = new Set(Object.values(registry).flatMap((set) => Object.keys(set.tabs)));
+    let reviewWindow = await liveReviewWindow();
+    const moved: Array<{ set: string; tabs: number }> = [];
+    const kept: Array<{ set: string; reason: string }> = [];
+    for (const [name, set] of Object.entries(registry)) {
+      const setWindow = await liveWindowOrNull(set.windowId);
+      if (setWindow === null || setWindow === reviewWindow) continue;
+      if (set.ownWindow) {
+        kept.push({ set: name, reason: 'opened with new_window' });
+        continue;
+      }
+      const windowTabs = await chrome.tabs.query({ windowId: setWindow });
+      const otherTabs = windowTabs.filter((tab) => !ownerTabIds.has(String(tab.id)));
+      if (otherTabs.length > 0) {
+        kept.push({
+          set: name,
+          reason: `its window also holds ${otherTabs.length} tab(s) that are not owner tabs`,
+        });
+        continue;
+      }
+      if (reviewWindow === null) {
+        // No review window yet: this set's window becomes it.
+        reviewWindow = setWindow;
+        await rememberReviewWindow(setWindow);
+        continue;
+      }
+      const setTabIds = windowTabs
+        .map((tab) => tab.id)
+        .filter(
+          (tabId): tabId is number =>
+            typeof tabId === 'number' && Object.hasOwn(set.tabs, String(tabId)),
+        );
+      try {
+        await chrome.tabs.move(setTabIds, { windowId: reviewWindow, index: -1 });
+      } catch (error) {
+        kept.push({ set: name, reason: error instanceof Error ? error.message : String(error) });
+        continue;
+      }
+      set.windowId = reviewWindow;
+      try {
+        await groupAgentTabs({ tabIds: setTabIds, title: name });
+      } catch {
+        // Without the tabGroups permission the tabs stay ungrouped.
+      }
+      moved.push({ set: name, tabs: setTabIds.length });
+    }
+    await writeRegistry(registry);
+    return { window_id: reviewWindow, moved, kept };
+  });
 }
 
 /** note: change a tab's banner and highlight. A given empty string clears that field. */
@@ -588,7 +695,11 @@ async function onTabLoaded(tabId: number): Promise<void> {
 
 /** Tab ids start over with the browser: a stored id could now name one of the user's tabs. */
 function onBrowserStart(): Promise<void> {
-  return exclusive(() => writeRegistry({}));
+  // Window ids start over too, so the review window is forgotten with the sets.
+  return exclusive(async () => {
+    await writeRegistry({});
+    await forgetReviewWindow();
+  });
 }
 
 function onTabRemoved(tabId: number): Promise<void> {

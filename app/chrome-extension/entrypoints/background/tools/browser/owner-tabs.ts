@@ -1,7 +1,13 @@
 import { createErrorResponse, type ToolResult } from '@/common/tool-handler';
 import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES } from '@mokuhub/mokutab-shared';
-import { closeOwnerSet, listOwnerTabs, noteOwnerTab, openOwnerTabs } from '../../owner-tabs';
+import {
+  closeOwnerSet,
+  gatherOwnerSets,
+  listOwnerTabs,
+  noteOwnerTab,
+  openOwnerTabs,
+} from '../../owner-tabs';
 import { HELD_BY_PERSON_CODE, heldByPersonToolResult } from '../../held-tabs';
 
 /**
@@ -29,8 +35,13 @@ class OwnerTabsTool extends BaseBrowserToolExecutor {
         case 'close':
           body = await closeOwnerSet(args);
           break;
+        case 'gather':
+          body = await gatherOwnerSets();
+          break;
         default:
-          return createErrorResponse("action must be 'open', 'add', 'note', 'list' or 'close'.");
+          return createErrorResponse(
+            "action must be 'open', 'add', 'note', 'list', 'close' or 'gather'.",
+          );
       }
       return { content: [{ type: 'text', text: JSON.stringify(body) }], isError: false };
     } catch (error) {

@@ -4,6 +4,12 @@ All notable changes to MokuTab, called WorkatoMCP before 2.0. Versions refer to 
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions. Dates are the commit dates of the corresponding release.
 
+## Unreleased
+
+### Changed
+
+- **Owner sets share one review window.** `chrome_owner_tabs` `open` puts a new set, as its own tab group, into the profile's review window: one window that every owner set shares, reused while it is open and opened once when it is not, instead of a new window per set. `new_window: true` gives a set a window of its own (adding to it keeps it there). The new `gather` action moves the open sets into the review window, except sets opened with `new_window` and sets whose window also holds tabs that are not owner tabs, so none of the user's own tabs moves; it returns `{window_id, moved, kept}`. The review window is forgotten on browser start, with the sets.
+
 ## bridge 2.10.0 · shared 2.10.0 (2026-12-09)
 
 ### Added

@@ -681,15 +681,15 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
   {
     name: CORE_TOOL_NAMES.BROWSER.OWNER_TABS,
     description:
-      "Prepare pages for the human owner to look at (\"check these three records\"). Use this, not chrome_lease_tab, when the tabs are for the owner rather than for your own work: owner tabs belong to no session, so tab hygiene, lease cleanup and the end of your session never close them. Only action:'close' or the user does. open {set, tabs:[{url, note?, highlight?}], focus?} opens up to 20 tabs in one new window (unfocused unless focus:true), in a Chrome tab group titled with the set name (1 to 40 chars, e.g. 'acme/invoice-check'); opening an existing set adds to it. add {set, tabs} adds to the set's window (a new one when it is gone). note {set, tab_id, note?, highlight?} changes a tab's banner. list {set?} returns the live sets with notes and whether the owner marked each tab done. close {set} closes the set's tabs that are still open. Each tab shows a small banner at the top with the set name and your note (plain text, up to 500 chars) and a Done button, again after a reload; highlight is a CSS selector whose matches (up to 20) get an outline. Where nothing can be injected (chrome://, the Web Store) the tab still opens and its entry says banner:false. The sets are kept in the profile and survive bridge restarts, agent restarts and extension reloads, but every set is forgotten when the browser starts (tab ids start over, so an old id could name one of the user's own tabs): after a browser restart list is empty even if Chrome restored the tabs, and opening the set again opens new tabs. Returns {set, window_id, tabs:[{tab_id, url, banner}]}.",
+      "Prepare pages for the human owner to look at (\"check these three records\"). Use this, not chrome_lease_tab, when the tabs are for the owner rather than for your own work: owner tabs belong to no session, so tab hygiene, lease cleanup and the end of your session never close them. Only action:'close' or the user does. open {set, tabs:[{url, note?, highlight?}], focus?, new_window?} opens up to 20 tabs in a Chrome tab group titled with the set name (1 to 40 chars, e.g. 'acme/invoice-check'), in the owner's review window: one window that all sets share, opened once (unfocused unless focus:true) and reused while it is open; new_window:true gives the set a window of its own instead. Opening an existing set adds to it. add {set, tabs} adds to the set's window (the review window when it is gone). gather moves every open set into the review window, except sets opened with new_window and sets whose window also holds tabs that are not owner tabs; returns {window_id, moved, kept}. note {set, tab_id, note?, highlight?} changes a tab's banner. list {set?} returns the live sets with notes and whether the owner marked each tab done. close {set} closes the set's tabs that are still open. Each tab shows a small banner at the top with the set name and your note (plain text, up to 500 chars) and a Done button, again after a reload; highlight is a CSS selector whose matches (up to 20) get an outline. Where nothing can be injected (chrome://, the Web Store) the tab still opens and its entry says banner:false. The sets are kept in the profile and survive bridge restarts, agent restarts and extension reloads, but every set is forgotten when the browser starts (tab ids start over, so an old id could name one of the user's own tabs): after a browser restart list is empty even if Chrome restored the tabs, and opening the set again opens new tabs. Returns {set, window_id, tabs:[{tab_id, url, banner}]}.",
     inputSchema: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
-          enum: ['open', 'add', 'note', 'list', 'close'],
+          enum: ['open', 'add', 'note', 'list', 'close', 'gather'],
           description:
-            'open and add put tabs in a set; note edits a banner; list shows sets; close closes a set.',
+            'open and add put tabs in a set; note edits a banner; list shows sets; close closes a set; gather moves the open sets into the review window.',
         },
         set: {
           type: 'string',
@@ -727,6 +727,11 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
         focus: {
           type: 'boolean',
           description: 'For open and add: bring the window to the front. Default false.',
+        },
+        new_window: {
+          type: 'boolean',
+          description:
+            'For open: give the set a window of its own instead of the shared review window. Default false.',
         },
       },
       required: ['action'],
