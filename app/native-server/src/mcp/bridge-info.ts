@@ -19,6 +19,7 @@ import * as path from 'path';
 import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js';
 import { CORE_TOOL_NAMES } from '@mokuhub/mokutab-shared';
 import { installedToolSchemas } from './catalogue';
+import { requestedToolsets, toolsetStatus, type ToolsetStatus } from './toolsets';
 import { withOutFileToolSchemas, type AutoFileRules } from './auto-file';
 
 export const BRIDGE_INFO_TOOL = CORE_TOOL_NAMES.BRIDGE.BRIDGE_INFO;
@@ -134,6 +135,12 @@ export interface BridgeInfo {
   shared_version: string;
   tool_count: number;
   schema_revision: string;
+  /**
+   * Which core toolsets this session is listed (issue #5): `on`, `off`, and how
+   * many core tools that leaves out of `tools/list`. Absent when everything is
+   * listed, which is what a bridge with no switch set served before #5.
+   */
+  toolsets?: ToolsetStatus;
   connected_profiles: string[];
   session_context: unknown;
   default_profile: string | null;
@@ -151,6 +158,8 @@ export interface BuildBridgeInfoOptions {
   sharedVersion?: VersionRead;
   nodeVersion?: string;
   platform?: string;
+  /** Toolsets this session is listed under; default: what the environment asks for. */
+  toolsets?: string[];
 }
 
 /**
@@ -171,6 +180,8 @@ export function buildBridgeInfo(
   options: BuildBridgeInfoOptions = {},
 ): BridgeInfo {
   const tools = options.tools ?? servedToolSchemas();
+  const names = options.toolsets ?? requestedToolsets();
+  const status = toolsetStatus(names);
   const bridge = options.bridgeVersion ?? readPackageVersion(bridgePackageCandidates());
   const shared = options.sharedVersion ?? readPackageVersion(sharedPackageCandidates());
   return {
@@ -178,6 +189,7 @@ export function buildBridgeInfo(
     shared_version: shared.version,
     tool_count: tools.length,
     schema_revision: computeSchemaRevision(tools),
+    ...(status.off.length > 0 ? { toolsets: status } : {}),
     connected_profiles: context.connected_profiles,
     session_context: context.session_context ?? null,
     default_profile: context.default_profile ?? null,

@@ -19,6 +19,10 @@ import {
 } from './mcp-server';
 import { ModuleSwitch } from './module-switch';
 
+// The counts below are the module switch's and the aliases', not the toolset switch's (issue #5):
+// list the whole surface, or a group that is off by default would change them.
+process.env.MOKUTAB_MCP_TOOLSETS = 'all';
+
 let dir: string;
 let switches: ModuleSwitch;
 

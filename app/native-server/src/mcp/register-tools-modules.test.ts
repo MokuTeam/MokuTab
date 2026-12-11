@@ -9,6 +9,11 @@ import { INSTALLED_MODULES } from '../modules';
 import { profileRegistry } from '../server/profile-registry';
 import { createToolRouter } from './register-tools';
 
+// These listings are about the module switch, so they ask for the whole surface: with the toolset
+// switch of issue #5 left at its default, most core tools would be off the list and every count
+// below would be about toolsets instead.
+process.env.MOKUTAB_MCP_TOOLSETS = 'all';
+
 /** A module switch held in memory: everything on unless listed. */
 function memorySwitch(off: string[] = []) {
   const disabled = new Set(off);

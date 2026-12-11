@@ -1,9 +1,10 @@
 # Tool reference
 
-MokuTab serves 55 **core** tools on every machine, and the 97 tools of the **Workato module** while that module is switched on. With Workato on, `tools/list` also carries the old names of the four renamed core tools, 156 entries in all; with it off, 55.
+MokuTab has 55 **core** tools on every machine, and the 97 tools of the **Workato module** while that module is switched on. A session is listed the 17 tools of the `core` group plus whatever the modules that are on bring ([Toolsets](#toolsets)): 118 entries with Workato on, 17 with it off. With `MOKUTAB_MCP_TOOLSETS=all` the listing is what it was before the switch: 55 core tools, 156 entries with Workato on (its 97, the four old names of renamed core tools, and the 55).
 
 The authoritative definitions live in [`packages/shared/src/tools.ts`](../packages/shared/src/tools.ts) (core) and [`packages/shared/src/modules/workato/schemas.ts`](../packages/shared/src/modules/workato/schemas.ts) (Workato). This document is written from them. If the two ever disagree, the schema wins. `chrome_bridge_info` reports the `tool_count` and `schema_revision` the running build actually serves, which is the way to tell a stale install from a documentation error.
 
+- [Toolsets](#toolsets)
 - [Core](#core)
   - [Profiles, routing and build identity](#profiles-routing-and-build-identity)
   - [Browser tools](#browser-tools)
@@ -30,6 +31,50 @@ The authoritative definitions live in [`packages/shared/src/tools.ts`](../packag
   - [Common workflows](#common-workflows)
 
 ---
+
+## Toolsets
+
+The whole core surface is 55 tools: 89 KB of JSON, 19 966 tokens of schema (`gpt-tokenizer` over the
+served `tools/list`), and it goes with every request the session makes. A short task that takes three
+calls pays that tax three times before it reads a page, so a session starts with the `core` group and
+asks for the rest.
+
+| group | tools | tokens | what it is for |
+| --- | ---: | ---: | --- |
+| `core` | 17 | 6 256 | open a tab, read a page, click, type, screenshot, run JS, leases, `chrome_bridge_info` |
+| `snapshot` | 5 | 1 615 | acting on the accessibility tree by element id |
+| `automation` | 3 | 1 126 | `chrome_act`, finding elements, asking the person to pick one |
+| `computer` | 1 | 1 081 | screen-coordinate computer use |
+| `watch` | 4 | 985 | being told when a page changes |
+| `tabs` | 2 | 1 089 | the bridge's own tab bookkeeping |
+| `fn` | 6 | 1 767 | saved browser functions |
+| `network` | 2 | 698 | requests and captures |
+| `records` | 4 | 861 | history and bookmarks |
+| `performance` | 3 | 594 | traces and insights |
+| `files` | 2 | 888 | uploads and fetch to file |
+| `recording` | 1 | 1 417 | the gif recorder |
+| `console` | 1 | 527 | the page console |
+| `dialogs` | 2 | 382 | dialogs and downloads that need an answer |
+| `extension` | 2 | 708 | reloading the extension, switching profile |
+
+`MOKUTAB_MCP_TOOLSETS` names the groups, comma separated: `core,records` adds history and bookmarks to
+the default surface, `all` lists everything. An empty or unknown value means the default. The value is
+read when a session lists its tools, so a new session picks up a change without a bridge restart.
+
+Three things the switch does not do:
+
+- It does not take a tool off the machine. A call that names a tool of an off group still runs, so a
+  session holding an old tool list across an upgrade is not broken, and a person who knows a name can
+  use it. What is off is what the model does not pay to see.
+- It does not touch module tools. Those follow the module switch, and a module's aliases are listed
+  while the module is on, whatever the toolsets say.
+- It does not go unsaid. The `initialize` instructions end with one line naming how many core tools
+  are unlisted, and `chrome_bridge_info` returns `toolsets: {on, off, hidden}`.
+
+A tool of an off group that a session needs is one restart or one `MOKUTAB_MCP_TOOLSETS` away; say
+which group, and the person running the bridge can turn it on. `toolsets.test.ts` keeps the promises:
+every core tool in exactly one group, the default surface under its budget, a hidden tool still
+callable.
 
 ## Core
 

@@ -9,6 +9,7 @@
  */
 
 import { readPackageVersion, bridgePackageCandidates, UNKNOWN_VERSION } from './bridge-info';
+import { requestedToolsets, toolsetsHint } from './toolsets';
 
 export const SERVER_NAME = 'MokuTab';
 
@@ -43,6 +44,7 @@ export interface InstructionModule {
 export function buildServerInstructions(
   installed: readonly InstructionModule[],
   isEnabled: (id: string) => boolean,
+  toolsets: string[] = requestedToolsets(),
 ): string {
   const parts = [CORE_INSTRUCTIONS];
   const off: string[] = [];
@@ -55,6 +57,11 @@ export function buildServerInstructions(
       `Switched off on this machine: ${off.join(', ')} (turn on in the MokuTab popup, Modules).`,
     );
   }
+  // Issue #5: with a toolset switch the list a session sees is smaller than the
+  // bridge's, so the handshake says what is not there rather than leaving the
+  // session to guess why a tool it needs is missing.
+  const hint = toolsetsHint(toolsets);
+  if (hint) parts.push(hint);
   return parts.join(' ');
 }
 

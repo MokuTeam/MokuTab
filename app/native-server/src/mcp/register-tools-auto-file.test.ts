@@ -13,6 +13,10 @@ import { createToolRouter } from './register-tools';
 import { profileRegistry } from '../server/profile-registry';
 import nativeMessagingHostInstance from '../native-messaging-host';
 
+// This listing is about the auto-file params and the aliases, so it asks for the whole surface: with
+// the toolset switch of issue #5 at its default, most core tools would not be listed at all.
+process.env.MOKUTAB_MCP_TOOLSETS = 'all';
+
 const PIXEL = 'AAECAwQFBgcICQoLDA0ODw==';
 
 function stubResponse(data: unknown) {
