@@ -4,6 +4,12 @@ All notable changes to MokuTab, called WorkatoMCP before 2.0. Versions refer to 
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions. Dates are the commit dates of the corresponding release.
 
+## Unreleased
+
+### Changed
+
+- **Toolsets: a session starts with 17 core tools, not 55** ([#5](https://github.com/MokuTeam/MokuTab/issues/5)). The whole core surface is 89 KB and ~20k tokens of schema that travel with every request, which dominates a short task. The core tools are now grouped (`core`, `snapshot`, `automation`, `computer`, `watch`, `tabs`, `fn`, `network`, `records`, `performance`, `files`, `recording`, `console`, `dialogs`, `extension`), `tools/list` serves the `core` group and the tools of the modules that are on, and `MOKUTAB_MCP_TOOLSETS=core,records` (or `all`) says more. Nothing is taken off the machine: a call that names a tool of an off group still runs, module tools still follow the module switch, the handshake ends with one line saying how many core tools are unlisted, and `chrome_bridge_info` returns `toolsets: {on, off, hidden}`. A `tools/list` of a default session costs 6.3k schema tokens instead of 20k. `schema_revision` and `tool_count` follow the listing, so a session that switches toolsets sees a new revision. See [docs/TOOLS.md](docs/TOOLS.md#toolsets).
+
 ## bridge 2.10.0 · shared 2.10.0 (2026-12-09)
 
 ### Added

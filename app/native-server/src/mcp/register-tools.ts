@@ -34,6 +34,7 @@ import type {
 } from './module-api';
 import { moduleSwitch, type ModuleSwitchView } from './module-switch';
 import { foldToolResult, stampContextBlock } from './tool-result';
+import { filterToolsByToolsets, requestedToolsets } from './toolsets';
 import { handleBridgeInfoCall, isBridgeInfoTool, servedToolSchemas } from './bridge-info';
 import { handleReloadExtensionCall, isReloadExtensionTool } from './reload-extension';
 import {
@@ -281,6 +282,8 @@ export interface ToolRouterOptions {
   sessionProfile?: string;
   /** Opaque agent identity headers recorded on this session's leases and opened tabs. */
   agentIdentity?: AgentIdentity;
+  /** Override the toolsets this session lists (issue #5); default: the environment. */
+  toolsets?: string[];
   /** Override the bridge-wide action log (for tests). */
   actionLog?: ActionLog;
 }
@@ -369,14 +372,22 @@ export { listedToolSchemas };
 /**
  * The tools/list payload: routing, file and lease params added the same way
  * for core and module tools, then the enabled modules' aliases as copies of
- * the served tools they name.
+ * the served tools they name. Core tools the session's toolsets leave out are
+ * dropped here (issue #5); module tools are governed by the module switch.
  */
-export function servedToolList(enabled: readonly BridgeModule[], rules: AutoFileRules): Tool[] {
-  return withAliasToolSchemas(
-    withLeaseToolSchemas(
-      withOutFileToolSchemas(withProfileRoutingToolSchemas(listedToolSchemas(enabled)), rules),
+export function servedToolList(
+  enabled: readonly BridgeModule[],
+  rules: AutoFileRules,
+  names: string[] = requestedToolsets(),
+): Tool[] {
+  return filterToolsByToolsets(
+    withAliasToolSchemas(
+      withLeaseToolSchemas(
+        withOutFileToolSchemas(withProfileRoutingToolSchemas(listedToolSchemas(enabled)), rules),
+      ),
+      enabled,
     ),
-    enabled,
+    names,
   );
 }
 
@@ -562,18 +573,24 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
     }
   }
 
-  // The served catalogue changes only when a module is switched; bridge_info
-  // hashes it, so the same array is reused while the switch stays put.
+  // The served catalogue changes when a module is switched or the toolsets
+  // asked for change; bridge_info hashes it, so the array is reused while both
+  // stay put.
+  const toolsetsOption = options.toolsets ?? null;
   let servedCache: { key: string; tools: Tool[] } | null = null;
   const servedCatalogue = (): Tool[] => {
     const enabled = enabledModules();
-    const key = enabled.map((module) => module.id).join(',');
+    const names = toolsetsOption ?? requestedToolsets();
+    const key = `${enabled.map((module) => module.id).join(',')}:${names.join(',')}`;
     if (!servedCache || servedCache.key !== key) {
       servedCache = {
         key,
-        tools: withAliasToolSchemas(
-          servedToolSchemas(listedToolSchemas(enabled), autoFileRules),
-          enabled,
+        tools: filterToolsByToolsets(
+          withAliasToolSchemas(
+            servedToolSchemas(listedToolSchemas(enabled), autoFileRules),
+            enabled,
+          ),
+          names,
         ),
       };
     }
@@ -1598,7 +1615,9 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
     }
   };
 
-  const listTools = async () => ({ tools: servedToolList(enabledModules(), autoFileRules) });
+  const listTools = async () => ({
+    tools: servedToolList(enabledModules(), autoFileRules, toolsetsOption ?? requestedToolsets()),
+  });
 
   // Every way out of a call (a refusal, a bridge-side tool, a routed reply, a
   // cancel) leaves as one JSON object: see foldToolResult.
