@@ -35,7 +35,7 @@ import type {
 import { moduleSwitch, type ModuleSwitchView } from './module-switch';
 import { foldToolResult, stampContextBlock } from './tool-result';
 import { handleBridgeInfoCall, isBridgeInfoTool, servedToolSchemas } from './bridge-info';
-import { handleReloadExtensionCall, isReloadExtensionTool } from './reload-extension';
+import { handleReloadExtensionCall, isCheckOnly, isReloadExtensionTool } from './reload-extension';
 import {
   applyAutoFile,
   combineAutoFileRules,
@@ -291,6 +291,8 @@ export interface ToolRouterOptions {
   actionLog?: ActionLog;
   /** Override the bridge-wide watch manager (for tests). */
   watchManager?: WatchManager;
+  /** When true, tool calls in this session never stamp ProfileActivity.last_call_at. */
+  inventorySession?: boolean;
 }
 
 interface ActionLogCallMeta {
@@ -558,6 +560,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
   const switches = options.switch ?? moduleSwitch;
   const actionLog = options.actionLog ?? bridgeActionLog;
   const watches = options.watchManager ?? watchManager;
+  const inventorySession = options.inventorySession === true;
   const autoFileRules = autoFileRulesFor(installed);
 
   const enabledModules = (): BridgeModule[] =>
@@ -1092,6 +1095,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
                   connected_profiles: connected,
                   ...(agentProfiles ? { agent_profiles: agentProfiles } : {}),
                   ...(session?.locked ? { session_locked: true } : {}),
+                  ...(inventorySession ? { inventory_session: true } : {}),
                   leases: leases.summary(now, sessionKey),
                   opened_tabs: bridgeTrackedTabs.summary(now, sessionKey),
                   last_call_at: activity.last_call_at,
@@ -1642,9 +1646,13 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
     };
     // Wrap handleToolCall (not raceAbort) so an in-flight call keeps its ALS
     // scope open until the underlying work finishes, even after client cancel.
-    const trackedCall = profileActivity.trackCall(() =>
-      handleToolCall(name, args, signal, callMeta),
-    );
+    // Inventory sessions and `chrome_reload_extension` `check_only: true` probes
+    // run outside any call scope so `profileActivity.noteSent` ignores sends.
+    const skipProfileActivity =
+      inventorySession || (isReloadExtensionTool(initialRealTool) && isCheckOnly(rawArgs));
+    const trackedCall = skipProfileActivity
+      ? profileActivity.exit(() => handleToolCall(name, args, signal, callMeta))
+      : profileActivity.trackCall(() => handleToolCall(name, args, signal, callMeta));
     const resultPromise = isCancelledBeforeStart(initialRealTool, signal)
       ? trackedCall
       : raceAbort(trackedCall, signal);
