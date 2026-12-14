@@ -4,10 +4,12 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { NativeMessageType } from '@mokuhub/mokutab-shared';
-import { createToolRouter, resetFnDepsForTest } from './register-tools';
+import { WatchManager } from './browser-watch';
 import { resetFnRuntime } from './browser-functions';
-import { FnRegistry, toYaml } from './fn-registry';
-import { resetBridgeTabHygiene } from './tab-hygiene';
+import { toYaml } from './fn-registry';
+import type { BridgeModule } from './module-api';
+import { createToolRouter, resetFnDepsForTest } from './register-tools';
+import { resetBridgeTabHygiene, scheduleBridgeSweep } from './tab-hygiene';
 import { bridgeTrackedTabs } from './tab-leases';
 import { profileActivity } from '../server/profile-activity';
 import { profileRegistry } from '../server/profile-registry';
@@ -16,15 +18,15 @@ import { viewerStreamManager } from '../server/viewer-stream';
 class FakeProfileSocket extends EventEmitter {
   public sent: Array<{ type: string; payload: any; requestId?: string }> = [];
   public closed = false;
-  public onBeforeReply?: (msg: { type: string; payload: any; requestId: string }) => void;
-  public onCallTool?: (msg: { type: string; payload: any; requestId: string }) => any;
+  public onCallTool?: (
+    msg: { type: string; payload: any; requestId: string },
+    reply: (payload: any) => void,
+  ) => void;
 
   send(raw: string): void {
     const msg = JSON.parse(raw);
     this.sent.push(msg);
     if (!msg.requestId) return;
-
-    this.onBeforeReply?.(msg);
 
     const reply = (payload: any) => {
       queueMicrotask(() => {
@@ -77,9 +79,26 @@ class FakeProfileSocket extends EventEmitter {
       });
       return;
     }
+    if (msg.type === NativeMessageType.WATCH_PROBE) {
+      const tabIds: number[] = Array.isArray(msg.payload?.tabIds) ? msg.payload.tabIds : [101];
+      reply({
+        status: 'success',
+        data: {
+          engine: 'userScripts',
+          results: tabIds.map((tabId) => ({
+            tabId,
+            url: 'https://example.com/',
+            title: 'Example',
+            ok: true,
+            value: { count: 1 },
+          })),
+        },
+      });
+      return;
+    }
     if (msg.type === NativeMessageType.CALL_TOOL) {
       if (this.onCallTool) {
-        reply(this.onCallTool(msg));
+        this.onCallTool(msg, reply);
         return;
       }
       reply({ status: 'success', data: { content: [{ type: 'text', text: 'ok' }] } });
@@ -98,9 +117,10 @@ function memorySwitch(off: string[] = []) {
 
 const parseText = (result: any): any => JSON.parse((result.content?.[0] as any).text);
 
-describe('chrome_list_profiles last_call_at and last_call_since', () => {
+describe('chrome_list_profiles last_call_at, last_call_since, and active_watches', () => {
   const sockets: FakeProfileSocket[] = [];
   const tempDirs: string[] = [];
+  const watchManagers: WatchManager[] = [];
   let prevAgentProfiles: string | undefined;
   let prevStrictTabs: string | undefined;
   let prevFnDir: string | undefined;
@@ -113,6 +133,28 @@ describe('chrome_list_profiles last_call_at and last_call_since', () => {
     sockets.push(sock);
     profileRegistry.register(name, sock);
     return sock;
+  }
+
+  function makeWatchManager(): WatchManager {
+    const mgr = new WatchManager({
+      probe: async (profile, payload) => {
+        const reply = await profileRegistry.sendRequest(
+          profile,
+          payload,
+          NativeMessageType.WATCH_PROBE,
+          5000,
+        );
+        if (reply?.status !== 'success') {
+          throw new Error(reply?.error || 'watch probe failed');
+        }
+        return reply.data;
+      },
+      isConnected: (profile) => profileRegistry.getConnectedProfiles().includes(profile),
+      now: () => clock,
+      stateFile: null,
+    });
+    watchManagers.push(mgr);
+    return mgr;
   }
 
   function makeTempDir(prefix: string): string {
@@ -141,6 +183,9 @@ describe('chrome_list_profiles last_call_at and last_call_since', () => {
   });
 
   afterEach(() => {
+    for (const mgr of watchManagers.splice(0)) {
+      mgr.stopAll();
+    }
     for (const sock of sockets.splice(0)) {
       sock.closed = true;
       sock.emit('close');
@@ -165,40 +210,59 @@ describe('chrome_list_profiles last_call_at and last_call_since', () => {
     }
   });
 
-  test('starts with empty last_call_at and last_call_since equal to bridge start time', async () => {
-    const router = createToolRouter({ switch: memorySwitch() });
+  test('starts with empty last_call_at, empty active_watches, and last_call_since equal to bridge start time', async () => {
+    const router = createToolRouter({
+      switch: memorySwitch(),
+      watchManager: makeWatchManager(),
+    });
     const listed = parseText(await router.handleToolCall('chrome_list_profiles', {}));
     expect(listed.last_call_at).toEqual({});
+    expect(listed.active_watches).toEqual({});
     expect(listed.last_call_since).toBe('2026-12-14T05:00:00.000Z');
     router.close();
   });
 
-  test('records call finish time for reached profile, moves forward on later calls, survives disconnect, and shows across sessions', async () => {
+  test('stamps at send immediately while in flight, updates again at finish, survives disconnect, and shows across sessions', async () => {
     const workSock = connectProfile('work');
-    // Simulate time passing while the extension handles the call to prove finish time is used.
-    workSock.onBeforeReply = () => {
-      clock += 5_000;
+    let releaseReply: (() => void) | null = null;
+    workSock.onCallTool = (_msg, reply) => {
+      releaseReply = () =>
+        reply({ status: 'success', data: { content: [{ type: 'text', text: 'ok' }] } });
     };
 
-    const sessionA = createToolRouter({ switch: memorySwitch() });
-    const sessionB = createToolRouter({ switch: memorySwitch() });
+    const mgr = makeWatchManager();
+    const sessionA = createToolRouter({ switch: memorySwitch(), watchManager: mgr });
+    const sessionB = createToolRouter({ switch: memorySwitch(), watchManager: mgr });
 
     clock += 10_000;
-    await sessionA.handleToolCall('chrome_click_element', {
+    const inFlight = sessionA.handleToolCall('chrome_click_element', {
       profile: 'work',
       tabId: 12,
       selector: '#save',
     });
 
-    const listedAfterFirst = parseText(await sessionB.handleToolCall('chrome_list_profiles', {}));
-    expect(listedAfterFirst.last_call_at).toEqual({
-      work: new Date(Date.UTC(2026, 11, 14, 5, 0, 15)).toISOString(),
+    // While the call is still waiting on the extension reply, last_call_at already reflects send time.
+    expect(releaseReply).not.toBeNull();
+    const listedInFlight = parseText(await sessionB.handleToolCall('chrome_list_profiles', {}));
+    expect(listedInFlight.last_call_at).toEqual({
+      work: '2026-12-14T05:00:10.000Z',
     });
-    expect(listedAfterFirst.last_call_since).toBe('2026-12-14T05:00:00.000Z');
 
+    // Advance clock before the reply resolves, then confirm finish moves the timestamp forward again.
+    clock += 5_000;
+    releaseReply!();
+    await inFlight;
+
+    const listedAfterFinish = parseText(await sessionB.handleToolCall('chrome_list_profiles', {}));
+    expect(listedAfterFinish.last_call_at).toEqual({
+      work: '2026-12-14T05:00:15.000Z',
+    });
+    expect(listedAfterFinish.last_call_since).toBe('2026-12-14T05:00:00.000Z');
+
+    // A later call moves it forward further, and closing the socket keeps it in last_call_at.
     clock += 30_000;
+    workSock.onCallTool = undefined;
     await sessionA.handleToolCall('get_windows_and_tabs', { profile: 'work' });
-    // Disconnect profile "work"; last_call_at must still remember it.
     workSock.closed = true;
     workSock.emit('close');
     sockets.length = 0;
@@ -208,18 +272,22 @@ describe('chrome_list_profiles last_call_at and last_call_since', () => {
     );
     expect(listedAfterDisconnect.connected_profiles).toEqual([]);
     expect(listedAfterDisconnect.last_call_at).toEqual({
-      work: new Date(Date.UTC(2026, 11, 14, 5, 0, 50)).toISOString(),
+      work: '2026-12-14T05:00:45.000Z',
     });
 
     sessionA.close();
     sessionB.close();
   });
 
-  test('counts calls that return an error from the extension (transport error and tool error)', async () => {
+  test('counts extension errors, tool errors, and post-send transport failures when socket closes mid-flight', async () => {
     const workSock = connectProfile('work');
-    workSock.onCallTool = () => ({ status: 'error', error: 'ElementNotFound' });
+    const router = createToolRouter({
+      switch: memorySwitch(),
+      watchManager: makeWatchManager(),
+    });
 
-    const router = createToolRouter({ switch: memorySwitch() });
+    // 1. Extension status error
+    workSock.onCallTool = (_msg, reply) => reply({ status: 'error', error: 'ElementNotFound' });
     clock += 20_000;
     const errRes1 = await router.handleToolCall('chrome_click_element', {
       profile: 'work',
@@ -230,10 +298,12 @@ describe('chrome_list_profiles last_call_at and last_call_since', () => {
     let listed = parseText(await router.handleToolCall('chrome_list_profiles', {}));
     expect(listed.last_call_at.work).toBe('2026-12-14T05:00:20.000Z');
 
-    workSock.onCallTool = () => ({
-      status: 'success',
-      data: { content: [{ type: 'text', text: 'boom' }], isError: true },
-    });
+    // 2. Tool result with isError: true
+    workSock.onCallTool = (_msg, reply) =>
+      reply({
+        status: 'success',
+        data: { content: [{ type: 'text', text: 'boom' }], isError: true },
+      });
     clock += 25_000;
     const errRes2 = await router.handleToolCall('chrome_click_element', {
       profile: 'work',
@@ -243,20 +313,40 @@ describe('chrome_list_profiles last_call_at and last_call_since', () => {
     expect(errRes2.isError).toBe(true);
     listed = parseText(await router.handleToolCall('chrome_list_profiles', {}));
     expect(listed.last_call_at.work).toBe('2026-12-14T05:00:45.000Z');
+
+    // 3. Real post-send rejection: socket closes right after socket.send without replying.
+    workSock.onCallTool = () => {
+      queueMicrotask(() => {
+        workSock.closed = true;
+        workSock.emit('close');
+      });
+    };
+    clock += 15_000;
+    const errRes3 = await router.handleToolCall('chrome_click_element', {
+      profile: 'work',
+      tabId: 10,
+      selector: '#drop',
+    });
+    sockets.length = 0;
+    expect(errRes3.isError).toBe(true);
+    expect((errRes3.content[0] as any).text).toContain('ProfileCallFailed');
+    listed = parseText(await router.handleToolCall('chrome_list_profiles', {}));
+    expect(listed.last_call_at.work).toBe('2026-12-14T05:01:00.000Z');
+
     router.close();
   });
 
-  test('does not count pre-send refusals, held tabs answered in bridge, disabled modules, or cancels before send', async () => {
+  test('does not count pre-send refusals, held tabs answered in bridge, disabled modules, or pre-aborted non-lease cancels', async () => {
     const workSock = connectProfile('work');
     const switches = memorySwitch(['workato']);
-    const router = createToolRouter({ switch: switches });
+    const router = createToolRouter({ switch: switches, watchManager: makeWatchManager() });
     clock += 10_000;
 
     // 1. ProfileNotConnected
     const rMissing = await router.handleToolCall('get_windows_and_tabs', { profile: 'missing' });
     expect(rMissing.isError).toBe(true);
 
-    // 2. Argument error (empty profile, invalid tabId)
+    // 2. Argument errors (empty profile, invalid tabId)
     const rBadProfile = await router.handleToolCall('get_windows_and_tabs', { profile: '' });
     const rBadTab = await router.handleToolCall('chrome_switch_profile', {
       profile: 'work',
@@ -292,7 +382,7 @@ describe('chrome_list_profiles last_call_at and last_call_since', () => {
     expect(rStrict.isError).toBe(true);
     delete process.env.MOKUTAB_STRICT_TABS;
 
-    // 7. Cancelled before send (pre-aborted signal)
+    // 7. Cancelled before send on a non-lease tool: distinct message, nothing sent
     const ctrl = new AbortController();
     ctrl.abort();
     const rCancelled = await router.handleToolCall(
@@ -301,6 +391,7 @@ describe('chrome_list_profiles last_call_at and last_call_since', () => {
       ctrl.signal,
     );
     expect(rCancelled.isError).toBe(true);
+    expect((rCancelled.content[0] as any).text).toContain('nothing was run');
 
     // 8. ProfileNotAllowed refusal
     process.env.MOKUTAB_AGENT_PROFILES = 'other';
@@ -314,16 +405,110 @@ describe('chrome_list_profiles last_call_at and last_call_since', () => {
     router.close();
   });
 
-  test('does not count chrome_list_profiles, chrome_bridge_info, direct background sendRequest, or sweepBridgeTabs', async () => {
+  test('counts pre-aborted chrome_lease_tab open/close cleanup and mid-flight cancels whose work finishes later', async () => {
     const workSock = connectProfile('work');
-    const router = createToolRouter({ switch: memorySwitch() });
+    const stagingSock = connectProfile('staging');
+    const mgr = makeWatchManager();
+
+    // Pre-aborted chrome_lease_tab on "work"
+    const leaseRouter = createToolRouter({ switch: memorySwitch(), watchManager: mgr });
+    clock += 10_000;
+    const preAbort = new AbortController();
+    preAbort.abort();
+    const leaseCancelled = await leaseRouter.handleToolCall(
+      'chrome_lease_tab',
+      { profile: 'work' },
+      preAbort.signal,
+    );
+    expect(leaseCancelled.isError).toBe(true);
+    // Handler keeps running to close the opened tab.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(workSock.sent.some((m) => m.type === NativeMessageType.AGENT_TAB_OPEN)).toBe(true);
+    expect(workSock.sent.some((m) => m.type === NativeMessageType.AGENT_TAB_CLOSE)).toBe(true);
+    const afterLease = parseText(await leaseRouter.handleToolCall('chrome_list_profiles', {}));
+    expect(afterLease.last_call_at).toEqual({ work: '2026-12-14T05:00:10.000Z' });
+    leaseRouter.close();
+
+    // Mid-flight cancel while a module handler continues running inside trackCall
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    let handlerFinished!: () => void;
+    const handlerDone = new Promise<void>((resolve) => {
+      handlerFinished = resolve;
+    });
+    let releaseExtensionReply: (() => void) | null = null;
+    stagingSock.onCallTool = (_msg, reply) => {
+      releaseExtensionReply = () =>
+        reply({ status: 'success', data: { content: [{ type: 'text', text: 'late-ok' }] } });
+    };
+
+    const slowModule: BridgeModule = {
+      id: 'slow_mod',
+      title: 'SlowMod',
+      instructions: '',
+      tools: [],
+      owns: (name) => name === 'slow_tool',
+      handle: async (_name, _args, ctx) => {
+        await gate;
+        const res = await ctx.callExtension('get_windows_and_tabs', {});
+        handlerFinished();
+        return res;
+      },
+    };
+
+    const router = createToolRouter({
+      modules: [slowModule],
+      switch: memorySwitch(),
+      watchManager: mgr,
+    });
+    const observer = createToolRouter({ switch: memorySwitch(), watchManager: mgr });
+
+    const cancelCtrl = new AbortController();
+    const pendingCall = router.handleToolCall(
+      'slow_tool',
+      { profile: 'staging' },
+      cancelCtrl.signal,
+    );
+    cancelCtrl.abort();
+    const clientRes = await pendingCall;
+    expect(clientRes.isError).toBe(true);
+    expect((clientRes.content[0] as any).text).toContain('the browser may still finish the action');
+
+    // Now the underlying call continues after client cancel: reaches staging via callExtension.
+    clock += 7_000;
+    releaseGate();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(releaseExtensionReply).not.toBeNull();
+    expect(
+      parseText(await observer.handleToolCall('chrome_list_profiles', {})).last_call_at.staging,
+    ).toBe('2026-12-14T05:00:17.000Z');
+
+    clock += 3_000;
+    releaseExtensionReply!();
+    await handlerDone;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(
+      parseText(await observer.handleToolCall('chrome_list_profiles', {})).last_call_at.staging,
+    ).toBe('2026-12-14T05:00:20.000Z');
+
+    router.close();
+    observer.close();
+  });
+
+  test('does not count chrome_list_profiles, chrome_bridge_info, direct background sends, sweepBridgeTabs, or scheduled sweep timers', async () => {
+    const workSock = connectProfile('work');
+    const router = createToolRouter({
+      switch: memorySwitch(),
+      watchManager: makeWatchManager(),
+    });
     clock += 10_000;
 
-    // Bridge-local tools
     await router.handleToolCall('chrome_bridge_info', {});
     await router.handleToolCall('chrome_list_profiles', {});
 
-    // Background/direct sendRequest outside any MCP tool call (e.g. viewer/transparent traffic)
+    // Direct background request outside an MCP call
     await profileRegistry.sendRequest(
       'work',
       { tabId: 99 },
@@ -331,30 +516,115 @@ describe('chrome_list_profiles last_call_at and last_call_since', () => {
       5000,
     );
 
-    // Track an expired tab so chrome_list_profiles -> void sweepBridgeTabs(now) actually sends
-    // AGENT_TAB_INFO + AGENT_TAB_CLOSE over workSock.
+    // 1. Expired tracked tab 777 swept inside chrome_list_profiles
     const oldMs = Date.now() - 60 * 60 * 1000;
     bridgeTrackedTabs.track('work', 777, 'expired-session', oldMs, {
       pane: null,
       session: null,
       mcp_session_started: oldMs,
     });
-
     const listedRes = await router.handleToolCall('chrome_list_profiles', {});
-    // Let void sweepBridgeTabs finish its microtasks / socket exchanges.
     await new Promise((resolve) => setTimeout(resolve, 25));
 
-    const sweepMessages = workSock.sent.filter(
-      (m) =>
-        m.type === NativeMessageType.AGENT_TAB_INFO || m.type === NativeMessageType.AGENT_TAB_CLOSE,
+    expect(
+      workSock.sent.some(
+        (m) => m.type === NativeMessageType.AGENT_TAB_CLOSE && m.payload?.tabId === 777,
+      ),
+    ).toBe(true);
+    expect(parseText(listedRes).last_call_at).toEqual({});
+
+    // 2. Scheduled sweep timer (setTimeout scheduled while inside profileActivity.trackCall)
+    bridgeTrackedTabs.track('work', 888, 'expired-session-2', oldMs, {
+      pane: null,
+      session: null,
+      mcp_session_started: oldMs,
+    });
+    await profileActivity.trackCall(async () => {
+      scheduleBridgeSweep(Date.now());
+    });
+    await new Promise((resolve) => setTimeout(resolve, 35));
+
+    expect(
+      workSock.sent.some(
+        (m) => m.type === NativeMessageType.AGENT_TAB_CLOSE && m.payload?.tabId === 888,
+      ),
+    ).toBe(true);
+    expect(parseText(await router.handleToolCall('chrome_list_profiles', {})).last_call_at).toEqual(
+      {},
     );
-    expect(sweepMessages.length).toBeGreaterThanOrEqual(2);
+    router.close();
+  });
 
-    const listed = parseText(listedRes);
-    expect(listed.last_call_at).toEqual({});
+  test('tracks active_watches per profile, ignores watch ticks in last_call_at, filters by agent_profiles, and drops stopped/expired watches', async () => {
+    const workSock = connectProfile('work');
+    connectProfile('staging');
+    const watches = makeWatchManager();
+    const router = createToolRouter({ switch: memorySwitch(), watchManager: watches });
 
-    const listedAfterSweep = parseText(await router.handleToolCall('chrome_list_profiles', {}));
-    expect(listedAfterSweep.last_call_at).toEqual({});
+    clock += 10_000;
+    const w1 = parseText(
+      await router.handleToolCall('chrome_watch_start', {
+        profile: 'work',
+        tabIds: [11],
+        script: 'return 1;',
+        ttl_minutes: 5,
+      }),
+    );
+    clock += 1_000;
+    const w2 = parseText(
+      await router.handleToolCall('chrome_watch_start', {
+        profile: 'work',
+        tabIds: [12],
+        script: 'return 2;',
+        ttl_minutes: 5,
+      }),
+    );
+    clock += 1_000;
+    await router.handleToolCall('chrome_watch_start', {
+      profile: 'staging',
+      tabIds: [21],
+      script: 'return 3;',
+      ttl_minutes: 5,
+    });
+
+    // Initial probes counted in last_call_at; active_watches reports 2 for work and 1 for staging.
+    let listed = parseText(await router.handleToolCall('chrome_list_profiles', {}));
+    expect(listed.active_watches).toEqual({ staging: 1, work: 2 });
+    expect(listed.last_call_at).toEqual({
+      staging: '2026-12-14T05:00:12.000Z',
+      work: '2026-12-14T05:00:11.000Z',
+    });
+
+    // agent_profiles filters active_watches too.
+    process.env.MOKUTAB_AGENT_PROFILES = 'work';
+    const filtered = parseText(await router.handleToolCall('chrome_list_profiles', {}));
+    expect(filtered.active_watches).toEqual({ work: 2 });
+    expect(filtered.last_call_at).toEqual({ work: '2026-12-14T05:00:11.000Z' });
+    delete process.env.MOKUTAB_AGENT_PROFILES;
+
+    // Subsequent watch tick sends WATCH_PROBE to workSock but does NOT move last_call_at.work.
+    const probesBefore = workSock.sent.filter(
+      (m) => m.type === NativeMessageType.WATCH_PROBE,
+    ).length;
+    clock += 30_000;
+    await watches.tick(w1.watch_id);
+    const probesAfter = workSock.sent.filter(
+      (m) => m.type === NativeMessageType.WATCH_PROBE,
+    ).length;
+    expect(probesAfter).toBe(probesBefore + 1);
+    listed = parseText(await router.handleToolCall('chrome_list_profiles', {}));
+    expect(listed.last_call_at.work).toBe('2026-12-14T05:00:11.000Z');
+
+    // Stopping a watch drops active_watches.work from 2 to 1.
+    await router.handleToolCall('chrome_watch_stop', { watch_id: w2.watch_id });
+    listed = parseText(await router.handleToolCall('chrome_list_profiles', {}));
+    expect(listed.active_watches).toEqual({ staging: 1, work: 1 });
+
+    // Advancing clock past ttl_minutes drops expired watches from active_watches.
+    clock += 10 * 60_000;
+    listed = parseText(await router.handleToolCall('chrome_list_profiles', {}));
+    expect(listed.active_watches).toEqual({});
+
     router.close();
   });
 
@@ -365,10 +635,9 @@ describe('chrome_list_profiles last_call_at and last_call_since', () => {
     process.env.MOKUTAB_FN_STATE_DIR = fnStateDir;
     resetFnDepsForTest();
 
-    const workSock = connectProfile('work');
+    connectProfile('work');
     const stagingSock = connectProfile('staging');
 
-    // Save a read browser function with a navigate step so chrome_fn_run drives profile "work".
     const fnDef = {
       name: 'example.read',
       description: 'Read example page',
@@ -383,11 +652,10 @@ describe('chrome_list_profiles last_call_at and last_call_since', () => {
     const fnPath = path.join(fnDir, 'example', 'read.yaml');
     fs.mkdirSync(path.dirname(fnPath), { recursive: true });
     fs.writeFileSync(fnPath, toYaml(fnDef as any));
-    void new FnRegistry(fnDir);
 
-    stagingSock.onCallTool = (msg) => {
+    stagingSock.onCallTool = (msg, reply) => {
       if (msg.payload?.name === 'workato_pull_recipe') {
-        return {
+        reply({
           status: 'success',
           data: {
             content: [
@@ -402,12 +670,16 @@ describe('chrome_list_profiles last_call_at and last_call_since', () => {
               },
             ],
           },
-        };
+        });
+        return;
       }
-      return { status: 'success', data: { content: [{ type: 'text', text: 'ok' }] } };
+      reply({ status: 'success', data: { content: [{ type: 'text', text: 'ok' }] } });
     };
 
-    const router = createToolRouter({ switch: memorySwitch() });
+    const router = createToolRouter({
+      switch: memorySwitch(),
+      watchManager: makeWatchManager(),
+    });
 
     // 1. Browser function run targeting "work"
     clock += 10_000;
@@ -454,10 +726,13 @@ describe('chrome_list_profiles last_call_at and last_call_since', () => {
     router.close();
   });
 
-  test('filters last_call_at to agent_profiles when MOKUTAB_AGENT_PROFILES is set', async () => {
+  test('filters last_call_at and active_watches to agent_profiles when MOKUTAB_AGENT_PROFILES is set', async () => {
     connectProfile('work');
     connectProfile('other');
-    const unrestricted = createToolRouter({ switch: memorySwitch() });
+    const unrestricted = createToolRouter({
+      switch: memorySwitch(),
+      watchManager: makeWatchManager(),
+    });
 
     clock += 5_000;
     await unrestricted.handleToolCall('get_windows_and_tabs', { profile: 'work' });
@@ -469,6 +744,7 @@ describe('chrome_list_profiles last_call_at and last_call_since', () => {
     expect(filtered.agent_profiles).toEqual(['work']);
     expect(filtered.last_call_at).toEqual({ work: '2026-12-14T05:00:05.000Z' });
     expect(filtered.last_call_since).toBe('2026-12-14T05:00:00.000Z');
+    expect(filtered.active_watches).toEqual({});
 
     unrestricted.close();
   });

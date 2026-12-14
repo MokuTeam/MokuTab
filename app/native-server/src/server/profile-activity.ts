@@ -21,9 +21,17 @@ export class ProfileActivity {
     this.startedAt = now();
   }
 
+  private touch(profile: string, at: number): void {
+    const prev = this.lastCallAt.get(profile);
+    if (prev === undefined || at > prev) {
+      this.lastCallAt.set(profile, at);
+    }
+  }
+
   /**
    * Run one MCP tool call inside its own AsyncLocalStorage call scope, stamping
-   * every profile the call sent to with the finish timestamp when it completes.
+   * every profile reached during the call with the finish timestamp when the
+   * underlying handler completes (even if the caller cancelled while in flight).
    */
   public async trackCall<T>(fn: () => Promise<T>): Promise<T> {
     const rec: ActiveCallRecord = { profiles: new Set<string>(), closed: false };
@@ -34,10 +42,7 @@ export class ProfileActivity {
       if (rec.profiles.size > 0) {
         const finishedAt = this.now();
         for (const profile of rec.profiles) {
-          const prev = this.lastCallAt.get(profile);
-          if (prev === undefined || finishedAt > prev) {
-            this.lastCallAt.set(profile, finishedAt);
-          }
+          this.touch(profile, finishedAt);
         }
       }
     }
@@ -45,12 +50,14 @@ export class ProfileActivity {
 
   /**
    * Record that an outgoing message was actually sent to `profile`'s extension
-   * socket during the current MCP tool call (ignored outside a call scope).
+   * socket during the current MCP tool call, stamping `lastCallAt` at send time
+   * so long in-flight calls do not look idle (ignored outside a call scope).
    */
   public noteSent(profile: string): void {
     const rec = activeCall.getStore();
     if (!rec || rec.closed) return;
     rec.profiles.add(profile);
+    this.touch(profile, this.now());
   }
 
   /**

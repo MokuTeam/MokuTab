@@ -417,6 +417,27 @@ export class WatchManager {
     return this.watches.has(id);
   }
 
+  /**
+   * Non-expired active watch counts per profile (all sessions), optionally
+   * filtered by `allowed`, with keys sorted deterministically.
+   */
+  activeCountsByProfile(allowed: readonly string[] | null = null): Record<string, number> {
+    const now = this.deps.now();
+    const allowSet = allowed ? new Set(allowed) : null;
+    const counts = new Map<string, number>();
+    for (const rt of this.watches.values()) {
+      if (rt.spec.expiresAt <= now) continue;
+      const profile = rt.spec.profile;
+      if (allowSet && !allowSet.has(profile)) continue;
+      counts.set(profile, (counts.get(profile) ?? 0) + 1);
+    }
+    const out: Record<string, number> = {};
+    for (const profile of [...counts.keys()].sort()) {
+      out[profile] = counts.get(profile)!;
+    }
+    return out;
+  }
+
   list(): Record<string, unknown>[] {
     const now = this.deps.now();
     return [...this.watches.values()].map((rt) => ({

@@ -8,7 +8,11 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) co
 
 ### Added
 
-- **`last_call_at` and `last_call_since` in `chrome_list_profiles`.** Tracks in memory (across all MCP sessions, resetting on bridge restart) when each Chrome profile last served an MCP tool call that sent at least one message to its extension (browser function steps and module `callExtension` calls included, pre-send refusals and background sweeps/timers excluded). Filtered by `MOKUTAB_AGENT_PROFILES` when set, and keeps disconnected profiles visible so external idle monitors can tell active profiles apart.
+- **`last_call_at`, `last_call_since`, and `active_watches` in `chrome_list_profiles`.** Tracks in memory (across all MCP sessions, resetting on bridge restart) when each Chrome profile last served an MCP tool call that sent at least one message to its extension (stamped at send and again at finish, including in-flight sends after client cancel, browser function steps, and module `callExtension`, while excluding pre-send refusals, legacy stdio fallback, and background sweeps/timers/watch ticks), plus `active_watches` counting live non-expired watches per profile (monitors must treat counts above `0` as busy). Filtered by `MOKUTAB_AGENT_PROFILES` when set, and keeps disconnected profiles visible in `last_call_at`.
+
+### Changed
+
+- **Pre-aborted non-lease tool calls stop before sending.** Non-lease MCP tool calls arriving with an already-aborted signal now return `CallCancelled` (`nothing was run`) immediately without forwarding a message to Chrome (`chrome_lease_tab` preserves its open-and-close cleanup behavior).
 
 ## bridge 2.10.0 · shared 2.10.0 (2026-12-09)
 

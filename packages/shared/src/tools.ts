@@ -2146,10 +2146,11 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
       'nothing is pinned, in which case calls follow the bridge default profile). Returns ' +
       '{active_profile, session_profile, session_tab_id, session_context, ' +
       'server_default_profile, connected_profiles, leases, last_call_at, last_call_since, ' +
-      "routing_note}. leases holds this session's leases with their token, and the tabs other " +
-      'sessions leased without one (other_session: true): tabs to stay away from. last_call_at ' +
-      'records the finish time of the last MCP call that reached each profile since ' +
-      'last_call_since (in-memory, resets on bridge restart).',
+      "active_watches, routing_note}. leases holds this session's leases with their token, and " +
+      'the tabs other sessions leased without one (other_session: true): tabs to stay away ' +
+      'from. last_call_at records when each profile last served an MCP call since ' +
+      'last_call_since (in-memory, resets on bridge restart), and active_watches counts live ' +
+      'watches per profile (treat > 0 as busy).',
     inputSchema: {
       type: 'object',
       properties: {},

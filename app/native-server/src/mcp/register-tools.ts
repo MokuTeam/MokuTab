@@ -86,7 +86,12 @@ import {
   scheduleBridgeSweep,
   sweepBridgeTabs,
 } from './tab-hygiene';
-import { handleWatchToolCall, isWatchTool, WATCH_START_TOOL } from './browser-watch';
+import {
+  handleWatchToolCall,
+  isWatchTool,
+  WATCH_START_TOOL,
+  type WatchManager,
+} from './browser-watch';
 import { watchManager } from './watch-instance';
 import {
   finishFetchToFile,
@@ -284,6 +289,8 @@ export interface ToolRouterOptions {
   agentIdentity?: AgentIdentity;
   /** Override the bridge-wide action log (for tests). */
   actionLog?: ActionLog;
+  /** Override the bridge-wide watch manager (for tests). */
+  watchManager?: WatchManager;
 }
 
 interface ActionLogCallMeta {
@@ -296,6 +303,8 @@ interface ActionLogCallMeta {
 
 const CANCELLED_TEXT =
   'CallCancelled: cancelled by the MCP client; the browser may still finish the action.';
+const CANCELLED_BEFORE_START_TEXT =
+  'CallCancelled: cancelled by the MCP client before the call was sent; nothing was run.';
 
 /** The code of a failed call to a profile: the one a script may want to tell apart. */
 function transportCode(err: any): string {
@@ -544,6 +553,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
   const installed = options.modules ?? INSTALLED_MODULES;
   const switches = options.switch ?? moduleSwitch;
   const actionLog = options.actionLog ?? bridgeActionLog;
+  const watches = options.watchManager ?? watchManager;
   const autoFileRules = autoFileRulesFor(installed);
 
   const enabledModules = (): BridgeModule[] =>
@@ -1045,10 +1055,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       const name = alias ? alias.target : requested;
       if (callMeta) callMeta.realTool = name;
       if (signal?.aborted && name !== LEASE_TAB_TOOL) {
-        return {
-          content: [{ type: 'text', text: CANCELLED_TEXT }],
-          isError: true,
-        };
+        return routeError(CANCELLED_BEFORE_START_TEXT);
       }
 
       // A module switched off on this machine refuses its tools, named, so
@@ -1085,6 +1092,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
                   opened_tabs: bridgeTrackedTabs.summary(now, sessionKey),
                   last_call_at: activity.last_call_at,
                   last_call_since: activity.last_call_since,
+                  active_watches: watches.activeCountsByProfile(agentProfiles),
                   routing_note: session
                     ? `This session is pinned to profile "${session.profile}"` +
                       (session.tabId !== null ? ` and tab ${session.tabId}` : '') +
@@ -1298,7 +1306,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
             }
           }
         }
-        return await handleWatchToolCall(watchManager, name, routed.args, effectiveProfile);
+        return await handleWatchToolCall(watches, name, routed.args, effectiveProfile);
       }
 
       // Browser functions run here: registry files, the run log, and a window
@@ -1614,45 +1622,53 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
 
   // Every way out of a call (a refusal, a bridge-side tool, a routed reply, a
   // cancel) leaves as one JSON object: see foldToolResult.
-  const handleToolCallWithCancel = (name: string, args: any, signal?: AbortSignal) =>
-    profileActivity.trackCall(() => {
-      const startedAt = Date.now();
-      const rawArgs =
-        args && typeof args === 'object' && !Array.isArray(args)
-          ? (args as Record<string, unknown>)
-          : {};
-      const initialAlias = aliases.get(name);
-      const callMeta: ActionLogCallMeta = {
-        realTool: initialAlias ? initialAlias.target : name,
-        profile: session?.profile ?? null,
-        tabId: typeof rawArgs.tabId === 'number' ? rawArgs.tabId : null,
-        rawArgs,
-      };
-      const work = raceAbort(handleToolCall(name, args, signal, callMeta), signal);
-      return work.then((result) => {
-        const folded = foldToolResult(result);
-        try {
-          actionLog.record({
-            startedAt,
-            finishedAt: Date.now(),
-            session: {
-              key: sessionKey,
-              pane: sessionStamp.pane,
-              session: sessionStamp.session,
-            },
-            profile: callMeta.profile,
-            tool: callMeta.realTool,
-            tabId: callMeta.tabId,
-            rawArgs: callMeta.rawArgs,
-            fnMeta: callMeta.fnMeta,
-            result: folded,
-          });
-        } catch {
-          // Never delay or alter the tool result.
-        }
-        return folded;
-      });
+  const handleToolCallWithCancel = (name: string, args: any, signal?: AbortSignal) => {
+    const startedAt = Date.now();
+    const rawArgs =
+      args && typeof args === 'object' && !Array.isArray(args)
+        ? (args as Record<string, unknown>)
+        : {};
+    const initialAlias = aliases.get(name);
+    const initialRealTool = initialAlias ? initialAlias.target : name;
+    const callMeta: ActionLogCallMeta = {
+      realTool: initialRealTool,
+      profile: session?.profile ?? null,
+      tabId: typeof rawArgs.tabId === 'number' ? rawArgs.tabId : null,
+      rawArgs,
+    };
+    // Wrap handleToolCall (not raceAbort) so an in-flight call keeps its ALS
+    // scope open until the underlying work finishes, even after client cancel.
+    const trackedCall = profileActivity.trackCall(() =>
+      handleToolCall(name, args, signal, callMeta),
+    );
+    const resultPromise =
+      signal?.aborted && initialRealTool !== LEASE_TAB_TOOL
+        ? trackedCall
+        : raceAbort(trackedCall, signal);
+    return resultPromise.then((result) => {
+      const folded = foldToolResult(result);
+      try {
+        actionLog.record({
+          startedAt,
+          finishedAt: Date.now(),
+          session: {
+            key: sessionKey,
+            pane: sessionStamp.pane,
+            session: sessionStamp.session,
+          },
+          profile: callMeta.profile,
+          tool: callMeta.realTool,
+          tabId: callMeta.tabId,
+          rawArgs: callMeta.rawArgs,
+          fnMeta: callMeta.fnMeta,
+          result: folded,
+        });
+      } catch {
+        // Never delay or alter the tool result.
+      }
+      return folded;
     });
+  };
 
   const close = () => {
     if (closed) return;
