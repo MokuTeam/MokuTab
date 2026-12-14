@@ -26,6 +26,11 @@ export function isReloadExtensionTool(name: string): boolean {
   return name === RELOAD_EXTENSION_TOOL;
 }
 
+/** A version probe that reloads nothing. The router uses the same test to leave it out of last_call_at. */
+export function isCheckOnly(args: Record<string, unknown>): boolean {
+  return args.check_only === true;
+}
+
 const INFO_TIMEOUT_MS = 5000;
 const RELOAD_ACK_TIMEOUT_MS = 5000;
 const DEFAULT_RECONNECT_TIMEOUT_MS = 20000;
@@ -232,7 +237,7 @@ export async function handleReloadExtensionCall(
     return textResult({ error: 'No Chrome profile is connected to the bridge.' }, true);
   }
 
-  if (source.check_only === true) {
+  if (isCheckOnly(source)) {
     const profiles = [];
     for (const profile of targets) {
       try {

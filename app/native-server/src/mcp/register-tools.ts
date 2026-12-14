@@ -35,7 +35,7 @@ import type {
 import { moduleSwitch, type ModuleSwitchView } from './module-switch';
 import { foldToolResult, stampContextBlock } from './tool-result';
 import { handleBridgeInfoCall, isBridgeInfoTool, servedToolSchemas } from './bridge-info';
-import { handleReloadExtensionCall, isReloadExtensionTool } from './reload-extension';
+import { handleReloadExtensionCall, isCheckOnly, isReloadExtensionTool } from './reload-extension';
 import {
   applyAutoFile,
   combineAutoFileRules,
@@ -1649,7 +1649,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
     // Inventory sessions and `chrome_reload_extension` `check_only: true` probes
     // run outside any call scope so `profileActivity.noteSent` ignores sends.
     const skipProfileActivity =
-      inventorySession || (isReloadExtensionTool(initialRealTool) && rawArgs.check_only === true);
+      inventorySession || (isReloadExtensionTool(initialRealTool) && isCheckOnly(rawArgs));
     const trackedCall = skipProfileActivity
       ? profileActivity.exit(() => handleToolCall(name, args, signal, callMeta))
       : profileActivity.trackCall(() => handleToolCall(name, args, signal, callMeta));
