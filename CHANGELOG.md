@@ -4,15 +4,15 @@ All notable changes to MokuTab, called WorkatoMCP before 2.0. Versions refer to 
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions. Dates are the commit dates of the corresponding release.
 
-## Unreleased
+## bridge 2.11.0 · shared 2.11.0 (2026-12-14)
 
 ### Added
 
-- **`last_call_at`, `last_call_since`, and `active_watches` in `chrome_list_profiles`.** Tracks in memory (across all MCP sessions, resetting on bridge restart) when each Chrome profile last served an MCP tool call that sent at least one message to its extension (stamped at send and again at finish, including in-flight sends after client cancel, browser function steps, and module `callExtension`, while excluding pre-send refusals, legacy stdio fallback, and background sweeps/timers/watch ticks), plus `active_watches` counting live non-expired watches per profile (monitors must treat counts above `0` as busy). Filtered by `MOKUTAB_AGENT_PROFILES` when set, and keeps disconnected profiles visible in `last_call_at`.
+- **`last_call_at`, `last_call_since` and `active_watches` in `chrome_list_profiles`.** For a process that stops idle Chrome profiles. `last_call_at` says when each profile last served an MCP tool call that actually sent its extension a message (stamped at send and at finish; refusals before sending, bridge only tools and the bridge's own background traffic do not count). `last_call_since` is the bridge start: the record is in memory, so after a restart a missing profile means unknown, not idle. `active_watches` counts live watches per profile: a session waiting on a watch makes no calls, so treat a count above 0 as busy. Both follow `MOKUTAB_AGENT_PROFILES`. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ### Changed
 
-- **Pre-aborted non-lease tool calls stop before sending.** Non-lease MCP tool calls arriving with an already-aborted signal now return `CallCancelled` (`nothing was run`) immediately without forwarding a message to Chrome (`chrome_lease_tab` preserves its open-and-close cleanup behavior).
+- **A call that was already cancelled when the bridge picked it up is not run.** It answers `CallCancelled` with "nothing was run"; before, it ran while the reply said cancelled. `chrome_lease_tab` keeps its open and close cleanup.
 
 ## bridge 2.10.0 · shared 2.10.0 (2026-12-09)
 
