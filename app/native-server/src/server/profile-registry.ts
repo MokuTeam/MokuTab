@@ -9,6 +9,7 @@ import { AsyncLocalStorage } from 'async_hooks';
 import * as path from 'path';
 import { v4 as uuidv4 } from 'uuid';
 import { readEnv } from '../env';
+import { profileActivity } from './profile-activity';
 import { assertProfileAllowed } from './profile-policy';
 
 /**
@@ -501,6 +502,7 @@ export class ProfileRegistry {
 
       try {
         socket.send(JSON.stringify(envelope));
+        profileActivity.noteSent(profileName);
       } catch (err: any) {
         clearTimeout(timeoutId);
         this.pendingRequests.delete(requestId);

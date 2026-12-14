@@ -17,6 +17,7 @@ import { createHash, randomBytes } from 'crypto';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { CORE_TOOL_NAMES } from '@mokuhub/mokutab-shared';
 import { NATIVE_SERVER_PORT } from '../constant';
+import { profileActivity } from '../server/profile-activity';
 
 export const WATCH_START_TOOL = CORE_TOOL_NAMES.BROWSER.WATCH_START;
 export const WATCH_STOP_TOOL = CORE_TOOL_NAMES.BROWSER.WATCH_STOP;
@@ -321,7 +322,7 @@ export class WatchManager {
 
   private schedule(rt: WatchRuntime): void {
     if (rt.timer) clearInterval(rt.timer);
-    rt.timer = setInterval(() => void this.tick(rt), rt.spec.everyMs);
+    rt.timer = profileActivity.exit(() => setInterval(() => void this.tick(rt), rt.spec.everyMs));
     rt.timer.unref?.();
   }
 

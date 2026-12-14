@@ -144,6 +144,12 @@ A key that does not match the current version simply cannot be served, so a stal
 
 Chrome runs one extension instance per profile, and each connects to the bridge over `GET /ws-client` carrying its profile name. `ProfileRegistry` keeps the socket map and the currently active profile; `chrome_list_profiles` enumerates it, `chrome_switch_profile` selects one for the rest of the session and can pin a specific tab id at the same time. The default profile for unpinned calls is sticky and persisted (`default-profile.json` in the bridge state dir).
 
+`ProfileActivity` (`src/server/profile-activity.ts`) keeps a bridge-wide, in-memory map (`last_call_at`) of when each Chrome profile last served an MCP tool call since `last_call_since` (the bridge process start time). Every MCP session shares this map through `chrome_list_profiles`:
+
+- **What counts.** An MCP tool call counts for a profile when it sent at least one message over that profile's WebSocket (`ProfileRegistry.sendRequest`), stamped with the call finish time regardless of whether the extension or page returned an error. A single call that reaches multiple profiles (such as `chrome_reload_extension` or a multi-profile browser function) updates each reached profile, and calls driven through browser function steps or module `callExtension` count for the profile they reached.
+- **What does not count.** Calls refused before sending (`ProfileNotConnected`, `StrictTabs`, `ProfileLocked`, `ProfileNotAllowed`, argument errors, disabled modules, `held_by_person` answered in the bridge, or a cancel before send), bridge-only tools (`chrome_list_profiles`, `chrome_bridge_info`), and the bridge's own background traffic (tab sweeps triggered by `sweepBridgeTabs`, idle close timers, lease expiry, tab grouping, viewer streams, extension-initiated requests, and periodic watch timers) never count.
+- **Scope and lifetime.** When `MOKUTAB_AGENT_PROFILES` is set, `chrome_list_profiles` filters `last_call_at` to the allowed profiles; otherwise it includes every reached profile, disconnected ones included (`{}` before any counted call). The record lives only in memory and resets on bridge restart, so a missing profile means unknown rather than idle.
+
 This is what makes a single MCP client able to work across, say, a customer sandbox in one profile and production in another.
 
 ## Data and state directories

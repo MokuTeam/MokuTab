@@ -48,6 +48,7 @@ import {
 } from './auto-file';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { profileRegistry } from '../server/profile-registry';
+import { profileActivity } from '../server/profile-activity';
 import { SessionTabs, type LeaseCloseOutcome } from './session-tabs';
 import {
   allowedProfiles,
@@ -856,7 +857,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       scheduleBridgeSweep(now);
     }
     // An adopted tab may be the user's: it is not moved into the session's group.
-    if (!adopted) void sessionTabs.group(target, [tabId]);
+    if (!adopted) void profileActivity.exit(() => sessionTabs.group(target, [tabId]));
     const idleMinutes = getProfileIdleMinutes(target);
     const idleNote =
       idleMinutes === null
@@ -1043,6 +1044,12 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       }
       const name = alias ? alias.target : requested;
       if (callMeta) callMeta.realTool = name;
+      if (signal?.aborted && name !== LEASE_TAB_TOOL) {
+        return {
+          content: [{ type: 'text', text: CANCELLED_TEXT }],
+          isError: true,
+        };
+      }
 
       // A module switched off on this machine refuses its tools, named, so
       // a session that still has the old tool list learns why.
@@ -1059,6 +1066,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
         if (callMeta) callMeta.profile = session?.profile || defaultProfile;
         const connected = profileRegistry.getConnectedProfiles();
         const agentProfiles = allowedProfiles();
+        const activity = profileActivity.snapshot(agentProfiles);
         return {
           content: [
             {
@@ -1075,6 +1083,8 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
                   ...(session?.locked ? { session_locked: true } : {}),
                   leases: leases.summary(now, sessionKey),
                   opened_tabs: bridgeTrackedTabs.summary(now, sessionKey),
+                  last_call_at: activity.last_call_at,
+                  last_call_since: activity.last_call_since,
                   routing_note: session
                     ? `This session is pinned to profile "${session.profile}"` +
                       (session.tabId !== null ? ` and tab ${session.tabId}` : '') +
@@ -1501,7 +1511,9 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
             changed = true;
           }
         }
-        if (newlyTracked.length > 0) void sessionTabs.group(effectiveProfile, newlyTracked);
+        if (newlyTracked.length > 0) {
+          void profileActivity.exit(() => sessionTabs.group(effectiveProfile, newlyTracked));
+        }
         if (typeof effectiveArgs?.tabId !== 'number' && toolTargetsTab(name) && !cleaned?.isError) {
           const reported = extractResultTabId(cleaned);
           if (reported !== null) {
@@ -1602,43 +1614,45 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
 
   // Every way out of a call (a refusal, a bridge-side tool, a routed reply, a
   // cancel) leaves as one JSON object: see foldToolResult.
-  const handleToolCallWithCancel = (name: string, args: any, signal?: AbortSignal) => {
-    const startedAt = Date.now();
-    const rawArgs =
-      args && typeof args === 'object' && !Array.isArray(args)
-        ? (args as Record<string, unknown>)
-        : {};
-    const initialAlias = aliases.get(name);
-    const callMeta: ActionLogCallMeta = {
-      realTool: initialAlias ? initialAlias.target : name,
-      profile: session?.profile ?? null,
-      tabId: typeof rawArgs.tabId === 'number' ? rawArgs.tabId : null,
-      rawArgs,
-    };
-    return raceAbort(handleToolCall(name, args, signal, callMeta), signal).then((result) => {
-      const folded = foldToolResult(result);
-      try {
-        actionLog.record({
-          startedAt,
-          finishedAt: Date.now(),
-          session: {
-            key: sessionKey,
-            pane: sessionStamp.pane,
-            session: sessionStamp.session,
-          },
-          profile: callMeta.profile,
-          tool: callMeta.realTool,
-          tabId: callMeta.tabId,
-          rawArgs: callMeta.rawArgs,
-          fnMeta: callMeta.fnMeta,
-          result: folded,
-        });
-      } catch {
-        // Never delay or alter the tool result.
-      }
-      return folded;
+  const handleToolCallWithCancel = (name: string, args: any, signal?: AbortSignal) =>
+    profileActivity.trackCall(() => {
+      const startedAt = Date.now();
+      const rawArgs =
+        args && typeof args === 'object' && !Array.isArray(args)
+          ? (args as Record<string, unknown>)
+          : {};
+      const initialAlias = aliases.get(name);
+      const callMeta: ActionLogCallMeta = {
+        realTool: initialAlias ? initialAlias.target : name,
+        profile: session?.profile ?? null,
+        tabId: typeof rawArgs.tabId === 'number' ? rawArgs.tabId : null,
+        rawArgs,
+      };
+      const work = raceAbort(handleToolCall(name, args, signal, callMeta), signal);
+      return work.then((result) => {
+        const folded = foldToolResult(result);
+        try {
+          actionLog.record({
+            startedAt,
+            finishedAt: Date.now(),
+            session: {
+              key: sessionKey,
+              pane: sessionStamp.pane,
+              session: sessionStamp.session,
+            },
+            profile: callMeta.profile,
+            tool: callMeta.realTool,
+            tabId: callMeta.tabId,
+            rawArgs: callMeta.rawArgs,
+            fnMeta: callMeta.fnMeta,
+            result: folded,
+          });
+        } catch {
+          // Never delay or alter the tool result.
+        }
+        return folded;
+      });
     });
-  };
 
   const close = () => {
     if (closed) return;

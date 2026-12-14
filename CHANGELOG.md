@@ -4,6 +4,12 @@ All notable changes to MokuTab, called WorkatoMCP before 2.0. Versions refer to 
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions. Dates are the commit dates of the corresponding release.
 
+## Unreleased
+
+### Added
+
+- **`last_call_at` and `last_call_since` in `chrome_list_profiles`.** Tracks in memory (across all MCP sessions, resetting on bridge restart) when each Chrome profile last served an MCP tool call that sent at least one message to its extension (browser function steps and module `callExtension` calls included, pre-send refusals and background sweeps/timers excluded). Filtered by `MOKUTAB_AGENT_PROFILES` when set, and keeps disconnected profiles visible so external idle monitors can tell active profiles apart.
+
 ## bridge 2.10.0 · shared 2.10.0 (2026-12-09)
 
 ### Added
