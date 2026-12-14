@@ -306,6 +306,10 @@ const CANCELLED_TEXT =
 const CANCELLED_BEFORE_START_TEXT =
   'CallCancelled: cancelled by the MCP client before the call was sent; nothing was run.';
 
+function isCancelledBeforeStart(toolName: string, signal?: AbortSignal): boolean {
+  return signal?.aborted === true && toolName !== LEASE_TAB_TOOL;
+}
+
 /** The code of a failed call to a profile: the one a script may want to tell apart. */
 function transportCode(err: any): string {
   return /timed out/i.test(err?.message || '') ? 'CallTimeout' : 'ProfileCallFailed';
@@ -1054,7 +1058,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       }
       const name = alias ? alias.target : requested;
       if (callMeta) callMeta.realTool = name;
-      if (signal?.aborted && name !== LEASE_TAB_TOOL) {
+      if (isCancelledBeforeStart(name, signal)) {
         return routeError(CANCELLED_BEFORE_START_TEXT);
       }
 
@@ -1641,10 +1645,9 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
     const trackedCall = profileActivity.trackCall(() =>
       handleToolCall(name, args, signal, callMeta),
     );
-    const resultPromise =
-      signal?.aborted && initialRealTool !== LEASE_TAB_TOOL
-        ? trackedCall
-        : raceAbort(trackedCall, signal);
+    const resultPromise = isCancelledBeforeStart(initialRealTool, signal)
+      ? trackedCall
+      : raceAbort(trackedCall, signal);
     return resultPromise.then((result) => {
       const folded = foldToolResult(result);
       try {

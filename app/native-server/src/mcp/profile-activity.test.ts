@@ -5,8 +5,9 @@ import * as os from 'os';
 import * as path from 'path';
 import { NativeMessageType } from '@mokuhub/mokutab-shared';
 import { WatchManager } from './browser-watch';
-import { resetFnRuntime } from './browser-functions';
-import { toYaml } from './fn-registry';
+import { FN_RUN_TOOL, handleFnToolCall, profileDriver, resetFnRuntime } from './browser-functions';
+import { FnRegistry, toYaml } from './fn-registry';
+import { FnRunsLog } from './fn-runs-log';
 import type { BridgeModule } from './module-api';
 import { createToolRouter, resetFnDepsForTest } from './register-tools';
 import { resetBridgeTabHygiene, scheduleBridgeSweep } from './tab-hygiene';
@@ -533,7 +534,7 @@ describe('chrome_list_profiles last_call_at, last_call_since, and active_watches
     ).toBe(true);
     expect(parseText(listedRes).last_call_at).toEqual({});
 
-    // 2. Scheduled sweep timer (setTimeout scheduled while inside profileActivity.trackCall)
+    // 2. Scheduled sweep timer: keep trackCall open across timer firing so only exit() blocks the stamp.
     bridgeTrackedTabs.track('work', 888, 'expired-session-2', oldMs, {
       pane: null,
       session: null,
@@ -541,18 +542,231 @@ describe('chrome_list_profiles last_call_at, last_call_since, and active_watches
     });
     await profileActivity.trackCall(async () => {
       scheduleBridgeSweep(Date.now());
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(
+        workSock.sent.some(
+          (m) => m.type === NativeMessageType.AGENT_TAB_CLOSE && m.payload?.tabId === 888,
+        ),
+      ).toBe(true);
+      expect(profileActivity.snapshot().last_call_at).toEqual({});
     });
-    await new Promise((resolve) => setTimeout(resolve, 35));
-
-    expect(
-      workSock.sent.some(
-        (m) => m.type === NativeMessageType.AGENT_TAB_CLOSE && m.payload?.tabId === 888,
-      ),
-    ).toBe(true);
     expect(parseText(await router.handleToolCall('chrome_list_profiles', {})).last_call_at).toEqual(
       {},
     );
     router.close();
+  });
+
+  test('WatchManager.init skips empty-profile entries and scheduled interval exits ALS scope while call stays open', async () => {
+    const workSock = connectProfile('work');
+    const stateDir = makeTempDir('mokutab-watch-state-');
+    const stateFile = path.join(stateDir, 'watches.json');
+    fs.writeFileSync(
+      stateFile,
+      JSON.stringify({
+        version: 1,
+        seq: 0,
+        events: [],
+        watches: [
+          {
+            id: 'damaged-empty-profile',
+            name: null,
+            profile: '',
+            tabIds: [1],
+            urls: [],
+            script: 'return 1;',
+            everyMs: 10_000,
+            key: null,
+            createdAt: clock - 1_000,
+            expiresAt: clock + 60_000,
+          },
+          {
+            id: 'valid-work-watch',
+            name: null,
+            profile: 'work',
+            tabIds: [11],
+            urls: [],
+            script: 'return 1;',
+            everyMs: 10_000,
+            key: null,
+            createdAt: clock - 1_000,
+            expiresAt: clock + 60_000,
+          },
+        ],
+        tabs: {},
+      }),
+    );
+
+    const realSetInterval = global.setInterval;
+    const intervalSpy = jest
+      .spyOn(global, 'setInterval')
+      .mockImplementation(((cb: (...args: any[]) => void, _ms?: number, ...args: any[]) =>
+        realSetInterval(cb, 10, ...args)) as typeof setInterval);
+
+    const watches = new WatchManager({
+      probe: async (profile, payload) => {
+        const reply = await profileRegistry.sendRequest(
+          profile,
+          payload,
+          NativeMessageType.WATCH_PROBE,
+          5000,
+        );
+        if (reply?.status !== 'success') throw new Error(reply?.error || 'watch probe failed');
+        return reply.data;
+      },
+      isConnected: (profile) => profileRegistry.getConnectedProfiles().includes(profile),
+      now: () => clock,
+      stateFile,
+    });
+    watchManagers.push(watches);
+
+    try {
+      await profileActivity.trackCall(async () => {
+        watches.init();
+        expect(watches.activeCountsByProfile()).toEqual({ work: 1 });
+        expect(watches.has('damaged-empty-profile')).toBe(false);
+
+        await new Promise((resolve) => setTimeout(resolve, 35));
+        expect(workSock.sent.some((m) => m.type === NativeMessageType.WATCH_PROBE)).toBe(true);
+        expect(profileActivity.snapshot().last_call_at).toEqual({});
+      });
+      expect(profileActivity.snapshot().last_call_at).toEqual({});
+    } finally {
+      watches.stopAll();
+      intervalSpy.mockRestore();
+    }
+  });
+
+  test('browser-functions ensureSweep interval and onTabHoldEnd callback exit ALS scope while call stays open', async () => {
+    const fnDir = makeTempDir('mokutab-fn-exit-');
+    const fnStateDir = makeTempDir('mokutab-fn-exit-state-');
+    const workSock = connectProfile('work');
+
+    const registry = new FnRegistry(fnDir);
+    const log = new FnRunsLog(path.join(fnStateDir, 'fn-runs'));
+
+    // 1. ensureSweep interval exits ALS scope while the call remains open
+    const realSetInterval = global.setInterval;
+    const intervalSpy = jest
+      .spyOn(global, 'setInterval')
+      .mockImplementation(((cb: (...args: any[]) => void, _ms?: number, ...args: any[]) =>
+        realSetInterval(cb, 10, ...args)) as typeof setInterval);
+
+    try {
+      const depsSweep = {
+        registry,
+        log,
+        driverFor: (profile: string) =>
+          profileDriver(profile, (target, payload, type, timeoutMs) =>
+            profileRegistry.sendRequest(target, payload, type, timeoutMs),
+          ),
+        connectedProfiles: () => profileRegistry.getConnectedProfiles(),
+        activeProfile: () => profileRegistry.getActiveProfile(),
+        now: () => clock,
+      };
+
+      await profileActivity.trackCall(async () => {
+        const preview = await handleFnToolCall(
+          FN_RUN_TOOL,
+          {
+            definition: {
+              name: 'example.pause_preview',
+              description: 'Pause for sweep exit test',
+              kind: 'read',
+              params: {
+                type: 'object',
+                properties: {
+                  note: { type: 'string' },
+                },
+              },
+              target: { url: 'https://example.com/' },
+              steps: [
+                { id: 'go', type: 'navigate', url: 'https://example.com/' },
+                { id: 'wait', type: 'pause', needs: ['note'], message: 'Need note' },
+                { id: 'done', type: 'finish', value: { note: '{note}' } },
+              ],
+            },
+            params: {},
+            profile: 'work',
+          },
+          {},
+          depsSweep,
+        );
+        expect(preview.isError).not.toBe(true);
+
+        // Clear lastCallAt while the trackCall scope stays open, then advance past PENDING_TTL_MS.
+        profileActivity.resetForTest(() => clock);
+        workSock.sent.length = 0;
+        clock += 11 * 60_000;
+        await new Promise((resolve) => setTimeout(resolve, 35));
+
+        expect(
+          workSock.sent.some(
+            (m) => m.type === NativeMessageType.AGENT_TAB_CLOSE && m.payload?.tabId === 101,
+          ),
+        ).toBe(true);
+        expect(profileActivity.snapshot().last_call_at).toEqual({});
+      });
+    } finally {
+      resetFnRuntime();
+      intervalSpy.mockRestore();
+    }
+
+    // 2. onTabHoldEnd callback exits ALS scope when invoked during an open MCP call
+    let held = true;
+    let capturedHoldEnd: (() => void) | null = null;
+    const depsHold = {
+      registry,
+      log,
+      driverFor: (profile: string) =>
+        profileDriver(profile, (target, payload, type, timeoutMs) =>
+          profileRegistry.sendRequest(target, payload, type, timeoutMs),
+        ),
+      connectedProfiles: () => profileRegistry.getConnectedProfiles(),
+      activeProfile: () => profileRegistry.getActiveProfile(),
+      now: () => clock,
+      isTabHeld: () => held,
+      onTabHoldEnd: (_profile: string, _tabId: number, cb: () => void) => {
+        capturedHoldEnd = cb;
+        return () => {};
+      },
+    };
+
+    const heldRes = await handleFnToolCall(
+      FN_RUN_TOOL,
+      {
+        definition: {
+          name: 'example.held_read',
+          description: 'Read while held',
+          kind: 'read',
+          target: { url: 'https://example.com/' },
+          steps: [
+            { id: 'go', type: 'navigate', url: 'https://example.com/' },
+            { id: 'done', type: 'finish', value: { ok: true } },
+          ],
+        },
+        profile: 'work',
+      },
+      {},
+      depsHold,
+    );
+    expect(heldRes.isError).not.toBe(true);
+    expect(capturedHoldEnd).not.toBeNull();
+
+    profileActivity.resetForTest(() => clock);
+    workSock.sent.length = 0;
+    held = false;
+
+    await profileActivity.trackCall(async () => {
+      capturedHoldEnd!();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(
+        workSock.sent.some(
+          (m) => m.type === NativeMessageType.AGENT_TAB_CLOSE && m.payload?.tabId === 101,
+        ),
+      ).toBe(true);
+      expect(profileActivity.snapshot().last_call_at).toEqual({});
+    });
+    expect(profileActivity.snapshot().last_call_at).toEqual({});
   });
 
   test('tracks active_watches per profile, ignores watch ticks in last_call_at, filters by agent_profiles, and drops stopped/expired watches', async () => {

@@ -270,7 +270,8 @@ export class WatchManager {
       // A damaged entry is dropped, never allowed to break the bridge start.
       try {
         if (!spec?.id || typeof spec.script !== 'string' || !(spec.expiresAt > now)) continue;
-        if (typeof spec.profile !== 'string' || !Array.isArray(spec.tabIds)) continue;
+        if (typeof spec.profile !== 'string' || !spec.profile || !Array.isArray(spec.tabIds))
+          continue;
         if (!Array.isArray(spec.urls)) continue;
         spec.everyMs = Math.max(MIN_EVERY_MS, numberOr(spec.everyMs, DEFAULT_EVERY_MS));
         const rt = this.newRuntime(spec as WatchSpec);
