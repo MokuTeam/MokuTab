@@ -615,7 +615,9 @@ describe('action-log', () => {
         await actionLog.flush();
       }
 
-      const logFile = path.join(logDir, utcDayFilename(nowMs));
+      const files = fs.readdirSync(logDir).filter((name) => name.endsWith('.jsonl'));
+      expect(files).toHaveLength(1);
+      const logFile = path.join(logDir, files[0]);
       if (process.platform !== 'win32') {
         expect(fs.statSync(logDir).mode & 0o777).toBe(0o700);
         expect(fs.statSync(logFile).mode & 0o777).toBe(0o600);
