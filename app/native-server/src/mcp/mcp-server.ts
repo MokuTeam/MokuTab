@@ -16,6 +16,8 @@ export interface McpServerOptions {
   sessionProfile?: string;
   /** Opaque agent identity headers recorded on this session's leases and opened tabs. */
   agentIdentity?: AgentIdentity;
+  /** When true, tool calls in this session never stamp ProfileActivity.last_call_at. */
+  inventorySession?: boolean;
 }
 
 /**
@@ -53,6 +55,7 @@ export const createMcpServer = (options: McpServerOptions = {}): Server => {
     switch: switches,
     sessionProfile: options.sessionProfile,
     agentIdentity: options.agentIdentity,
+    inventorySession: options.inventorySession,
   });
   // Registered once the client finished initializing: before that there is
   // no session to tell, and a transport that never initializes (a failed

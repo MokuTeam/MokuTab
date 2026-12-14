@@ -4,6 +4,16 @@ All notable changes to MokuTab, called WorkatoMCP before 2.0. Versions refer to 
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions. Dates are the commit dates of the corresponding release.
 
+## Unreleased
+
+### Added
+
+- **Inventory sessions (`X-MokuTab-Inventory`).** Passing `X-MokuTab-Inventory: 1` or `true` (case-insensitive, trimmed; HTTP `/mcp` `initialize` and `/sse` only, not passed by the stdio proxy) marks an MCP session as an inventory session: calls run normally and are still recorded in the action log, none stamp `last_call_at`, and `chrome_list_profiles` includes `"inventory_session": true` (absent otherwise).
+
+### Changed
+
+- **`chrome_reload_extension` with `check_only: true` no longer stamps `last_call_at`.** Version probes stay excluded in every session; a real reload (`check_only` absent or `false`) still stamps the profiles it reloads.
+
 ## bridge 2.11.0 · shared 2.11.0 (2026-12-14)
 
 ### Added

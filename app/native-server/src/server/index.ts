@@ -22,6 +22,7 @@ import { randomUUID } from 'node:crypto';
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import { createMcpServer } from '../mcp/mcp-server';
 import { profileRegistry } from './profile-registry';
+import { requestedInventorySession } from './profile-activity';
 import { describeAllowlist, requestedSessionProfile } from './profile-policy';
 import { markMcpActivity } from '../update-checker';
 import { watchManager } from '../mcp/watch-instance';
@@ -395,6 +396,7 @@ export class Server {
         const server = createMcpServer({
           sessionProfile: requestedSessionProfile(req),
           agentIdentity: requestedAgentIdentity(req),
+          inventorySession: requestedInventorySession(req),
         });
         await server.connect(transport);
       } catch (error) {
@@ -454,6 +456,7 @@ export class Server {
         await createMcpServer({
           sessionProfile: requestedSessionProfile(request),
           agentIdentity: requestedAgentIdentity(request),
+          inventorySession: requestedInventorySession(request),
         }).connect(transport);
       } else {
         const hasStaleSession = Boolean(sessionId);

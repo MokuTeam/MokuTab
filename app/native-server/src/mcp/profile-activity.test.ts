@@ -6,13 +6,15 @@ import * as path from 'path';
 import { NativeMessageType } from '@mokuhub/mokutab-shared';
 import { WatchManager } from './browser-watch';
 import { FN_RUN_TOOL, handleFnToolCall, profileDriver, resetFnRuntime } from './browser-functions';
+import { ActionLog, ActionLogSwitch } from './action-log';
 import { FnRegistry, toYaml } from './fn-registry';
 import { FnRunsLog } from './fn-runs-log';
 import type { BridgeModule } from './module-api';
 import { createToolRouter, resetFnDepsForTest } from './register-tools';
+import { resetReloadExtensionState } from './reload-extension';
 import { resetBridgeTabHygiene, scheduleBridgeSweep } from './tab-hygiene';
 import { bridgeTrackedTabs } from './tab-leases';
-import { profileActivity } from '../server/profile-activity';
+import { profileActivity, requestedInventorySession } from '../server/profile-activity';
 import { profileRegistry } from '../server/profile-registry';
 import { viewerStreamManager } from '../server/viewer-stream';
 
@@ -20,6 +22,10 @@ class FakeProfileSocket extends EventEmitter {
   public sent: Array<{ type: string; payload: any; requestId?: string }> = [];
   public closed = false;
   public onCallTool?: (
+    msg: { type: string; payload: any; requestId: string },
+    reply: (payload: any) => void,
+  ) => void;
+  public onReload?: (
     msg: { type: string; payload: any; requestId: string },
     reply: (payload: any) => void,
   ) => void;
@@ -76,8 +82,16 @@ class FakeProfileSocket extends EventEmitter {
     if (msg.type === NativeMessageType.DEV_EXTENSION_INFO) {
       reply({
         status: 'success',
-        data: { version: '2.10.0', built_at: '2026-12-09T00:00:00.000Z', owns_bridge: false },
+        data: { version: '2.11.0', built_at: '2026-12-14T00:00:00.000Z', owns_bridge: false },
       });
+      return;
+    }
+    if (msg.type === NativeMessageType.DEV_RELOAD_EXTENSION) {
+      if (this.onReload) {
+        this.onReload(msg, reply);
+        return;
+      }
+      reply({ status: 'success', data: {} });
       return;
     }
     if (msg.type === NativeMessageType.WATCH_PROBE) {
@@ -181,6 +195,7 @@ describe('chrome_list_profiles last_call_at, last_call_since, and active_watches
     resetBridgeTabHygiene();
     resetFnDepsForTest();
     resetFnRuntime();
+    resetReloadExtensionState();
   });
 
   afterEach(() => {
@@ -194,6 +209,7 @@ describe('chrome_list_profiles last_call_at, last_call_since, and active_watches
     resetBridgeTabHygiene();
     resetFnDepsForTest();
     resetFnRuntime();
+    resetReloadExtensionState();
     jest.restoreAllMocks();
 
     const restoreEnv = (key: string, val: string | undefined) => {
@@ -926,11 +942,11 @@ describe('chrome_list_profiles last_call_at, last_call_since, and active_watches
     });
 
     // 3. Single MCP call reaching two profiles updates both ("work" and "staging").
+    await router.handleToolCall('chrome_lease_tab', { profile: 'work' });
+    await router.handleToolCall('chrome_lease_tab', { profile: 'staging' });
     clock += 20_000;
-    const reloadCheck = await router.handleToolCall('chrome_reload_extension', {
-      check_only: true,
-    });
-    expect(reloadCheck.isError).not.toBe(true);
+    const closedBoth = await router.handleToolCall('chrome_session_tabs', { action: 'close' });
+    expect(closedBoth.isError).not.toBe(true);
     listed = parseText(await router.handleToolCall('chrome_list_profiles', {}));
     expect(listed.last_call_at).toEqual({
       staging: '2026-12-14T05:00:45.000Z',
@@ -938,6 +954,272 @@ describe('chrome_list_profiles last_call_at, last_call_since, and active_watches
     });
 
     router.close();
+  });
+
+  test('inventory session runs calls normally, writes to action log, and leaves last_call_at unchanged', async () => {
+    const fnDir = makeTempDir('mokutab-inv-fns-');
+    const fnStateDir = makeTempDir('mokutab-inv-fnstate-');
+    const logRoot = makeTempDir('mokutab-inv-logroot-');
+    const logDir = path.join(logRoot, 'action-log');
+    const configPath = path.join(logRoot, 'config.json');
+    fs.writeFileSync(configPath, JSON.stringify({ action_log: true }));
+    process.env.MOKUTAB_FN_DIR = fnDir;
+    process.env.MOKUTAB_FN_STATE_DIR = fnStateDir;
+    resetFnDepsForTest();
+
+    const fnDef = {
+      name: 'example.inv_read',
+      description: 'Read example page',
+      kind: 'read',
+      version: 1,
+      target: { url: 'https://example.com/' },
+      steps: [
+        { id: 'go', type: 'navigate', url: 'https://example.com/' },
+        { id: 'done', type: 'finish', value: { ok: true } },
+      ],
+    };
+    const fnPath = path.join(fnDir, 'example', 'inv_read.yaml');
+    fs.mkdirSync(path.dirname(fnPath), { recursive: true });
+    fs.writeFileSync(fnPath, toYaml(fnDef as any));
+
+    const workSock = connectProfile('work');
+    workSock.onCallTool = (_msg, reply) => {
+      reply({
+        status: 'success',
+        data: { content: [{ type: 'text', text: JSON.stringify({ windows: [{ id: 1 }] }) }] },
+      });
+    };
+    workSock.onReload = (_msg, reply) => {
+      reply({ status: 'success', data: {} });
+      setTimeout(() => {
+        workSock.closed = true;
+        connectProfile('work');
+      }, 10);
+    };
+
+    const actionLog = new ActionLog({
+      dir: () => logDir,
+      switch: new ActionLogSwitch({ file: () => configPath, env: () => ({}) }),
+      now: () => clock,
+      bridgeVersion: () => '2.11.0',
+    });
+
+    const mgr = makeWatchManager();
+    const inventoryRouter = createToolRouter({
+      switch: memorySwitch(),
+      watchManager: mgr,
+      inventorySession: true,
+      actionLog,
+    });
+    const normalRouter = createToolRouter({
+      switch: memorySwitch(),
+      watchManager: mgr,
+    });
+
+    clock += 5_000;
+    const invTabsRes = await inventoryRouter.handleToolCall('get_windows_and_tabs', {
+      profile: 'work',
+    });
+    expect(
+      workSock.sent.some(
+        (m) => m.type === NativeMessageType.CALL_TOOL && m.payload?.name === 'get_windows_and_tabs',
+      ),
+    ).toBe(true);
+    expect(
+      parseText(await normalRouter.handleToolCall('chrome_list_profiles', {})).last_call_at,
+    ).toEqual({});
+
+    // Same result as a normal session.
+    clock += 5_000;
+    const normalTabsRes = await normalRouter.handleToolCall('get_windows_and_tabs', {
+      profile: 'work',
+    });
+    expect(invTabsRes).toEqual(normalTabsRes);
+    expect(
+      parseText(await normalRouter.handleToolCall('chrome_list_profiles', {})).last_call_at,
+    ).toEqual({ work: '2026-12-14T05:00:10.000Z' });
+
+    // Later inventory calls (including browser function steps and a real reload) keep the earlier timestamp intact.
+    clock += 15_000;
+    const invTabsAfter = await inventoryRouter.handleToolCall('get_windows_and_tabs', {
+      profile: 'work',
+    });
+    expect(invTabsAfter.isError).not.toBe(true);
+    const invFnRes = await inventoryRouter.handleToolCall('chrome_fn_run', {
+      name: 'example.inv_read',
+      params: {},
+      profile: 'work',
+    });
+    expect(invFnRes.isError).not.toBe(true);
+    const invReloadRes = await inventoryRouter.handleToolCall('chrome_reload_extension', {
+      profile: 'work',
+    });
+    expect(invReloadRes.isError).not.toBe(true);
+
+    expect(
+      parseText(await inventoryRouter.handleToolCall('chrome_list_profiles', {})).last_call_at,
+    ).toEqual({ work: '2026-12-14T05:00:10.000Z' });
+
+    await actionLog.flush();
+    const dayFile = path.join(logDir, '2026-12-14.jsonl');
+    const records = fs
+      .readFileSync(dayFile, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    expect(records.some((r) => r.tool === 'get_windows_and_tabs' && r.profile === 'work')).toBe(
+      true,
+    );
+
+    inventoryRouter.close();
+    normalRouter.close();
+  });
+
+  test('normal session in parallel with an inventory session still stamps last_call_at', async () => {
+    const workSock = connectProfile('work');
+    connectProfile('staging');
+
+    let releaseWork!: () => void;
+    workSock.onCallTool = (_msg, reply) => {
+      releaseWork = () =>
+        reply({ status: 'success', data: { content: [{ type: 'text', text: 'work-tabs' }] } });
+    };
+
+    const mgr = makeWatchManager();
+    const normalRouter = createToolRouter({ switch: memorySwitch(), watchManager: mgr });
+    const inventoryRouter = createToolRouter({
+      switch: memorySwitch(),
+      watchManager: mgr,
+      inventorySession: true,
+    });
+
+    clock += 10_000;
+    const inFlight = normalRouter.handleToolCall('get_windows_and_tabs', { profile: 'work' });
+
+    clock += 5_000;
+    const invRes = await inventoryRouter.handleToolCall('get_windows_and_tabs', {
+      profile: 'staging',
+    });
+    expect(invRes.isError).not.toBe(true);
+
+    clock += 5_000;
+    releaseWork();
+    const normalRes = await inFlight;
+    expect(normalRes.isError).not.toBe(true);
+
+    const listed = parseText(await normalRouter.handleToolCall('chrome_list_profiles', {}));
+    expect(listed.last_call_at).toEqual({
+      work: '2026-12-14T05:00:20.000Z',
+    });
+
+    normalRouter.close();
+    inventoryRouter.close();
+  });
+
+  test('requestedInventorySession accepts 1 and true (case-insensitive, trimmed) and rejects other values', () => {
+    for (const val of ['1', 'true', 'TRUE', ' 1 ', ' True ']) {
+      expect(requestedInventorySession({ headers: { 'x-mokutab-inventory': val } })).toBe(true);
+    }
+    for (const val of ['0', '', '   ', 'yes', 'false', ['1']]) {
+      expect(requestedInventorySession({ headers: { 'x-mokutab-inventory': val } })).toBe(false);
+    }
+    expect(requestedInventorySession({ headers: {} })).toBe(false);
+    expect(requestedInventorySession({})).toBe(false);
+  });
+
+  test('chrome_reload_extension check_only does not stamp in a normal session while a real reload does', async () => {
+    const workSock = connectProfile('work');
+    const stagingSock = connectProfile('staging');
+    workSock.onReload = (_msg, reply) => {
+      reply({ status: 'success', data: {} });
+      setTimeout(() => {
+        workSock.closed = true;
+        connectProfile('work');
+      }, 10);
+    };
+    stagingSock.onReload = (_msg, reply) => {
+      reply({ status: 'success', data: {} });
+      setTimeout(() => {
+        stagingSock.closed = true;
+        connectProfile('staging');
+      }, 10);
+    };
+
+    const router = createToolRouter({
+      switch: memorySwitch(),
+      watchManager: makeWatchManager(),
+    });
+
+    clock += 10_000;
+    const probeRes = await router.handleToolCall('chrome_reload_extension', { check_only: true });
+    expect(probeRes.isError).not.toBe(true);
+    expect(workSock.sent.some((m) => m.type === NativeMessageType.DEV_EXTENSION_INFO)).toBe(true);
+    expect(stagingSock.sent.some((m) => m.type === NativeMessageType.DEV_EXTENSION_INFO)).toBe(
+      true,
+    );
+    expect(parseText(await router.handleToolCall('chrome_list_profiles', {})).last_call_at).toEqual(
+      {},
+    );
+
+    // Alias workato_reload_extension with check_only: true also stays excluded.
+    clock += 5_000;
+    const aliasProbeRes = await router.handleToolCall('workato_reload_extension', {
+      check_only: true,
+    });
+    expect(aliasProbeRes.isError).not.toBe(true);
+    expect(parseText(await router.handleToolCall('chrome_list_profiles', {})).last_call_at).toEqual(
+      {},
+    );
+
+    // Real reload with check_only absent stamps the reloaded profile.
+    clock += 5_000;
+    const workReload = await router.handleToolCall('chrome_reload_extension', {
+      profile: 'work',
+    });
+    expect(workReload.isError).not.toBe(true);
+    expect(parseText(workReload).reloaded).toBe(true);
+    expect(parseText(await router.handleToolCall('chrome_list_profiles', {})).last_call_at).toEqual(
+      { work: '2026-12-14T05:00:20.000Z' },
+    );
+
+    // Real reload with check_only: false also stamps the reloaded profile.
+    clock += 5_000;
+    const stagingReload = await router.handleToolCall('chrome_reload_extension', {
+      profile: 'staging',
+      check_only: false,
+    });
+    expect(stagingReload.isError).not.toBe(true);
+    expect(parseText(stagingReload).reloaded).toBe(true);
+    expect(parseText(await router.handleToolCall('chrome_list_profiles', {})).last_call_at).toEqual(
+      {
+        staging: '2026-12-14T05:00:25.000Z',
+        work: '2026-12-14T05:00:20.000Z',
+      },
+    );
+
+    router.close();
+  });
+
+  test('chrome_list_profiles sets inventory_session: true only on inventory sessions', async () => {
+    const mgr = makeWatchManager();
+    const invRouter = createToolRouter({
+      switch: memorySwitch(),
+      watchManager: mgr,
+      inventorySession: true,
+    });
+    const normalRouter = createToolRouter({
+      switch: memorySwitch(),
+      watchManager: mgr,
+    });
+
+    const invListed = parseText(await invRouter.handleToolCall('chrome_list_profiles', {}));
+    const normalListed = parseText(await normalRouter.handleToolCall('chrome_list_profiles', {}));
+
+    expect(invListed.inventory_session).toBe(true);
+    expect('inventory_session' in normalListed).toBe(false);
+
+    invRouter.close();
+    normalRouter.close();
   });
 
   test('filters last_call_at and active_watches to agent_profiles when MOKUTAB_AGENT_PROFILES is set', async () => {

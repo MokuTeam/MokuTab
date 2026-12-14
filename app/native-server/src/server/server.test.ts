@@ -8,16 +8,19 @@ import {
   beforeEach,
   jest,
 } from '@jest/globals';
+import { EventEmitter } from 'events';
 import * as fs from 'fs';
 import * as http from 'node:http';
 import * as net from 'node:net';
 import * as os from 'os';
 import * as path from 'path';
 import supertest from 'supertest';
+import { NativeMessageType } from '@mokuhub/mokutab-shared';
 import Server, { Server as ServerClass } from './index';
 import { watchManager } from '../mcp/watch-instance';
 import { liveMcpServerCount } from '../mcp/mcp-server';
 import { bridgeLeases } from '../mcp/tab-leases';
+import { profileActivity } from './profile-activity';
 import { profileRegistry } from './profile-registry';
 import { SERVER_NAME } from '../mcp/server-identity';
 import { EXTENSION_IDS } from '../scripts/constant';
@@ -113,6 +116,239 @@ describe('server tests', () => {
     const payload = JSON.parse(listed.body.result.content[0].text);
     expect(payload.session_profile).toBe('agent');
     expect(payload.session_locked).toBe(true);
+  });
+
+  test('POST /mcp reads x-mokutab-inventory and skips last_call_at only for 1/true', async () => {
+    class TempProfileSocket extends EventEmitter {
+      public sent: Array<{ type: string; payload: any; requestId?: string }> = [];
+      public closed = false;
+      send(raw: string): void {
+        const msg = JSON.parse(raw);
+        this.sent.push(msg);
+        if (!msg.requestId) return;
+        queueMicrotask(() => {
+          if (this.closed) return;
+          this.emit(
+            'message',
+            Buffer.from(
+              JSON.stringify({
+                responseToRequestId: msg.requestId,
+                payload: { status: 'success', data: { content: [{ type: 'text', text: 'tabs' }] } },
+              }),
+            ),
+          );
+        });
+      }
+    }
+
+    const workSock = new TempProfileSocket();
+    profileRegistry.register('work', workSock);
+    profileActivity.resetForTest();
+
+    const post = (sessionId: string | null, body: object, inventoryHeader?: string) => {
+      let req = supertest(Server.getInstance().server)
+        .post('/mcp')
+        .set('Accept', 'application/json, text/event-stream')
+        .set('Content-Type', 'application/json');
+      if (sessionId) req = req.set('mcp-session-id', sessionId);
+      if (inventoryHeader !== undefined) req = req.set('x-mokutab-inventory', inventoryHeader);
+      return req.send(body);
+    };
+
+    const initBody = {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {
+        protocolVersion: '2024-11-05',
+        capabilities: {},
+        clientInfo: { name: 'inv-test', version: '0.0.0' },
+      },
+    };
+
+    try {
+      for (const value of ['1', 'true', 'TRUE']) {
+        const init = await post(null, initBody, value).expect(200);
+        const sessionId = init.headers['mcp-session-id'];
+        const listedRes = await post(sessionId, {
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'chrome_list_profiles', arguments: {} },
+        }).expect(200);
+        const listed = JSON.parse(listedRes.body.result.content[0].text);
+        expect(listed.inventory_session).toBe(true);
+
+        await post(sessionId, {
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: 'get_windows_and_tabs', arguments: { profile: 'work' } },
+        }).expect(200);
+        expect(profileActivity.snapshot().last_call_at).toEqual({});
+      }
+
+      expect(
+        workSock.sent.filter(
+          (m) =>
+            m.type === NativeMessageType.CALL_TOOL && m.payload?.name === 'get_windows_and_tabs',
+        ),
+      ).toHaveLength(3);
+
+      for (const value of ['0', '', 'yes', undefined]) {
+        profileActivity.resetForTest();
+        const init = await post(null, initBody, value).expect(200);
+        const sessionId = init.headers['mcp-session-id'];
+        const listedRes = await post(sessionId, {
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'chrome_list_profiles', arguments: {} },
+        }).expect(200);
+        const listed = JSON.parse(listedRes.body.result.content[0].text);
+        expect('inventory_session' in listed).toBe(false);
+
+        await post(sessionId, {
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: 'get_windows_and_tabs', arguments: { profile: 'work' } },
+        }).expect(200);
+        expect(typeof profileActivity.snapshot().last_call_at.work).toBe('string');
+      }
+    } finally {
+      workSock.closed = true;
+      workSock.emit('close');
+      profileActivity.resetForTest();
+    }
+  });
+
+  test('GET /sse reads x-mokutab-inventory header for new SSE MCP sessions', async () => {
+    const prevChromePort = process.env.CHROME_MCP_PORT;
+    const prevMcpPort = process.env.MCP_HTTP_PORT;
+    const initSpy = jest.spyOn(watchManager, 'init').mockImplementation(() => undefined);
+    const flushSpy = jest.spyOn(watchManager, 'flush').mockImplementation(() => undefined);
+
+    const srv = new ServerClass();
+    let sseReq: http.ClientRequest | undefined;
+    let sseRes: http.IncomingMessage | undefined;
+
+    try {
+      await srv.start(0, {} as any);
+      const { port } = srv.getInstance().server.address() as { port: number };
+
+      let resolveEndpoint!: (endpoint: string) => void;
+      const endpointPromise = new Promise<string>((resolve) => {
+        resolveEndpoint = resolve;
+      });
+      let resolveListReply!: (payload: any) => void;
+      const listReplyPromise = new Promise<any>((resolve) => {
+        resolveListReply = resolve;
+      });
+
+      sseRes = await new Promise<http.IncomingMessage>((resolve, reject) => {
+        sseReq = http.request(
+          {
+            host: '127.0.0.1',
+            port,
+            path: '/sse',
+            method: 'GET',
+            headers: { 'x-mokutab-inventory': 'true' },
+          },
+          (res) => {
+            let buf = '';
+            res.on('data', (chunk: Buffer) => {
+              buf += chunk.toString('utf8');
+              const endpointMatch = buf.match(/data:\s*(\/messages\?sessionId=[^\r\n]+)/);
+              if (endpointMatch) resolveEndpoint(endpointMatch[1]);
+              for (const line of buf.split(/\r?\n/)) {
+                if (!line.startsWith('data: {')) continue;
+                try {
+                  const parsed = JSON.parse(line.slice('data: '.length));
+                  if (parsed.id === 2) resolveListReply(parsed);
+                } catch {
+                  // partial JSON chunk
+                }
+              }
+            });
+            res.on('error', () => {});
+            resolve(res);
+          },
+        );
+        sseReq.on('error', reject);
+        sseReq.end();
+      });
+      sseReq.removeAllListeners('error');
+      sseReq.on('error', () => {});
+
+      const messagesPath = await endpointPromise;
+      const postMessage = (body: object): Promise<number> =>
+        new Promise((resolve, reject) => {
+          const payload = JSON.stringify(body);
+          const req = http.request(
+            {
+              host: '127.0.0.1',
+              port,
+              path: messagesPath,
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'Content-Length': Buffer.byteLength(payload),
+              },
+            },
+            (res) => {
+              res.resume();
+              res.on('end', () => resolve(res.statusCode ?? 0));
+            },
+          );
+          req.on('error', reject);
+          req.write(payload);
+          req.end();
+        });
+
+      expect(
+        await postMessage({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2024-11-05',
+            capabilities: {},
+            clientInfo: { name: 'sse-inv-test', version: '0.0.0' },
+          },
+        }),
+      ).toBe(202);
+      expect(
+        await postMessage({
+          jsonrpc: '2.0',
+          method: 'notifications/initialized',
+        }),
+      ).toBe(202);
+      expect(
+        await postMessage({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'chrome_list_profiles', arguments: {} },
+        }),
+      ).toBe(202);
+
+      const listMsg = await listReplyPromise;
+      const listed = JSON.parse(listMsg.result.content[0].text);
+      expect(listed.inventory_session).toBe(true);
+    } finally {
+      sseReq?.destroy();
+      sseRes?.destroy();
+      if (srv.isRunning) {
+        await srv.stop();
+      }
+      initSpy.mockRestore();
+      flushSpy.mockRestore();
+      if (prevChromePort === undefined) delete process.env.CHROME_MCP_PORT;
+      else process.env.CHROME_MCP_PORT = prevChromePort;
+      if (prevMcpPort === undefined) delete process.env.MCP_HTTP_PORT;
+      else process.env.MCP_HTTP_PORT = prevMcpPort;
+    }
   });
 
   test('POST /mcp with an invalid session should return a JSON-RPC error', async () => {
