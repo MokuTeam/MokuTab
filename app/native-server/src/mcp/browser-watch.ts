@@ -17,6 +17,7 @@ import { createHash, randomBytes } from 'crypto';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { CORE_TOOL_NAMES } from '@mokuhub/mokutab-shared';
 import { NATIVE_SERVER_PORT } from '../constant';
+import { profileActivity } from '../server/profile-activity';
 
 export const WATCH_START_TOOL = CORE_TOOL_NAMES.BROWSER.WATCH_START;
 export const WATCH_STOP_TOOL = CORE_TOOL_NAMES.BROWSER.WATCH_STOP;
@@ -269,7 +270,8 @@ export class WatchManager {
       // A damaged entry is dropped, never allowed to break the bridge start.
       try {
         if (!spec?.id || typeof spec.script !== 'string' || !(spec.expiresAt > now)) continue;
-        if (typeof spec.profile !== 'string' || !Array.isArray(spec.tabIds)) continue;
+        if (typeof spec.profile !== 'string' || !spec.profile || !Array.isArray(spec.tabIds))
+          continue;
         if (!Array.isArray(spec.urls)) continue;
         spec.everyMs = Math.max(MIN_EVERY_MS, numberOr(spec.everyMs, DEFAULT_EVERY_MS));
         const rt = this.newRuntime(spec as WatchSpec);
@@ -321,7 +323,7 @@ export class WatchManager {
 
   private schedule(rt: WatchRuntime): void {
     if (rt.timer) clearInterval(rt.timer);
-    rt.timer = setInterval(() => void this.tick(rt), rt.spec.everyMs);
+    rt.timer = profileActivity.exit(() => setInterval(() => void this.tick(rt), rt.spec.everyMs));
     rt.timer.unref?.();
   }
 
@@ -414,6 +416,27 @@ export class WatchManager {
 
   has(id: string): boolean {
     return this.watches.has(id);
+  }
+
+  /**
+   * Non-expired active watch counts per profile (all sessions), optionally
+   * filtered by `allowed`, with keys sorted deterministically.
+   */
+  activeCountsByProfile(allowed: readonly string[] | null = null): Record<string, number> {
+    const now = this.deps.now();
+    const allowSet = allowed ? new Set(allowed) : null;
+    const counts = new Map<string, number>();
+    for (const rt of this.watches.values()) {
+      if (rt.spec.expiresAt <= now) continue;
+      const profile = rt.spec.profile;
+      if (allowSet && !allowSet.has(profile)) continue;
+      counts.set(profile, (counts.get(profile) ?? 0) + 1);
+    }
+    const out: Record<string, number> = {};
+    for (const profile of [...counts.keys()].sort()) {
+      out[profile] = counts.get(profile)!;
+    }
+    return out;
   }
 
   list(): Record<string, unknown>[] {

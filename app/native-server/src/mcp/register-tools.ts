@@ -48,6 +48,7 @@ import {
 } from './auto-file';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { profileRegistry } from '../server/profile-registry';
+import { profileActivity } from '../server/profile-activity';
 import { SessionTabs, type LeaseCloseOutcome } from './session-tabs';
 import {
   allowedProfiles,
@@ -85,7 +86,12 @@ import {
   scheduleBridgeSweep,
   sweepBridgeTabs,
 } from './tab-hygiene';
-import { handleWatchToolCall, isWatchTool, WATCH_START_TOOL } from './browser-watch';
+import {
+  handleWatchToolCall,
+  isWatchTool,
+  WATCH_START_TOOL,
+  type WatchManager,
+} from './browser-watch';
 import { watchManager } from './watch-instance';
 import {
   finishFetchToFile,
@@ -283,6 +289,8 @@ export interface ToolRouterOptions {
   agentIdentity?: AgentIdentity;
   /** Override the bridge-wide action log (for tests). */
   actionLog?: ActionLog;
+  /** Override the bridge-wide watch manager (for tests). */
+  watchManager?: WatchManager;
 }
 
 interface ActionLogCallMeta {
@@ -295,6 +303,12 @@ interface ActionLogCallMeta {
 
 const CANCELLED_TEXT =
   'CallCancelled: cancelled by the MCP client; the browser may still finish the action.';
+const CANCELLED_BEFORE_START_TEXT =
+  'CallCancelled: cancelled by the MCP client before the call was sent; nothing was run.';
+
+function isCancelledBeforeStart(toolName: string, signal?: AbortSignal): boolean {
+  return signal?.aborted === true && toolName !== LEASE_TAB_TOOL;
+}
 
 /** The code of a failed call to a profile: the one a script may want to tell apart. */
 function transportCode(err: any): string {
@@ -543,6 +557,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
   const installed = options.modules ?? INSTALLED_MODULES;
   const switches = options.switch ?? moduleSwitch;
   const actionLog = options.actionLog ?? bridgeActionLog;
+  const watches = options.watchManager ?? watchManager;
   const autoFileRules = autoFileRulesFor(installed);
 
   const enabledModules = (): BridgeModule[] =>
@@ -856,7 +871,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       scheduleBridgeSweep(now);
     }
     // An adopted tab may be the user's: it is not moved into the session's group.
-    if (!adopted) void sessionTabs.group(target, [tabId]);
+    if (!adopted) void profileActivity.exit(() => sessionTabs.group(target, [tabId]));
     const idleMinutes = getProfileIdleMinutes(target);
     const idleNote =
       idleMinutes === null
@@ -1043,6 +1058,9 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       }
       const name = alias ? alias.target : requested;
       if (callMeta) callMeta.realTool = name;
+      if (isCancelledBeforeStart(name, signal)) {
+        return routeError(CANCELLED_BEFORE_START_TEXT);
+      }
 
       // A module switched off on this machine refuses its tools, named, so
       // a session that still has the old tool list learns why.
@@ -1059,6 +1077,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
         if (callMeta) callMeta.profile = session?.profile || defaultProfile;
         const connected = profileRegistry.getConnectedProfiles();
         const agentProfiles = allowedProfiles();
+        const activity = profileActivity.snapshot(agentProfiles);
         return {
           content: [
             {
@@ -1075,6 +1094,9 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
                   ...(session?.locked ? { session_locked: true } : {}),
                   leases: leases.summary(now, sessionKey),
                   opened_tabs: bridgeTrackedTabs.summary(now, sessionKey),
+                  last_call_at: activity.last_call_at,
+                  last_call_since: activity.last_call_since,
+                  active_watches: watches.activeCountsByProfile(agentProfiles),
                   routing_note: session
                     ? `This session is pinned to profile "${session.profile}"` +
                       (session.tabId !== null ? ` and tab ${session.tabId}` : '') +
@@ -1288,7 +1310,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
             }
           }
         }
-        return await handleWatchToolCall(watchManager, name, routed.args, effectiveProfile);
+        return await handleWatchToolCall(watches, name, routed.args, effectiveProfile);
       }
 
       // Browser functions run here: registry files, the run log, and a window
@@ -1501,7 +1523,9 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
             changed = true;
           }
         }
-        if (newlyTracked.length > 0) void sessionTabs.group(effectiveProfile, newlyTracked);
+        if (newlyTracked.length > 0) {
+          void profileActivity.exit(() => sessionTabs.group(effectiveProfile, newlyTracked));
+        }
         if (typeof effectiveArgs?.tabId !== 'number' && toolTargetsTab(name) && !cleaned?.isError) {
           const reported = extractResultTabId(cleaned);
           if (reported !== null) {
@@ -1609,13 +1633,22 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
         ? (args as Record<string, unknown>)
         : {};
     const initialAlias = aliases.get(name);
+    const initialRealTool = initialAlias ? initialAlias.target : name;
     const callMeta: ActionLogCallMeta = {
-      realTool: initialAlias ? initialAlias.target : name,
+      realTool: initialRealTool,
       profile: session?.profile ?? null,
       tabId: typeof rawArgs.tabId === 'number' ? rawArgs.tabId : null,
       rawArgs,
     };
-    return raceAbort(handleToolCall(name, args, signal, callMeta), signal).then((result) => {
+    // Wrap handleToolCall (not raceAbort) so an in-flight call keeps its ALS
+    // scope open until the underlying work finishes, even after client cancel.
+    const trackedCall = profileActivity.trackCall(() =>
+      handleToolCall(name, args, signal, callMeta),
+    );
+    const resultPromise = isCancelledBeforeStart(initialRealTool, signal)
+      ? trackedCall
+      : raceAbort(trackedCall, signal);
+    return resultPromise.then((result) => {
       const folded = foldToolResult(result);
       try {
         actionLog.record({

@@ -5,6 +5,7 @@
  */
 
 import { NativeMessageType, type TabHygieneSettingPayload } from '@mokuhub/mokutab-shared';
+import { profileActivity } from '../server/profile-activity';
 import { profileRegistry, type ProfileRegistry } from '../server/profile-registry';
 import { viewerStreamManager } from '../server/viewer-stream';
 import {
@@ -137,11 +138,13 @@ export function scheduleBridgeSweep(now = Date.now()): void {
   stopBridgeSweepTimer();
   sweepScheduledAt = nextDue;
   const delayMs = Math.max(0, nextDue - now);
-  sweepTimer = setTimeout(() => {
-    sweepTimer = null;
-    sweepScheduledAt = null;
-    void sweepBridgeTabs();
-  }, delayMs);
+  sweepTimer = profileActivity.exit(() =>
+    setTimeout(() => {
+      sweepTimer = null;
+      sweepScheduledAt = null;
+      void sweepBridgeTabs();
+    }, delayMs),
+  );
   sweepTimer.unref?.();
 }
 
@@ -222,55 +225,57 @@ export async function safeAutoCloseTab(
  * timeout/error) are put back with `last_used = now` instead of forgotten.
  */
 export async function sweepBridgeTabs(now = Date.now()): Promise<void> {
-  const expiredLeases = bridgeLeases.takeExpired(now, getProfileIdleMs);
-  const expiredTracked = bridgeTrackedTabs.takeExpired(now, getProfileIdleMs);
-  scheduleBridgeSweep(now);
+  return profileActivity.exit(async () => {
+    const expiredLeases = bridgeLeases.takeExpired(now, getProfileIdleMs);
+    const expiredTracked = bridgeTrackedTabs.takeExpired(now, getProfileIdleMs);
+    scheduleBridgeSweep(now);
 
-  const tasks: Array<Promise<void>> = [];
+    const tasks: Array<Promise<void>> = [];
 
-  for (const lease of expiredLeases) {
-    // Adopted tabs and Off profiles are forgotten without closing.
-    if (lease.adopted || getProfileIdleMs(lease.profile) === null) continue;
-    const runIdBefore = profileRunIds.get(lease.profile);
-    tasks.push(
-      safeAutoCloseTab(lease.profile, lease.tabId, {
-        kind: 'lease',
-        lastUsed: lease.last_used,
-      }).then((outcome) => {
-        if (outcome !== 'retry') return;
-        if (profileRunIds.get(lease.profile) !== runIdBefore) return;
-        if (bridgeLeases.get(lease.lease) || bridgeLeases.findByTab(lease.profile, lease.tabId)) {
-          return;
-        }
-        const retryAt = Date.now();
-        const { grace_until: _grace, ...rest } = lease;
-        bridgeLeases.add({ ...rest, last_used: retryAt });
-        scheduleBridgeSweep(retryAt);
-      }),
-    );
-  }
-
-  for (const tracked of expiredTracked) {
-    if (bridgeLeases.findByTab(tracked.profile, tracked.tabId)) continue;
-    if (getProfileIdleMs(tracked.profile) === null) continue;
-    const runIdBefore = profileRunIds.get(tracked.profile);
-    tasks.push(
-      safeAutoCloseTab(tracked.profile, tracked.tabId, {
-        kind: 'tracked',
-        lastUsed: tracked.last_used,
-      }).then((outcome) => {
-        if (outcome !== 'retry') return;
-        if (profileRunIds.get(tracked.profile) !== runIdBefore) return;
-        if (bridgeLeases.findByTab(tracked.profile, tracked.tabId)) return;
-        const retryAt = Date.now();
-        if (bridgeTrackedTabs.restore(tracked, retryAt)) {
+    for (const lease of expiredLeases) {
+      // Adopted tabs and Off profiles are forgotten without closing.
+      if (lease.adopted || getProfileIdleMs(lease.profile) === null) continue;
+      const runIdBefore = profileRunIds.get(lease.profile);
+      tasks.push(
+        safeAutoCloseTab(lease.profile, lease.tabId, {
+          kind: 'lease',
+          lastUsed: lease.last_used,
+        }).then((outcome) => {
+          if (outcome !== 'retry') return;
+          if (profileRunIds.get(lease.profile) !== runIdBefore) return;
+          if (bridgeLeases.get(lease.lease) || bridgeLeases.findByTab(lease.profile, lease.tabId)) {
+            return;
+          }
+          const retryAt = Date.now();
+          const { grace_until: _grace, ...rest } = lease;
+          bridgeLeases.add({ ...rest, last_used: retryAt });
           scheduleBridgeSweep(retryAt);
-        }
-      }),
-    );
-  }
+        }),
+      );
+    }
 
-  if (tasks.length > 0) await Promise.all(tasks);
+    for (const tracked of expiredTracked) {
+      if (bridgeLeases.findByTab(tracked.profile, tracked.tabId)) continue;
+      if (getProfileIdleMs(tracked.profile) === null) continue;
+      const runIdBefore = profileRunIds.get(tracked.profile);
+      tasks.push(
+        safeAutoCloseTab(tracked.profile, tracked.tabId, {
+          kind: 'tracked',
+          lastUsed: tracked.last_used,
+        }).then((outcome) => {
+          if (outcome !== 'retry') return;
+          if (profileRunIds.get(tracked.profile) !== runIdBefore) return;
+          if (bridgeLeases.findByTab(tracked.profile, tracked.tabId)) return;
+          const retryAt = Date.now();
+          if (bridgeTrackedTabs.restore(tracked, retryAt)) {
+            scheduleBridgeSweep(retryAt);
+          }
+        }),
+      );
+    }
+
+    if (tasks.length > 0) await Promise.all(tasks);
+  });
 }
 
 /**

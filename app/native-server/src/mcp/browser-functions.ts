@@ -16,6 +16,7 @@
  */
 
 import { assertProfileAllowed } from '../server/profile-policy';
+import { profileActivity } from '../server/profile-activity';
 import * as fs from 'fs';
 import * as path from 'path';
 import { randomBytes } from 'crypto';
@@ -294,35 +295,39 @@ function scheduleCloseOnHoldEnd(deps: FnDeps, profile: string, tabId: number): v
   if (pendingHoldCloses.has(key) || !deps.onTabHoldEnd) return;
   let fired = false;
   const cancel = deps.onTabHoldEnd(profile, tabId, () => {
-    fired = true;
-    pendingHoldCloses.delete(key);
-    if (deps.isTabHeld?.(profile, tabId)) {
-      scheduleCloseOnHoldEnd(deps, profile, tabId);
-      return;
-    }
-    void closeQuietly(deps, profile, tabId);
+    profileActivity.exit(() => {
+      fired = true;
+      pendingHoldCloses.delete(key);
+      if (deps.isTabHeld?.(profile, tabId)) {
+        scheduleCloseOnHoldEnd(deps, profile, tabId);
+        return;
+      }
+      void closeQuietly(deps, profile, tabId);
+    });
   });
   if (!fired) pendingHoldCloses.set(key, cancel);
 }
 
 function ensureSweep(deps: FnDeps): void {
   if (sweepTimer) return;
-  sweepTimer = setInterval(() => {
-    const now = deps.now();
-    for (const [id, run] of pending) {
-      if (run.expires_at > now) continue;
-      pending.delete(id);
-      if (run.state.tabId !== null && deps.isTabHeld?.(run.profile, run.state.tabId)) {
-        scheduleCloseOnHoldEnd(deps, run.profile, run.state.tabId);
-      } else {
-        void closeQuietly(deps, run.profile, run.state.tabId);
+  sweepTimer = profileActivity.exit(() =>
+    setInterval(() => {
+      const now = deps.now();
+      for (const [id, run] of pending) {
+        if (run.expires_at > now) continue;
+        pending.delete(id);
+        if (run.state.tabId !== null && deps.isTabHeld?.(run.profile, run.state.tabId)) {
+          scheduleCloseOnHoldEnd(deps, run.profile, run.state.tabId);
+        } else {
+          void closeQuietly(deps, run.profile, run.state.tabId);
+        }
       }
-    }
-    if (pending.size === 0 && sweepTimer) {
-      clearInterval(sweepTimer);
-      sweepTimer = null;
-    }
-  }, 60_000);
+      if (pending.size === 0 && sweepTimer) {
+        clearInterval(sweepTimer);
+        sweepTimer = null;
+      }
+    }, 60_000),
+  );
   sweepTimer.unref();
 }
 
