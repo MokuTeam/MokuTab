@@ -165,12 +165,38 @@ describe('server tests', () => {
       });
     };
 
+    const postCall = (sessionId: string, id: number, extraHeaders?: Record<string, string>) => {
+      let req = supertest(Server.getInstance().server)
+        .post('/mcp')
+        .set('Accept', 'application/json, text/event-stream')
+        .set('Content-Type', 'application/json')
+        .set('mcp-session-id', sessionId);
+      for (const [k, v] of Object.entries(extraHeaders ?? {})) {
+        req = req.set(k, v);
+      }
+      return req.send({
+        jsonrpc: '2.0',
+        id,
+        method: 'tools/call',
+        params: { name: 'chrome_list_profiles', arguments: {} },
+      });
+    };
+
     for (const val of ['1', 'true', 'TRUE']) {
       const res = await postInit(val)
         .expect(200)
         .expect('Content-Type', /application\/json/);
       expect(res.body.id).toBe(1);
       expect(res.body.result.serverInfo.name).toBe(SERVER_NAME);
+
+      const sessionId = res.headers['mcp-session-id'];
+      // Session stays pinned to JSON mode even if a later POST sends a different header.
+      const callRes = await postCall(sessionId, 2, { 'x-mokutab-json-response': '0' })
+        .expect(200)
+        .expect('Content-Type', /application\/json/);
+      expect(callRes.body.id).toBe(2);
+      const listed = JSON.parse(callRes.body.result.content[0].text);
+      expect(Array.isArray(listed.connected_profiles)).toBe(true);
     }
 
     for (const val of ['0', '', 'yes', undefined]) {
@@ -178,6 +204,15 @@ describe('server tests', () => {
         .expect(200)
         .expect('Content-Type', /text\/event-stream/);
       expect(parseSseJsonRpc(res.text)[0].id).toBe(1);
+
+      const sessionId = res.headers['mcp-session-id'];
+      const callRes = await postCall(sessionId, 2)
+        .expect(200)
+        .expect('Content-Type', /text\/event-stream/);
+      const callMsg = parseSseJsonRpc(callRes.text).find((m) => m.id === 2);
+      expect(callMsg).toBeDefined();
+      const listed = JSON.parse(callMsg.result.content[0].text);
+      expect(Array.isArray(listed.connected_profiles)).toBe(true);
     }
   });
 

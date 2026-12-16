@@ -1,9 +1,9 @@
 /**
  * Per-call MCP `notifications/progress` reporter.
  *
- * Emits a 30 s heartbeat (`running, <N> s`) and throttled explicit step/wait
- * updates while a tool call is running so MCP clients keep their idle timers
- * reset during long calls. No-op when the caller supplied no progress token.
+ * Emits a 30 s heartbeat (`running, <N> s`) and trailing-edge throttled explicit
+ * step/wait updates while a tool call is running so MCP clients keep their idle
+ * timers reset during long calls. No-op when the caller supplied no progress token.
  */
 
 export const PROGRESS_HEARTBEAT_MS = 30_000;
@@ -32,9 +32,6 @@ export interface CallProgress {
 export interface CallProgressOptions {
   progressToken?: unknown;
   sendNotification?: ProgressSender;
-  heartbeatMs?: number;
-  minReportIntervalMs?: number;
-  now?: () => number;
 }
 
 /** Accept finite numeric (including 0) or non-empty string progress tokens. */
@@ -62,16 +59,14 @@ export function createCallProgress(options: CallProgressOptions = {}): CallProgr
     return NOOP_CALL_PROGRESS;
   }
 
-  const heartbeatMs = options.heartbeatMs ?? PROGRESS_HEARTBEAT_MS;
-  const minReportIntervalMs = options.minReportIntervalMs ?? PROGRESS_REPORT_MIN_INTERVAL_MS;
-  const now = options.now ?? Date.now;
-
   let stopped = false;
   let started = false;
   let startedAt = 0;
   let progress = 0;
   let lastReportAt: number | null = null;
-  let timer: ReturnType<typeof setInterval> | null = null;
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  let trailingTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingMessage: string | null = null;
 
   const emit = (message: string): void => {
     if (stopped) return;
@@ -96,44 +91,67 @@ export function createCallProgress(options: CallProgressOptions = {}): CallProgr
     start() {
       if (stopped || started) return;
       started = true;
-      startedAt = now();
-      timer = setInterval(() => {
-        const elapsedSec = Math.max(1, Math.round((now() - startedAt) / 1000));
+      startedAt = Date.now();
+      heartbeatTimer = setInterval(() => {
+        const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
         emit(`running, ${elapsedSec} s`);
-      }, heartbeatMs);
-      timer.unref?.();
+      }, PROGRESS_HEARTBEAT_MS);
+      heartbeatTimer.unref?.();
     },
 
     report(message: string) {
       if (stopped) return;
       const trimmed = message.trim();
       if (!trimmed) return;
-      const t = now();
-      if (lastReportAt !== null && t - lastReportAt < minReportIntervalMs) {
+      const now = Date.now();
+      if (lastReportAt === null || now - lastReportAt >= PROGRESS_REPORT_MIN_INTERVAL_MS) {
+        if (trailingTimer !== null) {
+          clearTimeout(trailingTimer);
+          trailingTimer = null;
+        }
+        pendingMessage = null;
+        lastReportAt = now;
+        emit(trimmed);
         return;
       }
-      lastReportAt = t;
-      emit(trimmed);
+      pendingMessage = trimmed;
+      if (trailingTimer === null) {
+        const delayMs = Math.max(0, PROGRESS_REPORT_MIN_INTERVAL_MS - (now - lastReportAt));
+        trailingTimer = setTimeout(() => {
+          trailingTimer = null;
+          if (stopped || pendingMessage === null) return;
+          const nextMsg = pendingMessage;
+          pendingMessage = null;
+          lastReportAt = Date.now();
+          emit(nextMsg);
+        }, delayMs);
+        trailingTimer.unref?.();
+      }
     },
 
     stop() {
       if (stopped) return;
       stopped = true;
-      if (timer !== null) {
-        clearInterval(timer);
-        timer = null;
+      pendingMessage = null;
+      if (heartbeatTimer !== null) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+      if (trailingTimer !== null) {
+        clearTimeout(trailingTimer);
+        trailingTimer = null;
       }
     },
   };
 }
 
 /** Build a `CallProgress` from an MCP SDK request handler `extra` bag. */
-export function createCallProgressFromExtra(
-  extra?: { _meta?: { progressToken?: unknown }; sendNotification?: ProgressSender },
-  fallbackToken?: unknown,
-): CallProgress {
+export function createCallProgressFromExtra(extra?: {
+  _meta?: { progressToken?: unknown };
+  sendNotification?: ProgressSender;
+}): CallProgress {
   return createCallProgress({
-    progressToken: extra?._meta?.progressToken ?? fallbackToken,
+    progressToken: extra?._meta?.progressToken,
     sendNotification: extra?.sendNotification,
   });
 }

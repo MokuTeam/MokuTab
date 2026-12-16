@@ -49,10 +49,31 @@ export interface UpdateFlag {
 
 const startedAt = Date.now();
 let lastActivityAt = Date.now();
+let inFlightMcpCalls = 0;
 
 /** Stamp MCP/HTTP activity; the idle restart only fires when this goes quiet. */
 export function markMcpActivity(): void {
   lastActivityAt = Date.now();
+}
+
+/** Track an active MCP tool call so idle self-update restarts wait until all finish. */
+export function beginInFlightMcpCall(): void {
+  inFlightMcpCalls += 1;
+}
+
+/** Release one active MCP tool call tracked by `beginInFlightMcpCall`. */
+export function endInFlightMcpCall(): void {
+  if (inFlightMcpCalls > 0) inFlightMcpCalls -= 1;
+}
+
+/** Number of MCP tool calls currently in flight. */
+export function getInFlightMcpCallCount(): number {
+  return inFlightMcpCalls;
+}
+
+/** Reset the in-flight MCP call counter (tests). */
+export function resetInFlightMcpCallsForTest(): void {
+  inFlightMcpCalls = 0;
 }
 
 /**
@@ -347,6 +368,7 @@ export interface IdleRestartPollerOptions {
   now?: () => number;
   startedAt?: number;
   getLastActivityAt?: () => number;
+  getInFlightCount?: () => number;
 }
 
 /**
@@ -362,6 +384,7 @@ export function createIdleRestartPoller(
   const nowFn = opts.now ?? Date.now;
   const bootAt = opts.startedAt ?? startedAt;
   const getLastActivity = opts.getLastActivityAt ?? (() => lastActivityAt);
+  const getInFlight = opts.getInFlightCount ?? getInFlightMcpCallCount;
   let loopWarned = false;
   let restartRequested = false;
 
@@ -384,6 +407,7 @@ export function createIdleRestartPoller(
       }
       return;
     }
+    if (getInFlight() > 0) return;
     const now = nowFn();
     if (now - bootAt < MIN_UPTIME_BEFORE_RESTART_MS) return;
     if (now - getLastActivity() < IDLE_RESTART_AFTER_MS) return;
@@ -405,6 +429,7 @@ export interface StartUpdateCheckerOptions {
   now?: () => number;
   startedAt?: number;
   getLastActivityAt?: () => number;
+  getInFlightCount?: () => number;
 }
 
 /**
@@ -468,6 +493,7 @@ export async function startUpdateChecker(
       now: opts.now,
       startedAt: opts.startedAt,
       getLastActivityAt: opts.getLastActivityAt,
+      getInFlightCount: opts.getInFlightCount,
     });
     setTimeout(() => void checkOnce(currentVersion), INITIAL_CHECK_DELAY_MS).unref();
     setInterval(() => void checkOnce(currentVersion), CHECK_INTERVAL_MS).unref();

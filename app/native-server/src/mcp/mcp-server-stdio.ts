@@ -194,7 +194,7 @@ export const setupTools = (server: Server) => {
   // Call tool handler
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) =>
     handleToolCall(request.params.name, request.params.arguments || {}, {
-      progressToken: extra?._meta?.progressToken ?? request.params?._meta?.progressToken,
+      progressToken: extra?._meta?.progressToken,
       sendNotification: extra?.sendNotification as ProgressSender | undefined,
       signal: extra?.signal,
     }),

@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'async_hooks';
+import { isTruthyHeaderValue } from './http-headers';
 
 interface ActiveCallRecord {
   profiles: Set<string>;
@@ -101,14 +102,7 @@ export const profileActivity = new ProfileActivity();
 /** Header an HTTP MCP client sends on session creation to mark an inventory session. */
 export const INVENTORY_SESSION_HEADER = 'x-mokutab-inventory';
 
-/** Return true when `value` is `"1"` or `"true"` (case-insensitive, trimmed). */
-export function isInventoryHeaderValue(value: unknown): boolean {
-  if (typeof value !== 'string') return false;
-  const normalized = value.trim().toLowerCase();
-  return normalized === '1' || normalized === 'true';
-}
-
 /** Read whether a new HTTP MCP session asks for inventory mode via `x-mokutab-inventory`. */
 export function requestedInventorySession(request: { headers?: Record<string, unknown> }): boolean {
-  return isInventoryHeaderValue(request.headers?.[INVENTORY_SESSION_HEADER]);
+  return isTruthyHeaderValue(request.headers?.[INVENTORY_SESSION_HEADER]);
 }

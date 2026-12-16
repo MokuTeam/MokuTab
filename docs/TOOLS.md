@@ -70,6 +70,10 @@ Requests the extension starts itself (the NetSuite popup, transparent mode) are 
 
 A process that only watches profiles (for example one that stops idle Chrome profiles) can open its HTTP MCP session with the header `X-MokuTab-Inventory: 1` (or `true`, case-insensitive, trimmed; any other value or no header means a normal session), sent on session creation (`POST /mcp` `initialize` or `GET /sse`). Its calls run normally and stay in the action log, but none of them stamps `last_call_at`, whatever it reaches, so its own polling never makes a profile look busy. `chrome_list_profiles` of such a session includes `"inventory_session": true`. Only the HTTP transport has this header; the stdio proxy does not pass it.
 
+#### JSON responses
+
+`POST /mcp` defaults to `text/event-stream` responses so `notifications/progress` events arrive before the final tool result. Send `X-MokuTab-Json-Response: 1` (or `true`, case-insensitive, trimmed) on `POST /mcp` `initialize` to keep that session in plain `application/json` mode (no progress notifications) for simple clients that do not parse SSE. Only the `/mcp` HTTP transport uses this header; the stdio proxy does not pass it.
+
 ### Browser tools
 
 | Area                    | Tools                                                                                                                                                                   |
@@ -287,7 +291,7 @@ The extension popup has a **Modules** section with one switch per module. It is 
 
 **Large results spill to a file.** Every Workato read tool serves `out_file`, `auto_file` and `auto_file_threshold_chars`; auto-file is on by default above 60,000 characters. See [Large results](#large-results-out_file-and-auto-file).
 
-**Timeouts.** `timeout_ms` is accepted on the long reads (`pull_recipe`, `recipe_grep`, `list_jobs`, `job_trace`, `recipe_version_diff`, `recipe_callers`, `recipe_step_search`, `search_recipes`, `run_query`, `adapter_meta`, `apps_list`, `pick_list`, `api_request`, the LCAP family). Default 30 s (40 s for diffs, 60 s for caller discovery), clamped to 10 s to 110 s. The bridge's own ceiling is 120 s, and most MCP clients cut off around 60 s, so values above roughly 55 s also disable the automatic single retry.
+**Timeouts.** `timeout_ms` is accepted on the long reads (`pull_recipe`, `recipe_grep`, `list_jobs`, `job_trace`, `recipe_version_diff`, `recipe_callers`, `recipe_step_search`, `search_recipes`, `run_query`, `adapter_meta`, `apps_list`, `pick_list`, `api_request`, the LCAP family). Default 30 s (40 s for diffs, 60 s for caller discovery), clamped to 10 s to 110 s. The bridge's own ceiling is 120 s, and clients that send `_meta.progressToken` receive 30 s progress notifications that keep their idle clock reset; other MCP clients often cut off around 60 s, so values above roughly 55 s also disable the automatic single retry.
 
 **Writes are verified, never blind-retried.** If a write times out, the tool re-reads state to determine whether it actually landed and reports `save_status: "succeeded_after_timeout"` rather than a false failure. `workato_call_action` passes `retryOnTimeout: false` whenever its own gate does not classify the action as read-only.
 

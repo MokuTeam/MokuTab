@@ -8,12 +8,12 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) co
 
 ### Added
 
-- **MCP `notifications/progress` during long tool calls (`src/mcp/call-progress.ts`).** Calls with `_meta.progressToken` send a 30 s heartbeat (`running, <N> s`) with strictly increasing `progress`, and `chrome_fn_run` reports `step <id> (<type>)` (throttled to 1/s, skipped steps excluded) and `waiting for another focused run in this profile` on focus lock waits without exposing arguments, selectors, URLs, or secrets. Calls without a token or finishing under 30 s emit nothing.
+- **MCP `notifications/progress` during long tool calls (`src/mcp/call-progress.ts`).** Calls with `_meta.progressToken` emit a 30 s heartbeat (`running, <N> s`) with strictly increasing `progress`. Only the heartbeat waits 30 s (calls without a token emit nothing, and calls ending under 30 s emit no heartbeat); `chrome_fn_run` step messages (`step <id> (<type>)`, trailing-edge throttled to 1/s so the latest step fires when the window ends; skipped steps excluded) and focus-lock wait notices (`waiting for another focused run in this profile`) go out from the start without exposing arguments, selectors, URLs, or secrets. Idle self-update restarts wait until zero MCP calls are in flight.
 - **`X-MokuTab-Json-Response` header.** Sending `X-MokuTab-Json-Response: 1` or `true` (case-insensitive, trimmed) on `POST /mcp` `initialize` keeps that session in plain `application/json` response mode (no progress notifications).
 
 ### Changed
 
-- **`POST /mcp` defaults to `text/event-stream` responses.** Switched `StreamableHTTPServerTransport` to `enableJsonResponse: false` so `notifications/progress` events arrive on the request stream before the final tool result.
+- **`POST /mcp` defaults to `text/event-stream` responses (compatibility change).** Switched `StreamableHTTPServerTransport` to `enableJsonResponse: false` so `notifications/progress` events arrive on the request stream before the final tool result. Hand-rolled HTTP clients that read `POST /mcp` response bodies as plain JSON must now parse SSE `data:` frames or send `X-MokuTab-Json-Response: 1` on `initialize`.
 - **Stdio proxy (`mokutab-stdio`) keeps long calls alive and forwards cancellation.** Requests upstream progress with `resetTimeoutOnProgress: true` so 30 s bridge heartbeats reset its 120 s timeout, forwards `notifications/progress` with the client's `_meta.progressToken` when present, and forwards `extra.signal` so client cancellations abort the upstream call.
 
 ## bridge 2.12.0 · shared 2.12.0 (2026-12-14)

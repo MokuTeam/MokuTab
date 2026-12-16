@@ -52,6 +52,7 @@ import {
   NOOP_CALL_PROGRESS,
   type CallProgress,
 } from './call-progress';
+import { beginInFlightMcpCall, endInFlightMcpCall } from '../update-checker';
 import { profileRegistry } from '../server/profile-registry';
 import { profileActivity } from '../server/profile-activity';
 import { SessionTabs, type LeaseCloseOutcome } from './session-tabs';
@@ -559,7 +560,7 @@ export const setupTools = (server: Server, options: ToolRouterOptions = {}) => {
       request.params.name,
       request.params.arguments || {},
       extra?.signal,
-      createCallProgressFromExtra(extra as any, request.params?._meta?.progressToken),
+      createCallProgressFromExtra(extra as any),
     ),
   );
 
@@ -1667,6 +1668,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       rawArgs,
     };
     const reporter = progress ?? NOOP_CALL_PROGRESS;
+    beginInFlightMcpCall();
     reporter.start();
     // Wrap handleToolCall (not raceAbort) so an in-flight call keeps its ALS
     // scope open until the underlying work finishes, even after client cancel.
@@ -1683,6 +1685,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
     return resultPromise
       .finally(() => {
         reporter.stop();
+        endInFlightMcpCall();
       })
       .then((result) => {
         const folded = foldToolResult(result);

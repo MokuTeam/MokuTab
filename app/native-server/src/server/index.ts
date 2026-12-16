@@ -22,7 +22,8 @@ import { randomUUID } from 'node:crypto';
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import { createMcpServer } from '../mcp/mcp-server';
 import { profileRegistry } from './profile-registry';
-import { isInventoryHeaderValue, requestedInventorySession } from './profile-activity';
+import { isTruthyHeaderValue } from './http-headers';
+import { requestedInventorySession } from './profile-activity';
 import { describeAllowlist, requestedSessionProfile } from './profile-policy';
 import { markMcpActivity } from '../update-checker';
 import { watchManager } from '../mcp/watch-instance';
@@ -50,7 +51,7 @@ export const JSON_RESPONSE_HEADER = 'x-mokutab-json-response';
 
 /** Return true when `x-mokutab-json-response` is `"1"` or `"true"` (case-insensitive, trimmed). */
 export function requestedJsonResponse(request: { headers?: Record<string, unknown> }): boolean {
-  return isInventoryHeaderValue(request.headers?.[JSON_RESPONSE_HEADER]);
+  return isTruthyHeaderValue(request.headers?.[JSON_RESPONSE_HEADER]);
 }
 
 // ============================================================
