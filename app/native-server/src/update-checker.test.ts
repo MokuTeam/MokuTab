@@ -4,14 +4,17 @@ import os from 'os';
 import path from 'path';
 import {
   RESTART_EXIT_DEADLINE_MS,
+  beginInFlightMcpCall,
   createIdleRestartPoller,
   createRestartHandler,
   defaultRealpathSync,
+  endInFlightMcpCall,
   isInsideNodeModules,
   isNewerSameMajor,
   isSelfUpdateDisabled,
   parseVersion,
   readFlag,
+  resetInFlightMcpCallsForTest,
   startUpdateChecker,
   writeFlag,
   updateFlagPath,
@@ -185,9 +188,11 @@ describe('createIdleRestartPoller', () => {
   beforeEach(() => {
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mokutab-poller-test-'));
     process.env.MOKUTAB_UPDATE_STATE_DIR = tempDir;
+    resetInFlightMcpCallsForTest();
   });
 
   afterEach(() => {
+    resetInFlightMcpCallsForTest();
     delete process.env.MOKUTAB_UPDATE_STATE_DIR;
     fs.rmSync(tempDir, { recursive: true, force: true });
     jest.restoreAllMocks();
@@ -209,6 +214,26 @@ describe('createIdleRestartPoller', () => {
 
     expect(requestRestart).toHaveBeenCalledTimes(1);
     expect(errorSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips restart while in-flight MCP calls > 0 and restarts once they complete', () => {
+    writeFlag({ version: '2.7.1', detected_at: '2026-12-05T00:00:00.000Z' });
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const requestRestart = jest.fn();
+    const poll = createIdleRestartPoller('2.7.0', requestRestart, {
+      startedAt: 0,
+      getLastActivityAt: () => 0,
+      now: () => 15 * 60_000,
+    });
+
+    beginInFlightMcpCall();
+    poll();
+    poll();
+    expect(requestRestart).not.toHaveBeenCalled();
+
+    endInFlightMcpCall();
+    poll();
+    expect(requestRestart).toHaveBeenCalledTimes(1);
   });
 });
 

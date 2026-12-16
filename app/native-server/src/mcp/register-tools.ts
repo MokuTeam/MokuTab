@@ -47,6 +47,12 @@ import {
   type AutoFileRules,
 } from './auto-file';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
+import {
+  createCallProgressFromExtra,
+  NOOP_CALL_PROGRESS,
+  type CallProgress,
+} from './call-progress';
+import { beginInFlightMcpCall, endInFlightMcpCall } from '../update-checker';
 import { profileRegistry } from '../server/profile-registry';
 import { profileActivity } from '../server/profile-activity';
 import { SessionTabs, type LeaseCloseOutcome } from './session-tabs';
@@ -271,7 +277,12 @@ export interface SessionContext {
 
 interface ToolRouter {
   listTools: () => Promise<{ tools: Tool[] }>;
-  handleToolCall: (name: string, args: any, signal?: AbortSignal) => Promise<CallToolResult>;
+  handleToolCall: (
+    name: string,
+    args: any,
+    signal?: AbortSignal,
+    progress?: CallProgress,
+  ) => Promise<CallToolResult>;
   close: () => void;
 }
 
@@ -545,7 +556,12 @@ export const setupTools = (server: Server, options: ToolRouterOptions = {}) => {
 
   // Call tool handler
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) =>
-    router.handleToolCall(request.params.name, request.params.arguments || {}, extra?.signal),
+    router.handleToolCall(
+      request.params.name,
+      request.params.arguments || {},
+      extra?.signal,
+      createCallProgressFromExtra(extra as any),
+    ),
   );
 
   const previousOnClose = server.onclose;
@@ -1044,6 +1060,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
     args: any,
     signal?: AbortSignal,
     callMeta?: ActionLogCallMeta,
+    progress?: CallProgress,
   ): Promise<CallToolResult> => {
     try {
       const sessionRefusal = startSessionProfile();
@@ -1329,6 +1346,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
             sessionLocked: session?.locked === true,
             journal: bridgeJournals.get(sessionKey),
             signal,
+            onProgress: progress ? (message) => progress.report(message) : undefined,
             onActionMeta: callMeta
               ? (meta) => {
                   callMeta.fnMeta = { ...callMeta.fnMeta, ...meta };
@@ -1630,7 +1648,12 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
 
   // Every way out of a call (a refusal, a bridge-side tool, a routed reply, a
   // cancel) leaves as one JSON object: see foldToolResult.
-  const handleToolCallWithCancel = (name: string, args: any, signal?: AbortSignal) => {
+  const handleToolCallWithCancel = (
+    name: string,
+    args: any,
+    signal?: AbortSignal,
+    progress?: CallProgress,
+  ) => {
     const startedAt = Date.now();
     const rawArgs =
       args && typeof args === 'object' && !Array.isArray(args)
@@ -1644,6 +1667,9 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       tabId: typeof rawArgs.tabId === 'number' ? rawArgs.tabId : null,
       rawArgs,
     };
+    const reporter = progress ?? NOOP_CALL_PROGRESS;
+    beginInFlightMcpCall();
+    reporter.start();
     // Wrap handleToolCall (not raceAbort) so an in-flight call keeps its ALS
     // scope open until the underlying work finishes, even after client cancel.
     // Inventory sessions and `chrome_reload_extension` `check_only: true` probes
@@ -1651,34 +1677,39 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
     const skipProfileActivity =
       inventorySession || (isReloadExtensionTool(initialRealTool) && isCheckOnly(rawArgs));
     const trackedCall = skipProfileActivity
-      ? profileActivity.exit(() => handleToolCall(name, args, signal, callMeta))
-      : profileActivity.trackCall(() => handleToolCall(name, args, signal, callMeta));
+      ? profileActivity.exit(() => handleToolCall(name, args, signal, callMeta, reporter))
+      : profileActivity.trackCall(() => handleToolCall(name, args, signal, callMeta, reporter));
     const resultPromise = isCancelledBeforeStart(initialRealTool, signal)
       ? trackedCall
       : raceAbort(trackedCall, signal);
-    return resultPromise.then((result) => {
-      const folded = foldToolResult(result);
-      try {
-        actionLog.record({
-          startedAt,
-          finishedAt: Date.now(),
-          session: {
-            key: sessionKey,
-            pane: sessionStamp.pane,
-            session: sessionStamp.session,
-          },
-          profile: callMeta.profile,
-          tool: callMeta.realTool,
-          tabId: callMeta.tabId,
-          rawArgs: callMeta.rawArgs,
-          fnMeta: callMeta.fnMeta,
-          result: folded,
-        });
-      } catch {
-        // Never delay or alter the tool result.
-      }
-      return folded;
-    });
+    return resultPromise
+      .finally(() => {
+        reporter.stop();
+        endInFlightMcpCall();
+      })
+      .then((result) => {
+        const folded = foldToolResult(result);
+        try {
+          actionLog.record({
+            startedAt,
+            finishedAt: Date.now(),
+            session: {
+              key: sessionKey,
+              pane: sessionStamp.pane,
+              session: sessionStamp.session,
+            },
+            profile: callMeta.profile,
+            tool: callMeta.realTool,
+            tabId: callMeta.tabId,
+            rawArgs: callMeta.rawArgs,
+            fnMeta: callMeta.fnMeta,
+            result: folded,
+          });
+        } catch {
+          // Never delay or alter the tool result.
+        }
+        return folded;
+      });
   };
 
   const close = () => {

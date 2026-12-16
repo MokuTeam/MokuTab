@@ -1061,12 +1061,16 @@ describe('chrome_list_profiles last_call_at, last_call_since, and active_watches
     ).toEqual({ work: '2026-12-14T05:00:10.000Z' });
 
     await actionLog.flush();
-    const dayFile = path.join(logDir, '2026-12-14.jsonl');
-    const records = fs
-      .readFileSync(dayFile, 'utf8')
-      .trim()
-      .split('\n')
-      .map((line) => JSON.parse(line));
+    const dayFiles = fs.readdirSync(logDir).filter((f) => f.endsWith('.jsonl'));
+    expect(dayFiles.length).toBeGreaterThan(0);
+    const records = dayFiles.flatMap((file) =>
+      fs
+        .readFileSync(path.join(logDir, file), 'utf8')
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line)),
+    );
     expect(records.some((r) => r.tool === 'get_windows_and_tabs' && r.profile === 'work')).toBe(
       true,
     );

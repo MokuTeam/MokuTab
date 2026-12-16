@@ -25,6 +25,33 @@ import { profileRegistry } from './profile-registry';
 import { SERVER_NAME } from '../mcp/server-identity';
 import { EXTENSION_IDS } from '../scripts/constant';
 
+function parseSseJsonRpc(text: string): any[] {
+  const messages: any[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.startsWith('data: ')) continue;
+    const payload = line.slice('data: '.length).trim();
+    if (!payload) continue;
+    try {
+      messages.push(JSON.parse(payload));
+    } catch {
+      // Ignore partial or non-JSON event data lines.
+    }
+  }
+  return messages;
+}
+
+function parseMcpResponse(response: {
+  headers: Record<string, any>;
+  text: string;
+  body: any;
+}): any[] {
+  const ct = String(response.headers['content-type'] || '');
+  if (ct.includes('text/event-stream')) {
+    return parseSseJsonRpc(response.text);
+  }
+  return Array.isArray(response.body) ? response.body : [response.body];
+}
+
 describe('server tests', () => {
   beforeAll(async () => {
     await Server.getInstance().ready();
@@ -46,7 +73,7 @@ describe('server tests', () => {
     });
   });
 
-  test('POST /mcp initialize should return a JSON-RPC response as application/json', async () => {
+  test('POST /mcp initialize should return a JSON-RPC response as text/event-stream by default', async () => {
     const response = await supertest(Server.getInstance().server)
       .post('/mcp')
       .set('Accept', 'application/json, text/event-stream')
@@ -65,9 +92,9 @@ describe('server tests', () => {
         },
       })
       .expect(200)
-      .expect('Content-Type', /application\/json/);
+      .expect('Content-Type', /text\/event-stream/);
 
-    expect(response.body).toMatchObject({
+    expect(parseSseJsonRpc(response.text)[0]).toMatchObject({
       jsonrpc: '2.0',
       id: 1,
       result: {
@@ -113,9 +140,177 @@ describe('server tests', () => {
       method: 'tools/call',
       params: { name: 'chrome_list_profiles', arguments: {} },
     }).expect(200);
-    const payload = JSON.parse(listed.body.result.content[0].text);
+    const listedMsg = parseMcpResponse(listed).find((m) => m.id === 2);
+    const payload = JSON.parse(listedMsg.result.content[0].text);
     expect(payload.session_profile).toBe('agent');
     expect(payload.session_locked).toBe(true);
+  });
+
+  test('POST /mcp x-mokutab-json-response opts a session into application/json while default stays SSE', async () => {
+    const postInit = (jsonHeader?: string) => {
+      let req = supertest(Server.getInstance().server)
+        .post('/mcp')
+        .set('Accept', 'application/json, text/event-stream')
+        .set('Content-Type', 'application/json');
+      if (jsonHeader !== undefined) req = req.set('x-mokutab-json-response', jsonHeader);
+      return req.send({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2024-11-05',
+          capabilities: {},
+          clientInfo: { name: 'json-optout-test', version: '0.0.0' },
+        },
+      });
+    };
+
+    const postCall = (sessionId: string, id: number, extraHeaders?: Record<string, string>) => {
+      let req = supertest(Server.getInstance().server)
+        .post('/mcp')
+        .set('Accept', 'application/json, text/event-stream')
+        .set('Content-Type', 'application/json')
+        .set('mcp-session-id', sessionId);
+      for (const [k, v] of Object.entries(extraHeaders ?? {})) {
+        req = req.set(k, v);
+      }
+      return req.send({
+        jsonrpc: '2.0',
+        id,
+        method: 'tools/call',
+        params: { name: 'chrome_list_profiles', arguments: {} },
+      });
+    };
+
+    for (const val of ['1', 'true', 'TRUE']) {
+      const res = await postInit(val)
+        .expect(200)
+        .expect('Content-Type', /application\/json/);
+      expect(res.body.id).toBe(1);
+      expect(res.body.result.serverInfo.name).toBe(SERVER_NAME);
+
+      const sessionId = res.headers['mcp-session-id'];
+      // Session stays pinned to JSON mode even if a later POST sends a different header.
+      const callRes = await postCall(sessionId, 2, { 'x-mokutab-json-response': '0' })
+        .expect(200)
+        .expect('Content-Type', /application\/json/);
+      expect(callRes.body.id).toBe(2);
+      const listed = JSON.parse(callRes.body.result.content[0].text);
+      expect(Array.isArray(listed.connected_profiles)).toBe(true);
+    }
+
+    for (const val of ['0', '', 'yes', undefined]) {
+      const res = await postInit(val)
+        .expect(200)
+        .expect('Content-Type', /text\/event-stream/);
+      expect(parseSseJsonRpc(res.text)[0].id).toBe(1);
+
+      const sessionId = res.headers['mcp-session-id'];
+      const callRes = await postCall(sessionId, 2)
+        .expect(200)
+        .expect('Content-Type', /text\/event-stream/);
+      const callMsg = parseSseJsonRpc(callRes.text).find((m) => m.id === 2);
+      expect(callMsg).toBeDefined();
+      const listed = JSON.parse(callMsg.result.content[0].text);
+      expect(Array.isArray(listed.connected_profiles)).toBe(true);
+    }
+  });
+
+  test('POST /mcp streams notifications/progress over SSE before the final tool result', async () => {
+    class SlowTempProfileSocket extends EventEmitter {
+      public closed = false;
+      send(raw: string): void {
+        const msg = JSON.parse(raw);
+        if (!msg.requestId) return;
+        setTimeout(() => {
+          if (this.closed) return;
+          this.emit(
+            'message',
+            Buffer.from(
+              JSON.stringify({
+                responseToRequestId: msg.requestId,
+                payload: {
+                  status: 'success',
+                  data: { content: [{ type: 'text', text: JSON.stringify({ slow: 'done' }) }] },
+                },
+              }),
+            ),
+          );
+        }, 65);
+      }
+    }
+
+    const workSock = new SlowTempProfileSocket();
+    profileRegistry.register('work', workSock);
+    profileActivity.resetForTest();
+
+    const realSetInterval = global.setInterval;
+    const intervalSpy = jest.spyOn(global, 'setInterval').mockImplementation(((
+      fn: (...args: any[]) => void,
+      ms?: number,
+      ...args: any[]
+    ) => {
+      const effectiveMs = ms === 30_000 ? 25 : ms;
+      return realSetInterval(fn, effectiveMs, ...args);
+    }) as typeof setInterval);
+
+    try {
+      const init = await supertest(Server.getInstance().server)
+        .post('/mcp')
+        .set('Accept', 'application/json, text/event-stream')
+        .set('Content-Type', 'application/json')
+        .send({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2024-11-05',
+            capabilities: {},
+            clientInfo: { name: 'http-progress-test', version: '0.0.0' },
+          },
+        })
+        .expect(200);
+      const sessionId = init.headers['mcp-session-id'];
+
+      const callRes = await supertest(Server.getInstance().server)
+        .post('/mcp')
+        .set('Accept', 'application/json, text/event-stream')
+        .set('Content-Type', 'application/json')
+        .set('mcp-session-id', sessionId)
+        .send({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: {
+            name: 'get_windows_and_tabs',
+            arguments: { profile: 'work' },
+            _meta: { progressToken: 'http-tok' },
+          },
+        })
+        .expect(200)
+        .expect('Content-Type', /text\/event-stream/);
+
+      const events = parseSseJsonRpc(callRes.text);
+      const progressIdx = events.findIndex((m) => m.method === 'notifications/progress');
+      const resultIdx = events.findIndex((m) => m.id === 2);
+
+      expect(progressIdx).toBeGreaterThanOrEqual(0);
+      expect(resultIdx).toBeGreaterThan(progressIdx);
+      expect(events[progressIdx]).toMatchObject({
+        jsonrpc: '2.0',
+        method: 'notifications/progress',
+        params: {
+          progressToken: 'http-tok',
+          progress: 1,
+        },
+      });
+      expect(JSON.parse(events[resultIdx].result.content[0].text)).toEqual({ slow: 'done' });
+    } finally {
+      intervalSpy.mockRestore();
+      workSock.closed = true;
+      workSock.emit('close');
+      profileActivity.resetForTest();
+    }
   });
 
   test('POST /mcp reads x-mokutab-inventory and skips last_call_at only for 1/true', async () => {
@@ -176,7 +371,9 @@ describe('server tests', () => {
           method: 'tools/call',
           params: { name: 'chrome_list_profiles', arguments: {} },
         }).expect(200);
-        const listed = JSON.parse(listedRes.body.result.content[0].text);
+        const listed = JSON.parse(
+          parseMcpResponse(listedRes).find((m) => m.id === 2).result.content[0].text,
+        );
         expect(listed.inventory_session).toBe(true);
 
         await post(sessionId, {
@@ -205,7 +402,9 @@ describe('server tests', () => {
           method: 'tools/call',
           params: { name: 'chrome_list_profiles', arguments: {} },
         }).expect(200);
-        const listed = JSON.parse(listedRes.body.result.content[0].text);
+        const listed = JSON.parse(
+          parseMcpResponse(listedRes).find((m) => m.id === 2).result.content[0].text,
+        );
         expect('inventory_session' in listed).toBe(false);
 
         await post(sessionId, {
@@ -339,6 +538,175 @@ describe('server tests', () => {
     } finally {
       sseReq?.destroy();
       sseRes?.destroy();
+      if (srv.isRunning) {
+        await srv.stop();
+      }
+      initSpy.mockRestore();
+      flushSpy.mockRestore();
+      if (prevChromePort === undefined) delete process.env.CHROME_MCP_PORT;
+      else process.env.CHROME_MCP_PORT = prevChromePort;
+      if (prevMcpPort === undefined) delete process.env.MCP_HTTP_PORT;
+      else process.env.MCP_HTTP_PORT = prevMcpPort;
+    }
+  });
+
+  test('GET /sse delivers notifications/progress events before the final tool result', async () => {
+    class SlowSseProfileSocket extends EventEmitter {
+      public closed = false;
+      send(raw: string): void {
+        const msg = JSON.parse(raw);
+        if (!msg.requestId) return;
+        setTimeout(() => {
+          if (this.closed) return;
+          this.emit(
+            'message',
+            Buffer.from(
+              JSON.stringify({
+                responseToRequestId: msg.requestId,
+                payload: {
+                  status: 'success',
+                  data: { content: [{ type: 'text', text: JSON.stringify({ sse: 'ok' }) }] },
+                },
+              }),
+            ),
+          );
+        }, 65);
+      }
+    }
+
+    const workSock = new SlowSseProfileSocket();
+    profileRegistry.register('work', workSock);
+    profileActivity.resetForTest();
+
+    const prevChromePort = process.env.CHROME_MCP_PORT;
+    const prevMcpPort = process.env.MCP_HTTP_PORT;
+    const initSpy = jest.spyOn(watchManager, 'init').mockImplementation(() => undefined);
+    const flushSpy = jest.spyOn(watchManager, 'flush').mockImplementation(() => undefined);
+    const realSetInterval = global.setInterval;
+    const intervalSpy = jest.spyOn(global, 'setInterval').mockImplementation(((
+      fn: (...args: any[]) => void,
+      ms?: number,
+      ...args: any[]
+    ) => {
+      const effectiveMs = ms === 30_000 ? 25 : ms;
+      return realSetInterval(fn, effectiveMs, ...args);
+    }) as typeof setInterval);
+
+    const srv = new ServerClass();
+    let sseReq: http.ClientRequest | undefined;
+    let sseRes: http.IncomingMessage | undefined;
+
+    try {
+      await srv.start(0, {} as any);
+      const { port } = srv.getInstance().server.address() as { port: number };
+
+      let resolveEndpoint!: (endpoint: string) => void;
+      const endpointPromise = new Promise<string>((resolve) => {
+        resolveEndpoint = resolve;
+      });
+      const sseEvents: any[] = [];
+      let resolveDone!: () => void;
+      const donePromise = new Promise<void>((resolve) => {
+        resolveDone = resolve;
+      });
+
+      sseRes = await new Promise<http.IncomingMessage>((resolve, reject) => {
+        sseReq = http.request({ host: '127.0.0.1', port, path: '/sse', method: 'GET' }, (res) => {
+          let buf = '';
+          res.on('data', (chunk: Buffer) => {
+            buf += chunk.toString('utf8');
+            const endpointMatch = buf.match(/data:\s*(\/messages\?sessionId=[^\r\n]+)/);
+            if (endpointMatch) resolveEndpoint(endpointMatch[1]);
+            const lines = buf.split(/\r?\n/);
+            buf = lines.pop() ?? '';
+            for (const line of lines) {
+              if (!line.startsWith('data: {')) continue;
+              try {
+                const parsed = JSON.parse(line.slice('data: '.length));
+                sseEvents.push(parsed);
+                if (parsed.id === 2) resolveDone();
+              } catch {
+                // Ignore partial JSON chunk.
+              }
+            }
+          });
+          res.on('error', () => {});
+          resolve(res);
+        });
+        sseReq.on('error', reject);
+        sseReq.end();
+      });
+      sseReq.removeAllListeners('error');
+      sseReq.on('error', () => {});
+
+      const messagesPath = await endpointPromise;
+      const postMessage = (body: object): Promise<number> =>
+        new Promise((resolve, reject) => {
+          const payload = JSON.stringify(body);
+          const req = http.request(
+            {
+              host: '127.0.0.1',
+              port,
+              path: messagesPath,
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'Content-Length': Buffer.byteLength(payload),
+              },
+            },
+            (res) => {
+              res.resume();
+              res.on('end', () => resolve(res.statusCode ?? 0));
+            },
+          );
+          req.on('error', reject);
+          req.write(payload);
+          req.end();
+        });
+
+      await postMessage({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2024-11-05',
+          capabilities: {},
+          clientInfo: { name: 'sse-progress-test', version: '0.0.0' },
+        },
+      });
+      await postMessage({ jsonrpc: '2.0', method: 'notifications/initialized' });
+      await postMessage({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'get_windows_and_tabs',
+          arguments: { profile: 'work' },
+          _meta: { progressToken: 'sse-tok' },
+        },
+      });
+
+      await donePromise;
+      const progressIdx = sseEvents.findIndex((m) => m.method === 'notifications/progress');
+      const resultIdx = sseEvents.findIndex((m) => m.id === 2);
+      expect(progressIdx).toBeGreaterThanOrEqual(0);
+      expect(resultIdx).toBeGreaterThan(progressIdx);
+      expect(sseEvents[progressIdx]).toMatchObject({
+        jsonrpc: '2.0',
+        method: 'notifications/progress',
+        params: {
+          progressToken: 'sse-tok',
+          progress: 1,
+        },
+      });
+      expect(JSON.parse(sseEvents[resultIdx].result.content[0].text)).toEqual({ sse: 'ok' });
+    } finally {
+      intervalSpy.mockRestore();
+      sseReq?.destroy();
+      sseRes?.destroy();
+      workSock.closed = true;
+      workSock.emit('close');
+      profileActivity.resetForTest();
       if (srv.isRunning) {
         await srv.stop();
       }

@@ -47,9 +47,11 @@ jest.mock('@modelcontextprotocol/sdk/client/streamableHttp.js', () => ({
 }));
 
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { INSTALLED_MODULES } from '../modules';
 import {
   closeUpstreamSession,
+  DEFAULT_CALL_TIMEOUT_MS,
   ensureMcpClient,
   forgetLockedSessionProfile,
   handleToolCall,
@@ -239,6 +241,218 @@ describe('stdio proxy upstream session lifecycle', () => {
         delete process.env.MOKUTAB_AGENT_PANE;
         delete process.env.MOKUTAB_AGENT_SESSION;
       }
+    });
+  });
+
+  describe('progress forwarding, timeout reset, and cancel propagation', () => {
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    test('forwards upstream progress using the client progressToken and always passes resetTimeoutOnProgress: true', async () => {
+      const sent: any[] = [];
+      const sendNotification = jest.fn(async (notification: any) => {
+        sent.push(notification);
+      });
+
+      await ensureMcpClient();
+      mockClients[0].callTool.mockImplementationOnce(
+        async (_req: any, _schema: any, options: any) => {
+          expect(options.timeout).toBe(DEFAULT_CALL_TIMEOUT_MS);
+          expect(options.resetTimeoutOnProgress).toBe(true);
+          expect(typeof options.onprogress).toBe('function');
+          options.onprogress({ progress: 1, total: 3, message: 'running, 30 s' });
+          options.onprogress({ progress: 2, message: 'running, 60 s' });
+          return { content: [{ type: 'text', text: 'done' }] };
+        },
+      );
+
+      const res = await handleToolCall(
+        'get_windows_and_tabs',
+        {},
+        { progressToken: 'cli-tok', sendNotification },
+      );
+      expect(res.isError).not.toBe(true);
+      expect(sent).toEqual([
+        {
+          method: 'notifications/progress',
+          params: {
+            progressToken: 'cli-tok',
+            progress: 1,
+            total: 3,
+            message: 'running, 30 s',
+          },
+        },
+        {
+          method: 'notifications/progress',
+          params: {
+            progressToken: 'cli-tok',
+            progress: 2,
+            message: 'running, 60 s',
+          },
+        },
+      ]);
+    });
+
+    test('with no client token, still enables upstream resetTimeoutOnProgress and forwards nothing', async () => {
+      const sendNotification = jest.fn(async () => {});
+
+      await ensureMcpClient();
+      mockClients[0].callTool.mockImplementationOnce(
+        async (_req: any, _schema: any, options: any) => {
+          expect(options.resetTimeoutOnProgress).toBe(true);
+          expect(typeof options.onprogress).toBe('function');
+          options.onprogress({ progress: 1, message: 'running, 30 s' });
+          return { content: [{ type: 'text', text: 'done' }] };
+        },
+      );
+
+      const res = await handleToolCall('get_windows_and_tabs', {}, { sendNotification });
+      expect(res.isError).not.toBe(true);
+      expect(sendNotification).not.toHaveBeenCalled();
+    });
+
+    test('real SDK Client survives calls longer than 120 s when upstream heartbeats arrive and cancels on signal', async () => {
+      jest.useFakeTimers();
+      const { Client: RealClient } = jest.requireActual(
+        '@modelcontextprotocol/sdk/client/index.js',
+      ) as typeof import('@modelcontextprotocol/sdk/client/index.js');
+
+      const makeInMemoryTransport = () => {
+        const sentMessages: any[] = [];
+        const transport: any = {
+          sentMessages,
+          onmessage: undefined as ((msg: any) => void) | undefined,
+          onclose: undefined as (() => void) | undefined,
+          onerror: undefined as ((err: Error) => void) | undefined,
+          async start() {},
+          async close() {
+            transport.onclose?.();
+          },
+          async terminateSession() {},
+          async send(msg: any) {
+            sentMessages.push(msg);
+            if (msg.method === 'initialize') {
+              queueMicrotask(() => {
+                transport.onmessage?.({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  result: {
+                    protocolVersion: '2024-11-05',
+                    capabilities: { tools: {} },
+                    serverInfo: { name: 'fake-bridge', version: '1.0.0' },
+                  },
+                });
+              });
+            }
+          },
+        };
+        return transport;
+      };
+
+      const fakeTransport1 = makeInMemoryTransport();
+      (Client as unknown as jest.Mock).mockImplementationOnce(
+        (info: any, opts: any) => new RealClient(info, opts),
+      );
+      (StreamableHTTPClientTransport as unknown as jest.Mock).mockImplementationOnce(
+        () => fakeTransport1,
+      );
+
+      const forwarded: any[] = [];
+      const longCall = handleToolCall(
+        'chrome_fn_run',
+        { name: 'example.long' },
+        {
+          progressToken: 'long-cli-tok',
+          sendNotification: async (n) => {
+            forwarded.push(n);
+          },
+        },
+      );
+
+      for (
+        let i = 0;
+        i < 20 && !fakeTransport1.sentMessages.some((m: any) => m.method === 'tools/call');
+        i++
+      ) {
+        await jest.advanceTimersByTimeAsync(1);
+      }
+      const callMsg = fakeTransport1.sentMessages.find((m: any) => m.method === 'tools/call');
+      expect(callMsg).toBeDefined();
+      const upstreamToken = callMsg.params?._meta?.progressToken;
+      expect(upstreamToken).toBeDefined();
+
+      // Send heartbeats every 30 s up to 150 s (> 120 s DEFAULT_CALL_TIMEOUT_MS).
+      for (let step = 1; step <= 5; step++) {
+        await jest.advanceTimersByTimeAsync(30_000);
+        fakeTransport1.onmessage?.({
+          jsonrpc: '2.0',
+          method: 'notifications/progress',
+          params: {
+            progressToken: upstreamToken,
+            progress: step,
+            message: `running, ${step * 30} s`,
+          },
+        });
+      }
+      await jest.advanceTimersByTimeAsync(10_000);
+
+      // Total elapsed: 160 s; respond now and verify the call succeeded without timing out.
+      fakeTransport1.onmessage?.({
+        jsonrpc: '2.0',
+        id: callMsg.id,
+        result: { content: [{ type: 'text', text: 'survived-160s' }] },
+      });
+
+      const longResult = await longCall;
+      expect(longResult.isError).not.toBe(true);
+      expect((longResult.content[0] as any).text).toBe('survived-160s');
+      expect(forwarded).toHaveLength(5);
+      expect(forwarded[4]).toEqual({
+        method: 'notifications/progress',
+        params: {
+          progressToken: 'long-cli-tok',
+          progress: 5,
+          message: 'running, 150 s',
+        },
+      });
+
+      await closeUpstreamSession();
+
+      // Now verify client cancel aborts the upstream call and sends notifications/cancelled.
+      const fakeTransport2 = makeInMemoryTransport();
+      (Client as unknown as jest.Mock).mockImplementationOnce(
+        (info: any, opts: any) => new RealClient(info, opts),
+      );
+      (StreamableHTTPClientTransport as unknown as jest.Mock).mockImplementationOnce(
+        () => fakeTransport2,
+      );
+
+      const ctrl = new AbortController();
+      const cancelCall = handleToolCall(
+        'get_windows_and_tabs',
+        {},
+        { progressToken: 'cancel-tok', signal: ctrl.signal },
+      );
+
+      for (
+        let i = 0;
+        i < 20 && !fakeTransport2.sentMessages.some((m: any) => m.method === 'tools/call');
+        i++
+      ) {
+        await jest.advanceTimersByTimeAsync(1);
+      }
+      const callMsg2 = fakeTransport2.sentMessages.find((m: any) => m.method === 'tools/call');
+      expect(callMsg2).toBeDefined();
+
+      ctrl.abort(new Error('client aborted'));
+      const cancelRes = await cancelCall;
+      expect(cancelRes.isError).toBe(true);
+      expect(
+        fakeTransport2.sentMessages.some(
+          (m: any) => m.method === 'notifications/cancelled' && m.params?.requestId === callMsg2.id,
+        ),
+      ).toBe(true);
     });
   });
 });

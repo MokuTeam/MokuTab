@@ -22,6 +22,7 @@ import { randomUUID } from 'node:crypto';
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import { createMcpServer } from '../mcp/mcp-server';
 import { profileRegistry } from './profile-registry';
+import { isTruthyHeaderValue } from './http-headers';
 import { requestedInventorySession } from './profile-activity';
 import { describeAllowlist, requestedSessionProfile } from './profile-policy';
 import { markMcpActivity } from '../update-checker';
@@ -43,6 +44,14 @@ const parsedStreamQueries = new WeakMap<FastifyRequest, ParsedStreamQuery>();
 
 function isViewRequest(request: FastifyRequest): boolean {
   return isViewPath(request.routeOptions?.url) || isViewPath(request.url);
+}
+
+/** Header on POST /mcp `initialize` that keeps responses in `application/json` mode (no SSE progress). */
+export const JSON_RESPONSE_HEADER = 'x-mokutab-json-response';
+
+/** Return true when `x-mokutab-json-response` is `"1"` or `"true"` (case-insensitive, trimmed). */
+export function requestedJsonResponse(request: { headers?: Record<string, unknown> }): boolean {
+  return isTruthyHeaderValue(request.headers?.[JSON_RESPONSE_HEADER]);
 }
 
 // ============================================================
@@ -440,7 +449,7 @@ export class Server {
         const newSessionId = randomUUID();
         transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: () => newSessionId,
-          enableJsonResponse: true,
+          enableJsonResponse: requestedJsonResponse(request),
           onsessioninitialized: (initializedSessionId) => {
             if (transport && initializedSessionId === newSessionId) {
               this.transportsMap.set(initializedSessionId, transport);

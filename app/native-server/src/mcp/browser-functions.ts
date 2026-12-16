@@ -201,13 +201,18 @@ function makeFocusReleaser(profile: string): () => void {
   };
 }
 
-function acquireFocusLock(profile: string, signal?: AbortSignal): Promise<() => void> {
+function acquireFocusLock(
+  profile: string,
+  signal?: AbortSignal,
+  onWait?: () => void,
+): Promise<() => void> {
   if (signal?.aborted) return Promise.reject(new FocusCancelledError());
   const waiters = focusLocks.get(profile);
   if (!waiters) {
     focusLocks.set(profile, []);
     return Promise.resolve(makeFocusReleaser(profile));
   }
+  onWait?.();
   return new Promise<() => void>((resolve, reject) => {
     const waiter: FocusWaiter = {
       resolve,
@@ -368,6 +373,8 @@ export interface FnCallContext {
   journal?: SessionJournal;
   signal?: AbortSignal;
   onActionMeta?: (meta: FnActionMeta) => void;
+  /** Short safe status update for long browser function runs (no secrets, args, selectors, or URLs). */
+  onProgress?: (message: string) => void;
 }
 
 export async function handleFnToolCall(
@@ -805,6 +812,7 @@ async function handleRun(
       deps,
       dedupe: claim ?? undefined,
       onActionMeta: ctx.onActionMeta,
+      onProgress: ctx.onProgress,
     });
   }
 
@@ -945,6 +953,7 @@ async function handleRun(
     deps,
     dedupe: claim ?? undefined,
     onActionMeta: ctx.onActionMeta,
+    onProgress: ctx.onProgress,
   });
 }
 
@@ -957,6 +966,7 @@ interface RunOptions {
   /** A claimed dedupe slot, released when the run ends. */
   dedupe?: { key: string; slot: string };
   onActionMeta?: (meta: FnActionMeta) => void;
+  onProgress?: (message: string) => void;
 }
 
 function failedBeforeRun(state: RunState, error: Record<string, unknown>): CallToolResult {
@@ -989,7 +999,9 @@ async function runToEnd(
   try {
     if (state.def.target.focus === true) {
       try {
-        releaseFocus = await acquireFocusLock(profile, opts.signal);
+        releaseFocus = await acquireFocusLock(profile, opts.signal, () => {
+          opts.onProgress?.('waiting for another focused run in this profile');
+        });
       } catch (err: any) {
         if (err instanceof FocusBusyError) {
           opts.onActionMeta?.({
@@ -1026,6 +1038,9 @@ async function runToEnd(
           deps,
           runRecord(s, profile, 'commit_start', 'unknown', opts, started, { committed: true }),
         );
+      },
+      onStep: (_s, step) => {
+        opts.onProgress?.(`step ${step.id} (${step.type})`);
       },
     });
     const opened = first === 'open' ? await runner.open(state) : null;
