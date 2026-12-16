@@ -4,17 +4,18 @@ All notable changes to MokuTab, called WorkatoMCP before 2.0. Versions refer to 
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions. Dates are the commit dates of the corresponding release.
 
-## Unreleased
+## bridge 2.13.0 · shared 2.13.0 (2026-12-16)
 
 ### Added
 
-- **MCP `notifications/progress` during long tool calls (`src/mcp/call-progress.ts`).** Calls with `_meta.progressToken` emit a 30 s heartbeat (`running, <N> s`) with strictly increasing `progress`. Only the heartbeat waits 30 s (calls without a token emit nothing, and calls ending under 30 s emit no heartbeat); `chrome_fn_run` step messages (`step <id> (<type>)`, trailing-edge throttled to 1/s so the latest step fires when the window ends; skipped steps excluded) and focus-lock wait notices (`waiting for another focused run in this profile`) go out from the start without exposing arguments, selectors, URLs, or secrets. Idle self-update restarts wait until zero MCP calls are in flight.
-- **`X-MokuTab-Json-Response` header.** Sending `X-MokuTab-Json-Response: 1` or `true` (case-insensitive, trimmed) on `POST /mcp` `initialize` keeps that session in plain `application/json` response mode (no progress notifications).
+- **Progress notifications during long tool calls.** When the client asks for progress (`_meta.progressToken` on the call; Claude Code always sends one), a call that runs longer than 30 s sends a heartbeat every 30 s, so clients that drop a call after a few minutes of silence keep waiting for it. `chrome_fn_run` also reports each step as it starts and when it waits for another focused run in the same profile. A message carries only the step id and type or a fixed text, never arguments, values, selectors, URLs or page text. Without a token nothing is sent. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+- **`X-MokuTab-Json-Response` header.** An HTTP session opened with `X-MokuTab-Json-Response: 1` (or `true`) on its `initialize` request keeps plain JSON responses and gets no progress notifications. See [docs/TOOLS.md](docs/TOOLS.md).
 
 ### Changed
 
-- **`POST /mcp` defaults to `text/event-stream` responses (compatibility change).** Switched `StreamableHTTPServerTransport` to `enableJsonResponse: false` so `notifications/progress` events arrive on the request stream before the final tool result. Hand-rolled HTTP clients that read `POST /mcp` response bodies as plain JSON must now parse SSE `data:` frames or send `X-MokuTab-Json-Response: 1` on `initialize`.
-- **Stdio proxy (`mokutab-stdio`) keeps long calls alive and forwards cancellation.** Requests upstream progress with `resetTimeoutOnProgress: true` so 30 s bridge heartbeats reset its 120 s timeout, forwards `notifications/progress` with the client's `_meta.progressToken` when present, and forwards `extra.signal` so client cancellations abort the upstream call.
+- **`POST /mcp` answers as an event stream (compatibility change).** Responses are now `text/event-stream`, so progress notifications arrive before the result. MCP SDK clients read both forms; a client that reads the body as plain JSON has to read the stream's `data:` lines or send `X-MokuTab-Json-Response: 1`. `GET /sse` is unchanged.
+- **The stdio proxy keeps long calls alive.** It no longer cuts a call at 120 s while the bridge reports progress, passes progress on to its own client, and passes a client's cancel to the bridge.
+- **No self-update restart in the middle of a call.** The idle restart for a pending update waits until no tool call is running.
 
 ## bridge 2.12.0 · shared 2.12.0 (2026-12-14)
 
