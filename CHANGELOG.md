@@ -4,6 +4,18 @@ All notable changes to MokuTab, called WorkatoMCP before 2.0. Versions refer to 
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions. Dates are the commit dates of the corresponding release.
 
+## Unreleased
+
+### Added
+
+- **MCP `notifications/progress` during long tool calls (`src/mcp/call-progress.ts`).** Calls with `_meta.progressToken` send a 30 s heartbeat (`running, <N> s`) with strictly increasing `progress`, and `chrome_fn_run` reports `step <id> (<type>)` (throttled to 1/s, skipped steps excluded) and `waiting for another focused run in this profile` on focus lock waits without exposing arguments, selectors, URLs, or secrets. Calls without a token or finishing under 30 s emit nothing.
+- **`X-MokuTab-Json-Response` header.** Sending `X-MokuTab-Json-Response: 1` or `true` (case-insensitive, trimmed) on `POST /mcp` `initialize` keeps that session in plain `application/json` response mode (no progress notifications).
+
+### Changed
+
+- **`POST /mcp` defaults to `text/event-stream` responses.** Switched `StreamableHTTPServerTransport` to `enableJsonResponse: false` so `notifications/progress` events arrive on the request stream before the final tool result.
+- **Stdio proxy (`mokutab-stdio`) keeps long calls alive and forwards cancellation.** Requests upstream progress with `resetTimeoutOnProgress: true` so 30 s bridge heartbeats reset its 120 s timeout, forwards `notifications/progress` with the client's `_meta.progressToken` when present, and forwards `extra.signal` so client cancellations abort the upstream call.
+
 ## bridge 2.12.0 · shared 2.12.0 (2026-12-14)
 
 ### Added

@@ -192,6 +192,8 @@ export interface RunnerHooks {
   onCommitStart?(state: RunState, step: FnStep): void;
   /** True when a viewer currently controls this run's tab. */
   isTabHeld?(tabId: number): boolean;
+  /** Called right before executing a step that will run (after `when` check). */
+  onStep?(state: RunState, step: FnStep): void;
 }
 
 class StepError extends Error {
@@ -468,6 +470,7 @@ export class FnRunner {
           commitStarted = true;
           this.hooks.onCommitStart?.(state, step);
         }
+        this.hooks.onStep?.(state, step);
         const outcome = await this.execute(state, step);
         if (step.commit) state.committed = true;
         const value = state.prev[step.id] as { state?: unknown; error?: unknown } | undefined;

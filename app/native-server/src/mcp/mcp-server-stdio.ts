@@ -18,6 +18,11 @@ import { SESSION_PROFILE_ENV, SESSION_PROFILE_QUERY } from '../server/profile-po
 import { agentIdentityHeaders } from './agent-identity';
 import { readEnv } from '../env';
 import { listedToolSchemas, withAliasToolSchemas } from './catalogue';
+import {
+  normalizeProgressToken,
+  type ProgressNotification,
+  type ProgressSender,
+} from './call-progress';
 import { withProfileRoutingToolSchemas } from './register-tools';
 import { buildServerInstructions, SERVER_NAME, serverVersion } from './server-identity';
 import { foldToolResult } from './tool-result';
@@ -187,8 +192,12 @@ export const setupTools = (server: Server) => {
   });
 
   // Call tool handler
-  server.setRequestHandler(CallToolRequestSchema, async (request) =>
-    handleToolCall(request.params.name, request.params.arguments || {}),
+  server.setRequestHandler(CallToolRequestSchema, async (request, extra) =>
+    handleToolCall(request.params.name, request.params.arguments || {}, {
+      progressToken: extra?._meta?.progressToken ?? request.params?._meta?.progressToken,
+      sendNotification: extra?.sendNotification as ProgressSender | undefined,
+      signal: extra?.signal,
+    }),
   );
 
   // List resources handler - REQUIRED BY MCP PROTOCOL
@@ -198,17 +207,77 @@ export const setupTools = (server: Server) => {
   server.setRequestHandler(ListPromptsRequestSchema, async () => ({ prompts: [] }));
 };
 
-export const handleToolCall = async (name: string, args: any): Promise<CallToolResult> => {
+/** Default per-call inactivity timeout for upstream stdio -> HTTP bridge calls (120 s). */
+export const DEFAULT_CALL_TIMEOUT_MS = 2 * 60 * 1000;
+
+export interface StdioToolCallExtra {
+  progressToken?: unknown;
+  sendNotification?: ProgressSender;
+  signal?: AbortSignal;
+}
+
+export const handleToolCall = async (
+  name: string,
+  args: any,
+  extra?: StdioToolCallExtra,
+): Promise<CallToolResult> => {
   try {
     const client = await ensureMcpClient();
     if (!client) {
       throw new Error('Failed to connect to MCP server');
     }
-    // Use a sane default of 2 minutes; the previous value mistakenly used 2*6*1000 (12s)
-    const DEFAULT_CALL_TIMEOUT_MS = 2 * 60 * 1000;
-    const result = await client.callTool({ name, arguments: args }, undefined, {
+
+    const clientToken = normalizeProgressToken(extra?.progressToken);
+    const sendNotification = extra?.sendNotification;
+    let done = false;
+    let forwardedProgress = 0;
+
+    // Always request upstream progress with resetTimeoutOnProgress so bridge heartbeats keep the
+    // 120 s timeout alive during long calls even when the local stdio client sent no token.
+    const callOptions = {
       timeout: DEFAULT_CALL_TIMEOUT_MS,
-    });
+      resetTimeoutOnProgress: true,
+      onprogress: (progress: { progress: number; total?: number; message?: string }) => {
+        if (done || clientToken === null || typeof sendNotification !== 'function') return;
+        if (extra?.signal?.aborted) return;
+        const rawProgress = progress?.progress;
+        const nextProgress =
+          typeof rawProgress === 'number' &&
+          Number.isFinite(rawProgress) &&
+          rawProgress > forwardedProgress
+            ? rawProgress
+            : forwardedProgress + 1;
+        forwardedProgress = nextProgress;
+        const params: ProgressNotification['params'] = {
+          progressToken: clientToken,
+          progress: nextProgress,
+        };
+        if (typeof progress?.total === 'number' && Number.isFinite(progress.total)) {
+          params.total = progress.total;
+        }
+        if (typeof progress?.message === 'string' && progress.message.length > 0) {
+          params.message = progress.message;
+        }
+        try {
+          Promise.resolve(
+            sendNotification({
+              method: 'notifications/progress',
+              params,
+            }),
+          ).catch(() => {});
+        } catch {
+          // Never fail a tool call because a progress notification could not be sent.
+        }
+      },
+      ...(extra?.signal ? { signal: extra.signal } : {}),
+    };
+
+    let result: unknown;
+    try {
+      result = await client.callTool({ name, arguments: args }, undefined, callOptions);
+    } finally {
+      done = true;
+    }
     const outcome = result as CallToolResult;
     if (
       resolveAlias(name) === CORE_TOOL_NAMES.BRIDGE.SWITCH_PROFILE &&

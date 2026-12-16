@@ -98,6 +98,28 @@ describe('Viewer API phase 1', () => {
   let errorSpy: ReturnType<typeof jest.spyOn>;
   let logSpy: ReturnType<typeof jest.spyOn>;
 
+  const parseMcpResult = (
+    response: { headers: Record<string, any>; text: string; body: any },
+    id: number,
+  ) => {
+    const ct = String(response.headers['content-type'] || '');
+    if (ct.includes('text/event-stream')) {
+      for (const line of response.text.split(/\r?\n/)) {
+        if (!line.startsWith('data: ')) continue;
+        const payload = line.slice('data: '.length).trim();
+        if (!payload) continue;
+        try {
+          const parsed = JSON.parse(payload);
+          if (parsed.id === id) return parsed;
+        } catch {
+          // Ignore partial lines.
+        }
+      }
+      return null;
+    }
+    return response.body;
+  };
+
   const mcpPost = (
     server: ServerClass,
     sessionId: string | null,
@@ -525,7 +547,7 @@ describe('Viewer API phase 1', () => {
           arguments: { profile: 'work', url: 'https://docs.example.com/', newWindow: true },
         },
       }).expect(200);
-      expect(navRes.body.result.isError).not.toBe(true);
+      expect(parseMcpResult(navRes, 2).result.isError).not.toBe(true);
 
       const leaseWorkRes = await mcpPost(srv, sess1, {
         jsonrpc: '2.0',
@@ -536,7 +558,7 @@ describe('Viewer API phase 1', () => {
           arguments: { profile: 'work', url: 'https://example.com/' },
         },
       }).expect(200);
-      expect(leaseWorkRes.body.result.isError).not.toBe(true);
+      expect(parseMcpResult(leaseWorkRes, 3).result.isError).not.toBe(true);
 
       const sess2 = await initMcpSession(srv, {
         'X-MokuTab-Agent-Pane': '   ',
@@ -559,7 +581,7 @@ describe('Viewer API phase 1', () => {
         method: 'tools/call',
         params: { name: 'chrome_list_profiles', arguments: {} },
       }).expect(200);
-      const listPayload = JSON.parse(listed.body.result.content[0].text);
+      const listPayload = JSON.parse(parseMcpResult(listed, 5).result.content[0].text);
       expect(listPayload.agent_pane).toBeUndefined();
       expect(listPayload.agent_session).toBeUndefined();
 
