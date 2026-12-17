@@ -936,6 +936,8 @@ The tool and the context block were verified live on 2026-09-07. One detail was 
 
 `workato_switch_environment` switches a Chrome profile's Workato session to another environment (`/users/switch_environment`) and/or client workspace (`/users/switch_team`), then confirms with the session context. Every Workato tab in that profile moves, and a session pinned to one of them follows the move instead of failing with `ContextChanged`.
 
+To block switching a Chrome profile into specific Workato workspaces or environments (for example, a workspace whose login policy signs that profile out), add `"workato_switch_deny": { "work": [1234567] }` in `~/.mokutab/config.json` with numeric workspace or environment ids. The bridge reads it fresh on each call, refuses matching numeric targets immediately with `SwitchDenied`, and forwards the list to the extension so name-based targets are also refused before any navigation happens.
+
 ### Common workflows
 
 **Find the jobs that matter, then diagnose one**

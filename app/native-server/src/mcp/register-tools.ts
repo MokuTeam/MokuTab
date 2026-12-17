@@ -1048,11 +1048,12 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       let nestedArgs: JsonObject = withSessionTarget(toolName, toolArgs || {}, routingProfile);
       let nested: PreparedModuleCall | undefined;
       const nestedOwner = enabledOwner(toolName);
+      const targetProfile = routingProfile ?? profileRegistry.getActiveProfile();
       if (nestedOwner?.prepare) {
-        nested = nestedOwner.prepare(toolName, nestedArgs);
+        nested = nestedOwner.prepare(toolName, nestedArgs, targetProfile);
+        if (nested.refusal) return routeError(nested.refusal);
         nestedArgs = nested.args;
       }
-      const targetProfile = routingProfile ?? profileRegistry.getActiveProfile();
       if (
         targetProfile &&
         !isAllowedOnHeldTab(toolName, nestedArgs, installed) &&
@@ -1502,7 +1503,8 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       // content_path): resolved here, since this process has filesystem access.
       let prepared: PreparedModuleCall | undefined;
       if (owner?.prepare) {
-        prepared = owner.prepare(name, effectiveArgs || {});
+        prepared = owner.prepare(name, effectiveArgs || {}, effectiveProfile);
+        if (prepared.refusal) return routeError(prepared.refusal);
         effectiveArgs = prepared.args;
       }
 

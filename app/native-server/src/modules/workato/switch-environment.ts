@@ -11,10 +11,87 @@
  * in it moved).
  */
 
+import * as fs from 'fs';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { TOOL_NAMES } from '@mokuhub/mokutab-shared';
+import { configFile } from '../../data-dir';
 
 export const SWITCH_ENVIRONMENT_TOOL = TOOL_NAMES.WORKATO.SWITCH_ENVIRONMENT;
+export const SWITCH_DENY_ARG = '_switch_deny';
+
+const reportedMalformed = new Set<string>();
+const isRecord = (v: unknown): v is Record<string, any> =>
+  !!v && typeof v === 'object' && !Array.isArray(v);
+
+function parseNumericId(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  if (typeof value !== 'string' || !/^\d+$/.test(value.trim())) return null;
+  const n = Number(value.trim());
+  return Number.isSafeInteger(n) ? n : null;
+}
+
+/** Read `workato_switch_deny[profile]` fresh from `config.json` (malformed entries log once). */
+export function readSwitchDenyList(
+  profile: string | null,
+  file = configFile(),
+  log: (message: string) => void = console.error,
+): number[] {
+  if (!profile) return [];
+  const warn = (note: string): number[] => {
+    const key = `${file}: ${note}`;
+    if (!reportedMalformed.has(key)) {
+      reportedMalformed.add(key);
+      log(`[workato] ${key}`);
+    }
+    return [];
+  };
+  let parsed: unknown;
+  try {
+    const raw = fs.readFileSync(file, 'utf8');
+    parsed = JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw);
+  } catch (err: any) {
+    return err?.code !== 'ENOENT'
+      ? warn(`could not load config (${err?.code || err?.message})`)
+      : [];
+  }
+  if (!isRecord(parsed)) return warn('config must be a JSON object');
+  const denyMap = parsed.workato_switch_deny;
+  if (denyMap === undefined) return [];
+  if (!isRecord(denyMap)) return warn('workato_switch_deny must be a JSON object');
+  const entry = denyMap[profile];
+  if (entry === undefined) return [];
+  if (!Array.isArray(entry)) return warn(`workato_switch_deny.${profile} must be an array`);
+  const ids = new Set<number>();
+  for (const item of entry) {
+    const id = parseNumericId(item);
+    if (id !== null) ids.add(id);
+    else warn(`workato_switch_deny.${profile} contains a non-numeric id`);
+  }
+  return [...ids];
+}
+
+export function prepareSwitchEnvironmentCall(
+  args: Record<string, any>,
+  profile: string | null,
+  file?: string,
+  log?: (message: string) => void,
+): { args: Record<string, any>; refusal?: string } {
+  const clean = SWITCH_DENY_ARG in args ? { ...args } : args;
+  if (clean !== args) delete clean[SWITCH_DENY_ARG];
+  const ids = readSwitchDenyList(profile, file, log);
+  if (!profile || ids.length === 0) return { args: clean };
+  const denied = new Set(ids);
+  for (const kind of ['workspace', 'environment'] as const) {
+    const id = parseNumericId(clean[kind]);
+    if (id !== null && denied.has(id)) {
+      return {
+        args: clean,
+        refusal: `SwitchDenied: Switching profile "${profile}" to ${kind} ${id} is blocked by workato_switch_deny in the bridge config.json.`,
+      };
+    }
+  }
+  return { args: { ...clean, [SWITCH_DENY_ARG]: { profile, ids } } };
+}
 
 /** Tools that exist to move the session, so the pinned-context guards must not apply. */
 export function isContextChangingTool(name: string): boolean {

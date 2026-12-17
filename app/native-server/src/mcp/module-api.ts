@@ -55,6 +55,8 @@ export interface ModuleCallContext {
 /** File params resolved before the extension call. */
 export interface PreparedModuleCall {
   args: JsonObject;
+  /** Refuse the call before anything is sent to the extension. */
+  refusal?: string;
   /**
    * Runs on a successful extension reply instead of the generic result path
    * (no auto-file, no context stamp), e.g. writing a pulled recipe to out_file.
@@ -137,7 +139,7 @@ export interface BridgeModule {
   /** Read tools that spill to a file, and the tools that accept out_file. */
   autoFile?: AutoFileRules;
   /** File params in, file writes out. Also applied to nested orchestrator calls. */
-  prepare?(name: string, args: JsonObject): PreparedModuleCall;
+  prepare?(name: string, args: JsonObject, profile?: string | null): PreparedModuleCall;
   /** Bridge-side tools and orchestrators; undefined means forward to the extension. */
   handle?(
     name: string,

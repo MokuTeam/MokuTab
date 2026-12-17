@@ -200,6 +200,19 @@ interface SwitchArgs {
   workspace?: string | number;
   return_to?: string;
   tabId?: number;
+  _switch_deny?: { profile?: string; ids?: number[] };
+}
+
+function switchDenied(
+  deny: SwitchArgs['_switch_deny'],
+  kind: 'workspace' | 'environment',
+  target: { id: number; name: string },
+): ToolResult {
+  const who = deny?.profile ? `profile "${deny.profile}"` : 'this profile';
+  const label = target.name ? `${target.name} (${target.id})` : String(target.id);
+  return createErrorResponse(
+    `SwitchDenied: Switching ${who} to ${kind} ${label} is blocked by workato_switch_deny in the bridge config.json.`,
+  );
 }
 
 class WorkatoSwitchEnvironmentTool extends BaseBrowserToolExecutor {
@@ -227,6 +240,7 @@ class WorkatoSwitchEnvironmentTool extends BaseBrowserToolExecutor {
       const tabInfo = await chrome.tabs.get(tab.tabId);
       const baseUrl = tabInfo.url ?? tab.origin;
       const before = await readAuthUser(tab.tabId);
+      const deniedIds = new Set(Array.isArray(args._switch_deny?.ids) ? args._switch_deny.ids : []);
       let current = before;
       let landedUrl = baseUrl;
       let navigated = false;
@@ -238,6 +252,9 @@ class WorkatoSwitchEnvironmentTool extends BaseBrowserToolExecutor {
         }
         const target = resolveWorkspace(args.workspace, candidates);
         if (!target.ok) return createErrorResponse(target.error);
+        if (deniedIds.has(target.value.id)) {
+          return switchDenied(args._switch_deny, 'workspace', target.value);
+        }
         if (target.value.id !== current.workspace?.id) {
           const url = sameOrigin(
             baseUrl,
@@ -266,6 +283,9 @@ class WorkatoSwitchEnvironmentTool extends BaseBrowserToolExecutor {
               (current.workspace ? ` (workspace ${current.workspace.name})` : '') +
               (navigated ? '. The workspace switch already happened.' : ''),
           );
+        }
+        if (deniedIds.has(target.value.id)) {
+          return switchDenied(args._switch_deny, 'environment', target.value);
         }
         if (target.value.id !== current.environment?.id) {
           const returnTo = args.return_to ? `&return_to=${encodeURIComponent(args.return_to)}` : '';

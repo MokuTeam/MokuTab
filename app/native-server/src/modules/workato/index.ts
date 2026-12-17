@@ -24,6 +24,7 @@ import { handleWorkatoDatapillCall, isWorkatoDatapillTool } from './datapill';
 import { handleWorkatoOperationCall, isWorkatoOperationTool } from './operation-status';
 import { handleWorkatoStepSchemaApplyCall, isStepSchemaApplyCall } from './step-schema';
 import { createWorkatoSessionHooks } from './session';
+import { prepareSwitchEnvironmentCall, SWITCH_ENVIRONMENT_TOOL } from './switch-environment';
 
 const OWNED = new Set(WORKATO_MODULE.tools.map((tool) => tool.name));
 
@@ -91,7 +92,10 @@ function buildPullOrigin(
  * workato_lcap_page_get(out_file) / *_save(content_path) / api_request(out_file):
  * resolved here, in the bridge, because this process has the filesystem.
  */
-function prepare(name: string, args: JsonObject): PreparedModuleCall {
+function prepare(name: string, args: JsonObject, profile?: string | null): PreparedModuleCall {
+  if (name === SWITCH_ENVIRONMENT_TOOL) {
+    return prepareSwitchEnvironmentCall(args, profile ?? null);
+  }
   if (isWorkatoFileTool(name)) {
     const prepared = prepareWorkatoCall(name, args);
     const outFile = prepared.pullOutFile;

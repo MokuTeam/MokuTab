@@ -8,6 +8,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) co
 
 ### Added
 
+- **`workato_switch_deny` per-profile switch guard.** Optional `"workato_switch_deny": { "<chrome profile>": [<id>, ...] }` map in `<data dir>/config.json` (read fresh per call) that blocks `workato_switch_environment` from switching the named Chrome profile into listed Workato workspace or environment ids with `SwitchDenied` before any navigation runs.
 - **`CHROME_EXTENSION_VERSION` build override.** Optional 1-4 part manifest version override in `wxt.config.ts` for local test builds so Chrome does not reuse a cached MV3 service worker across swaps or rollbacks. It is read only from the real environment and only together with `MOKUTAB_TEST_BUILD=1`: a build where it differs from `package.json` without that flag fails, and a value in `.env` or `.env.local` is ignored, so a release build cannot pick up a stray version.
 
 ### Fixed
