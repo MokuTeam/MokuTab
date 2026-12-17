@@ -689,7 +689,8 @@ onHoldStart((tabId) => {
  * agent's; its next explicit navigate or close takes it back and arms the
  * guard again. Resolves the number of frames where something was restored.
  */
-export function handAgentTabToPersonForNow(tabId: number): Promise<number> {
+export async function handAgentTabToPersonForNow(tabId: number): Promise<number> {
+  await takenTabsLoaded;
   takenByPerson.add(tabId);
   persistTakenTabs();
   return disarmBeforeUnloadGuard(tabId, { releaseWatch: true });
@@ -702,6 +703,8 @@ export function handAgentTabToPersonForNow(tabId: number): Promise<number> {
  */
 async function takeFromAgentOnCancel(tabId: number): Promise<void> {
   try {
+    // A worker woken by this event has not read its registry yet.
+    await hydrateAgentTabRegistry();
     if (!isAgentOwnedTabSync(tabId)) return;
     const tab = await chrome.tabs.get(tabId);
     const agentsWindow = getCachedAgentWindowId();

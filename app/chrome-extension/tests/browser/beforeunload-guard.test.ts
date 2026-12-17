@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   __notifyUntrustedTabsDroppedForTest,
   __resetAgentTabRegistryForTest,
+  AGENT_TAB_IDS_KEY,
+  REGISTRY_INSTANCE_KEY,
   isAgentOwnedTab,
   isAgentOwnedTabSync,
   isReleasedAgentTab,
@@ -383,6 +385,29 @@ describe('dialog-tracker beforeunload handling (agent tabs vs owner tabs)', () =
     await new Promise((r) => setTimeout(r, 0));
     expect(exec).not.toHaveBeenCalled();
     expect(await isTakenByPerson(482)).toBe(false);
+  });
+
+  it('Cancel reaches a worker that has not read its registry yet', async () => {
+    const savedGet = chromeAny.storage.local.get;
+    const savedSession = chromeAny.storage.session;
+    chromeAny.storage.local.get = vi.fn(async () => ({ [AGENT_TAB_IDS_KEY]: [490] }));
+    chromeAny.storage.session = {
+      get: vi.fn(async () => ({ [REGISTRY_INSTANCE_KEY]: true })),
+      set: vi.fn(async () => undefined),
+    };
+    try {
+      __resetAgentTabRegistryForTest(); // a fresh worker: nothing in memory yet
+      const exec = vi.fn(async () => [{ result: true }]);
+      chromeAny.scripting = { executeScript: exec };
+      chromeAny.tabs.get = vi.fn(async (id: number) => ({ id, windowId: 100 }));
+      for (const listener of debuggerDetachListeners) listener({ tabId: 490 }, 'canceled_by_user');
+      await vi.waitFor(() => expect(exec).toHaveBeenCalledWith(disarmCall(490)));
+      expect(await isTakenByPerson(490)).toBe(true);
+    } finally {
+      chromeAny.storage.local.get = savedGet;
+      chromeAny.storage.session = savedSession;
+      handleTabRemoved(490);
+    }
   });
 
   it('stored agent tabs the registry stops trusting after a reload are disarmed', async () => {

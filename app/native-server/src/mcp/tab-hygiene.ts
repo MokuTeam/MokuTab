@@ -299,6 +299,8 @@ export async function safeAutoCloseTab(
     ) {
       return 'retry';
     }
+    // A page that asked to stay kept the tab open: it goes to the person.
+    if (reply?.data?.gone === false) return 'forget';
     return 'closed';
   } catch {
     return 'retry';

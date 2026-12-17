@@ -1087,6 +1087,27 @@ describe('tab hygiene', () => {
     expect(notices).toEqual([100, 201]);
   });
 
+  test('a lease the sweep could not close because its page kept the tab open goes back to the person', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    jest.setSystemTime(3_750_000);
+    setProfileIdleMinutes('work', 5);
+    const sendRequest = mockHygieneExtension();
+    const base = sendRequest.getMockImplementation()!;
+    sendRequest.mockImplementation(async (profile: string, payload: any, type?: string) =>
+      type === NativeMessageType.AGENT_TAB_CLOSE
+        ? { status: 'success', data: { closed: true, gone: false } }
+        : base(profile, payload, type),
+    );
+    const router = createToolRouter();
+    const lease = parse(await router.handleToolCall('chrome_lease_tab', { profile: 'work' }));
+    expect(lease.tabId).toBe(100);
+
+    await jest.advanceTimersByTimeAsync(5 * 60_000 + 1_000);
+
+    expect(releaseNotices(sendRequest).map((n: any) => n.tabId)).toEqual([100]);
+    expect(bridgeLeases.size).toBe(0);
+  });
+
   test('a tracked tab the sweep forgets because the user visited it goes back to the person', async () => {
     jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
     const start = 3_800_000;
