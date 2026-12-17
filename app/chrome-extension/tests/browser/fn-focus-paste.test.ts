@@ -255,6 +255,7 @@ describe('agent tabs: target.focus and paste', () => {
     it('still navigates a non-focus tab after promoteToOwnWindow moves it to a new window', async () => {
       const opened = await openAgentTab({ url: 'https://example.com/start' });
       expect(opened).toEqual({ tabId: 902, windowId: 900 });
+      (chrome.windows.update as any).mockClear();
       (chrome.tabs.get as any).mockResolvedValue({
         id: 902,
         windowId: 900,

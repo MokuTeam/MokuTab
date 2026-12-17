@@ -305,6 +305,20 @@ describe('agent tabs', () => {
     expect(chrome.storage.local.remove).toHaveBeenCalled();
   });
 
+  it('calls windows.update({ state: minimized }) if macOS windows.create ignores initial state', async () => {
+    (chrome.windows as any).update = vi.fn().mockResolvedValue({ id: 900, state: 'minimized' });
+    (chrome.windows.create as any).mockResolvedValueOnce({
+      id: 900,
+      type: 'normal',
+      state: 'normal',
+      tabs: [{ id: 901, url: AGENT_WINDOW_PLACEHOLDER_URL }],
+    });
+
+    const opened = await openAgentTab({ url: 'https://macos.example' });
+    expect(opened.windowId).toBe(900);
+    expect(chrome.windows.update).toHaveBeenCalledWith(900, { state: 'minimized' });
+  });
+
   it('closing a tab that is already gone is not an error', async () => {
     (chrome.tabs.remove as any) = vi.fn().mockRejectedValue(new Error('No tab with id'));
     (chrome.tabs.get as any) = vi.fn().mockRejectedValue(new Error('No tab with id'));

@@ -141,6 +141,11 @@ async function openMinimizedAgentsWindow(): Promise<number> {
   if (!win || typeof win.id !== 'number') {
     throw new Error('Chrome did not return the new agents window.');
   }
+  // On macOS, chrome.windows.create({ state: 'minimized' }) can return a normal
+  // window; explicitly minimize it if Chrome did not honour the initial state.
+  if (win.state !== 'minimized' && typeof chrome.windows?.update === 'function') {
+    await chrome.windows.update(win.id, { state: 'minimized' }).catch(() => undefined);
+  }
   await rememberAgentWindow(win.id);
   const placeholderTab = win.tabs?.[0];
   if (typeof placeholderTab?.id === 'number') {
