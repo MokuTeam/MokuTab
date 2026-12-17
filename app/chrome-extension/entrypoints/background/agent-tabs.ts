@@ -717,7 +717,7 @@ export async function navigateAgentTab(args: {
   // A tab a person has (an adopted one) gets no debugger and keeps its prompts.
   if (await isAgentOwnedTab(tabId)) {
     await ensureDialogWatch(tabId);
-    await prepareAgentTabForUnload(tabId);
+    await prepareAgentTabForUnload(tabId, { takeBack: true });
   }
   let info: AgentTabInfo;
   try {

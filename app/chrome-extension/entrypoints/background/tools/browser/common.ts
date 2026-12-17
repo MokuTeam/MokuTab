@@ -7,6 +7,7 @@ import {
   clearBeforeUnloadAccepted,
   consumeBeforeUnloadAccepted,
   ensureDialogWatch,
+  isTakenByPerson,
   keepTakenTabForPerson,
   prepareAgentTabForUnload,
 } from './dialog-tracker';
@@ -588,13 +589,13 @@ const KEPT_TAKEN_REASON = 'a person took these tabs from the agent: they stay op
 /**
  * Prepares the tabs a close names. A tab a person took from an agent (Cancel on
  * the debugging bar, a drag out of the agents window) is not closed: it stays
- * open and is the person's from now on.
+ * open and is the person's from now on (handKeptTabsToPerson, after the close).
  */
 async function prepareTabsForClose(ids: number[]): Promise<{ close: number[]; kept: number[] }> {
-  const close: number[] = [];
   const kept: number[] = [];
+  const prepared: number[] = [];
   for (const id of ids) {
-    if (await keepTakenTabForPerson(id)) {
+    if (await isTakenByPerson(id)) {
       kept.push(id);
       continue;
     }
@@ -603,14 +604,18 @@ async function prepareTabsForClose(ids: number[]): Promise<{ close: number[]; ke
       await ensureDialogWatch(id);
       await prepareAgentTabForUnload(id);
     }
-    // A person may have taken it while the close was being prepared.
-    if (await keepTakenTabForPerson(id)) {
-      kept.push(id);
-      continue;
-    }
-    close.push(id);
+    prepared.push(id);
   }
+  // Look at all of them again right before the close: a person may have taken
+  // one while this or another tab was being prepared.
+  const takenNow = await Promise.all(prepared.map((id) => isTakenByPerson(id)));
+  const close = prepared.filter((_id, i) => !takenNow[i]);
+  kept.push(...prepared.filter((_id, i) => takenNow[i]));
   return { close, kept };
+}
+
+async function handKeptTabsToPerson(ids: number[]): Promise<void> {
+  for (const id of ids) await keepTakenTabForPerson(id);
 }
 
 class CloseTabsTool extends BaseBrowserToolExecutor {
@@ -679,7 +684,11 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
         }
 
         const { close, kept } = await prepareTabsForClose(tabIdsToClose);
-        if (close.length > 0) await chrome.tabs.remove(close);
+        try {
+          if (close.length > 0) await chrome.tabs.remove(close);
+        } finally {
+          await handKeptTabsToPerson(kept);
+        }
 
         const beforeUnloadAccepted = close.some((id) => consumeBeforeUnloadAccepted(id));
 
@@ -739,7 +748,11 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
         }
 
         const { close, kept } = await prepareTabsForClose(validTabIds);
-        if (close.length > 0) await chrome.tabs.remove(close);
+        try {
+          if (close.length > 0) await chrome.tabs.remove(close);
+        } finally {
+          await handKeptTabsToPerson(kept);
+        }
 
         const beforeUnloadAccepted = close.some((id) => consumeBeforeUnloadAccepted(id));
 

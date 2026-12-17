@@ -807,13 +807,18 @@ try {
  * clears any beforeunload handlers in all frames (never touches owner tabs) and
  * records whether unsaved input would have triggered a prompt. Never throws.
  */
-export async function prepareAgentTabForUnload(tabId: number): Promise<boolean> {
+export async function prepareAgentTabForUnload(
+  tabId: number,
+  options: { takeBack?: boolean } = {},
+): Promise<boolean> {
   if (!(await isAgentOwnedTab(tabId))) return false;
-  // The agent's explicit navigate takes back a tab a person took. Its closes
-  // (closeAgentTab, chrome_close_tabs) leave such a tab open instead and look
-  // again after this, so a close that gets here took nothing back for good.
   await takenTabsLoaded;
-  if (takenByPerson.delete(tabId)) {
+  if (takenByPerson.has(tabId)) {
+    // Only the agent's explicit navigate (takeBack) takes back a tab a person
+    // took. A close leaves the mark alone: it looks again right before closing
+    // and keeps the tab open.
+    if (options.takeBack !== true) return false;
+    takenByPerson.delete(tabId);
     persistTakenTabs();
     await armBeforeUnloadGuardOnAttachedTab(tabId).catch(() => undefined);
   }

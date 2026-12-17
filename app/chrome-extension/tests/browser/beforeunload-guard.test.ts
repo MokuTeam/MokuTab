@@ -353,7 +353,7 @@ describe('dialog-tracker beforeunload handling (agent tabs vs owner tabs)', () =
     expect(send).not.toHaveBeenCalledWith(...addScriptCall(tabId));
 
     // The agent's next explicit navigate takes the tab back.
-    await prepareAgentTabForUnload(tabId);
+    await prepareAgentTabForUnload(tabId, { takeBack: true });
     expect(send).toHaveBeenCalledWith(...addScriptCall(tabId));
     send.mockClear();
     handleDebuggerEvent({ tabId }, 'Page.javascriptDialogOpening', { type: 'beforeunload' });
@@ -417,6 +417,39 @@ describe('dialog-tracker beforeunload handling (agent tabs vs owner tabs)', () =
     await vi.waitFor(() => expect(exec).toHaveBeenCalledWith(disarmCall(487)));
   });
 
+  it('navigateAgentTab takes back a taken tab and arms it first', async () => {
+    const tabId = 493;
+    registerAgentTab(tabId);
+    const { send } = guardedTabMocks('guard-20', 100);
+    chromeAny.tabs.get = vi.fn(async (id: number) => ({
+      id,
+      windowId: 100,
+      url: 'https://draft.example/',
+      status: 'complete',
+    }));
+    chromeAny.tabs.update = vi.fn(async (id: number) => ({ id, windowId: 100 }));
+    await handAgentTabToPersonForNow(tabId);
+    send.mockClear();
+    await navigateAgentTab({ tabId, url: 'https://example.com/', timeout_ms: 50 });
+    expect(send).toHaveBeenCalledWith(...addScriptCall(tabId));
+    expect(await isTakenByPerson(tabId)).toBe(false);
+    handleTabRemoved(tabId);
+  });
+
+  it('a settled navigation takes back a taken tab and arms it first', async () => {
+    const tabId = 492;
+    registerAgentTab(tabId);
+    const { send } = guardedTabMocks('guard-19', 100);
+    await handAgentTabToPersonForNow(tabId);
+    send.mockClear();
+    const action = vi.fn(async () => 'ok');
+    await runWithSettle(tabId, action, { expectNavigation: true, settleTimeoutMs: 50 });
+    expect(send).toHaveBeenCalledWith(...addScriptCall(tabId));
+    expect(await isTakenByPerson(tabId)).toBe(false);
+    expect(action).toHaveBeenCalled();
+    handleTabRemoved(tabId);
+  });
+
   it('a navigation with settle off takes back a taken tab and arms it first', async () => {
     const tabId = 488;
     registerAgentTab(tabId);
@@ -478,6 +511,49 @@ describe('dialog-tracker beforeunload handling (agent tabs vs owner tabs)', () =
     } finally {
       handleTabRemoved(740);
       handleTabRemoved(741);
+    }
+  });
+
+  it('a Cancel that lands while a close attaches the debugger keeps the tab open', async () => {
+    registerAgentTab(744);
+    registerAgentTab(745);
+    registerAgentTab(746);
+    registerAgentTab(747);
+    const { send } = guardedTabMocks('guard-18', 100);
+    chromeAny.tabs.remove = vi.fn(async () => undefined);
+    // Page.enable is sent while the dialog watch is being set up for the close.
+    const takeOnEnable = (whenTab: number, takeTab: number) => {
+      let done = false;
+      send.mockImplementation(async (tabId: number, method: string) => {
+        if (method === 'Page.enable' && tabId === whenTab && !done) {
+          done = true;
+          await handAgentTabToPersonForNow(takeTab);
+        }
+        return method === 'Page.addScriptToEvaluateOnNewDocument'
+          ? { identifier: 'guard-18' }
+          : undefined;
+      });
+    };
+    try {
+      takeOnEnable(744, 744);
+      const one = await closeTabsTool.execute({ tabIds: [744] });
+      expect(JSON.parse((one.content[0] as any).text)).toMatchObject({ keptTabIds: [744] });
+
+      takeOnEnable(745, 745);
+      await expect(closeAgentTab(745)).resolves.toMatchObject({ closed: false, skipped: 'kept' });
+
+      // Taken while the next tab of the same close was being prepared.
+      takeOnEnable(747, 746);
+      const two = await closeTabsTool.execute({ tabIds: [746, 747] });
+      expect(JSON.parse((two.content[0] as any).text)).toMatchObject({
+        closedTabIds: [747],
+        keptTabIds: [746],
+      });
+      expect(chromeAny.tabs.remove).toHaveBeenCalledTimes(1);
+      expect(chromeAny.tabs.remove).toHaveBeenCalledWith([747]);
+      for (const id of [744, 745, 746]) expect(isReleasedAgentTab(id)).toBe(true);
+    } finally {
+      for (const id of [744, 745, 746, 747]) handleTabRemoved(id);
     }
   });
 

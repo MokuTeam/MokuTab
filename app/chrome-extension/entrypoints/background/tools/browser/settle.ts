@@ -509,7 +509,7 @@ export async function runWithSettle<T>(
   clearBeforeUnloadAccepted(tabId);
   await ensureDialogWatch(tabId);
   if (options.expectNavigation) {
-    await prepareAgentTabForUnload(tabId);
+    await prepareAgentTabForUnload(tabId, { takeBack: true });
   }
   const focusEmulated = options.expectNavigation ? false : await enableFocusEmulation(before);
   const watch = watchTab(tabId);
