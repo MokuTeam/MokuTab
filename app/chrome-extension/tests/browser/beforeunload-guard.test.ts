@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  __notifyUntrustedTabsDroppedForTest,
   __resetAgentTabRegistryForTest,
   isAgentOwnedTab,
   isAgentOwnedTabSync,
@@ -22,9 +23,11 @@ import {
   consumeBeforeUnloadAccepted,
   disarmBeforeUnloadGuardInPage,
   ensureDialogWatch,
+  handAgentTabToPersonForNow,
   handleDebuggerEvent,
   handleTabRemoved,
   isDialogWatched,
+  isTakenByPerson,
   prepareAgentTabForUnload,
 } from '@/entrypoints/background/tools/browser/dialog-tracker';
 import {
@@ -331,6 +334,7 @@ describe('dialog-tracker beforeunload handling (agent tabs vs owner tabs)', () =
   it('Cancel on the debugging bar gives the page its own prompts back until the agent acts again', async () => {
     const tabId = 481;
     registerAgentTab(tabId);
+    setAgentWindowId(950);
     const { send, exec } = guardedTabMocks('guard-12', 100);
     await ensureDialogWatch(tabId);
     exec.mockClear();
@@ -352,12 +356,71 @@ describe('dialog-tracker beforeunload handling (agent tabs vs owner tabs)', () =
     send.mockClear();
     handleDebuggerEvent({ tabId }, 'Page.javascriptDialogOpening', { type: 'beforeunload' });
     expect(send).toHaveBeenCalledWith(tabId, 'Page.handleJavaScriptDialog', { accept: true });
+    expect(await isTakenByPerson(tabId)).toBe(false);
+  });
+
+  it('Cancel leaves the guard of tabs in the minimized agents window; a closed taken tab is forgotten', async () => {
+    registerAgentTab(485);
+    registerAgentTab(486);
+    setAgentWindowId(950);
+    const { exec } = guardedTabMocks('guard-13', 950);
+    chromeAny.tabs.get = vi.fn(async (id: number) => ({ id, windowId: id === 485 ? 950 : 100 }));
+    for (const listener of debuggerDetachListeners) {
+      listener({ tabId: 485 }, 'canceled_by_user');
+      listener({ tabId: 486 }, 'canceled_by_user');
+    }
+    await vi.waitFor(() => expect(exec).toHaveBeenCalledWith(disarmCall(486)));
+    expect(exec).not.toHaveBeenCalledWith(disarmCall(485));
+    expect(await isTakenByPerson(485)).toBe(false);
+    expect(await isTakenByPerson(486)).toBe(true);
+    handleTabRemoved(486);
+    expect(await isTakenByPerson(486)).toBe(false);
 
     // Detached for another reason (the tab closed, DevTools took over): nothing to give back.
+    registerAgentTab(482);
     exec.mockClear();
     for (const listener of debuggerDetachListeners) listener({ tabId: 482 }, 'target_closed');
     await new Promise((r) => setTimeout(r, 0));
     expect(exec).not.toHaveBeenCalled();
+    expect(await isTakenByPerson(482)).toBe(false);
+  });
+
+  it('stored agent tabs the registry stops trusting after a reload are disarmed', async () => {
+    const exec = vi.fn(async () => [{ result: true }]);
+    chromeAny.scripting = { executeScript: exec };
+    __notifyUntrustedTabsDroppedForTest([487]);
+    await vi.waitFor(() => expect(exec).toHaveBeenCalledWith(disarmCall(487)));
+  });
+
+  it('a navigation with settle off takes back a taken tab and arms it first', async () => {
+    const tabId = 488;
+    registerAgentTab(tabId);
+    const { send } = guardedTabMocks('guard-14', 100);
+    await handAgentTabToPersonForNow(tabId);
+    send.mockClear();
+    const action = vi.fn(async () => 'ok');
+    await runWithSettle(tabId, action, { settle: false, expectNavigation: true });
+    expect(send).toHaveBeenCalledWith(...addScriptCall(tabId));
+    expect(await isTakenByPerson(tabId)).toBe(false);
+    expect(action).toHaveBeenCalled();
+  });
+
+  it('tab hygiene never closes a tab a person took: it becomes theirs', async () => {
+    const tabId = 489;
+    registerAgentTab(tabId);
+    guardedTabMocks('guard-15', 100);
+    const savedRemove = chromeAny.tabs.remove;
+    chromeAny.tabs.remove = vi.fn();
+    try {
+      await handAgentTabToPersonForNow(tabId);
+      await expect(
+        closeAgentTab(tabId, { skipIfFocused: true, skipIfKept: true }),
+      ).resolves.toEqual({ closed: false, gone: false, skipped: 'kept' });
+      expect(chromeAny.tabs.remove).not.toHaveBeenCalled();
+      expect(isReleasedAgentTab(tabId)).toBe(true);
+    } finally {
+      chromeAny.tabs.remove = savedRemove;
+    }
   });
 
   it('each new document of a released or held tab is disarmed; an agent tab keeps its guard', async () => {

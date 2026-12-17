@@ -121,6 +121,11 @@ export function onUntrustedAgentTabsDropped(listener: (tabIds: number[]) => void
   }
 }
 
+/** Test seam: report ids as a hydrate that did not trust them would. */
+export function __notifyUntrustedTabsDroppedForTest(tabIds: number[]): void {
+  notifyUntrustedTabsDropped(tabIds);
+}
+
 function notifyUntrustedTabsDropped(tabIds: number[]): void {
   if (tabIds.length === 0) return;
   if (droppedTabListeners.length === 0) {

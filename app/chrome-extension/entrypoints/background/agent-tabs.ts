@@ -38,6 +38,7 @@ import {
   consumeBeforeUnloadAccepted,
   disarmBeforeUnloadGuard,
   handAgentTabToPersonForNow,
+  isTakenByPerson,
   ensureDialogWatch,
   prepareAgentTabForUnload,
 } from './tools/browser/dialog-tracker';
@@ -265,6 +266,17 @@ async function closeAgentsWindowOnce(windowId: number): Promise<boolean> {
   return true;
 }
 
+/** The agents window id last stored, unchecked: one storage read, no window lookup. */
+async function storedAgentWindowId(): Promise<number | null> {
+  try {
+    const stored = await chrome.storage?.local?.get?.(AGENT_WINDOW_KEY);
+    const value = stored?.[AGENT_WINDOW_KEY];
+    return typeof value === 'number' ? value : null;
+  } catch {
+    return null;
+  }
+}
+
 function watchAgentsWindowTabs(): void {
   try {
     chrome.tabs.onRemoved.addListener((_tabId, info) => {
@@ -283,10 +295,11 @@ function watchAgentsWindowTabs(): void {
     chrome.tabs.onDetached.addListener((tabId, info) => {
       void (async () => {
         // A worker woken by this event may not know its agents window yet.
-        const windowId = agentWindowId ?? (await rememberedAgentWindow());
+        const windowId = agentWindowId ?? (await storedAgentWindowId());
         if (windowId === null || info?.oldWindowId !== windowId) return;
         if (movingOutOfAgentsWindow.has(tabId)) movingOutOfAgentsWindow.delete(tabId);
         else void handAgentTabToPersonForNow(tabId);
+        if (agentWindowId === null) await rememberedAgentWindow();
         void closeAgentsWindowIfEmpty();
       })();
     });
@@ -304,6 +317,7 @@ export function __resetAgentWindowForTest(): void {
   agentsWindowClosing = null;
   agentsWindowRecheck = false;
   movingOutOfAgentsWindow.clear();
+  bridgeRunSync = Promise.resolve();
 }
 
 watchAgentsWindowTabs();
@@ -918,7 +932,12 @@ export async function closeAgentTab(
   if (options?.skipIfFocused === true || options?.skipIfKept === true) {
     const tab = await getTabOrNull(tabId);
     if (!tab) return { closed: false, gone: true };
-    if (options.skipIfKept === true && (await keepReason(tab))) {
+    // A tab the person took (dragged out of the agents window) is never closed by
+    // tab hygiene either: its lease ends with the tab open.
+    if (
+      (options.skipIfKept === true && (await keepReason(tab))) ||
+      (await isTakenByPerson(tabId))
+    ) {
       // The lease ends with the tab open: from now on it is the person's.
       await handTabToPerson(tabId);
       return { closed: false, gone: false, skipped: 'kept' };
@@ -944,7 +963,12 @@ export async function closeAgentTab(
   }
   const gone = (await getTabOrNull(tabId)) === null;
   const beforeUnloadAccepted = consumeBeforeUnloadAccepted(tabId);
-  if (gone) unregisterAgentTab(tabId);
+  if (gone) {
+    unregisterAgentTab(tabId);
+    // Not only on tabs.onRemoved: Chrome does not always deliver tab events
+    // to the worker (seen on the first start after the extension's files changed).
+    if (closed) void closeAgentsWindowIfEmpty();
+  }
   return {
     closed,
     gone,
@@ -991,7 +1015,16 @@ const BRIDGE_RUN_KEY = 'agentBridgeRunId';
  * the same bridge, a first connect in this browser run and an older bridge (no
  * run id) change nothing. Never throws; resolves the tab ids handed back.
  */
-export async function syncBridgeRun(push: () => Promise<unknown>): Promise<number[]> {
+export function syncBridgeRun(push: () => Promise<unknown>): Promise<number[]> {
+  // One at a time: overlapping connects would both see the old run id.
+  const run = bridgeRunSync.then(() => syncBridgeRunOnce(push));
+  bridgeRunSync = run.catch(() => undefined);
+  return run;
+}
+
+let bridgeRunSync: Promise<unknown> = Promise.resolve();
+
+async function syncBridgeRunOnce(push: () => Promise<unknown>): Promise<number[]> {
   try {
     await hydrateAgentTabRegistry();
     const registeredBefore = listAgentTabIds();

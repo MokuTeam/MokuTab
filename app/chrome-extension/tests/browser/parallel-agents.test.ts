@@ -19,6 +19,7 @@ import {
   promoteToOwnWindow,
   syncBridgeRun,
 } from '@/entrypoints/background/agent-tabs';
+import { isTakenByPerson } from '@/entrypoints/background/tools/browser/dialog-tracker';
 import {
   __resetAgentTabRegistryForTest,
   AGENT_WINDOW_KEY,
@@ -456,6 +457,23 @@ describe('agent tabs', () => {
       }
     });
 
+    it('closes the agents window after the agent closes its last tab even when no tab event arrives', async () => {
+      const a = await openAgentTab({ url: 'https://a.example/' });
+      let gone = false;
+      (chrome.tabs as any).remove = vi.fn(async (ids: unknown) => {
+        if (ids === a.tabId) {
+          windowTabs = windowTabs.filter((t) => t.id !== a.tabId);
+          gone = true;
+        }
+      });
+      (chrome.tabs.get as any) = vi.fn(async (id: number) => {
+        if (id === a.tabId && gone) throw new Error(`No tab with id: ${id}`);
+        return { id, windowId: 900 };
+      });
+      await expect(closeAgentTab(a.tabId)).resolves.toMatchObject({ closed: true, gone: true });
+      await vi.waitFor(() => expect(chrome.tabs.remove).toHaveBeenCalledWith([901]));
+    });
+
     it('never closes a window whose tabs it could not read', async () => {
       const a = await openAgentTab({ url: 'https://a.example/' });
       (chrome.windows.get as any).mockImplementation(async () => ({ id: 900, type: 'normal' }));
@@ -492,8 +510,10 @@ describe('agent tabs', () => {
             expect.objectContaining({ target: { tabId: a.tabId, allFrames: true }, world: 'MAIN' }),
           ),
         );
-        // Still the agent's: its next navigate or close arms the guard again.
+        // Still the agent's, but taken: the person's dialogs are theirs until the
+        // agent's next navigate or close arms the guard again.
         expect(isAgentOwnedTabSync(a.tabId)).toBe(true);
+        expect(await isTakenByPerson(a.tabId)).toBe(true);
       } finally {
         (chrome as any).scripting = savedScripting;
       }

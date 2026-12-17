@@ -706,7 +706,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
   ): Promise<{ error: string | null; beforeunloadAccepted: boolean }> => {
     if (viewerStreamManager.isHeld(lease.profile, lease.tabId)) {
       return {
-        error: 'a person has control of this tab; retry later',
+        error: 'a person has control of this tab: it stays open',
         beforeunloadAccepted: false,
       };
     }
@@ -719,6 +719,13 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       );
       if (reply?.status !== 'success') {
         return { error: reply?.error || 'the extension refused', beforeunloadAccepted: false };
+      }
+      // A page that asked to stay can outlive the close: the tab is still open.
+      if (reply?.data?.gone === false) {
+        return {
+          error: 'the tab is still open (its page may be asking to stay)',
+          beforeunloadAccepted: false,
+        };
       }
       return { error: null, beforeunloadAccepted: reply?.data?.beforeunload_accepted === true };
     } catch (err: any) {

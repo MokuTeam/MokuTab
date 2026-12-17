@@ -37,6 +37,8 @@ interface Setup {
   holdLocalGet?: boolean;
   /** Hold storage.local.set until the test answers it. */
   holdLocalSet?: boolean;
+  /** storage.local.set fails (quota). */
+  failLocalSet?: boolean;
   windows?: Record<number, unknown>;
   tabWindows?: Record<number, number>;
 }
@@ -68,6 +70,7 @@ async function loadRegistry(setup: Setup = {}) {
           : Promise.resolve(pick(local, keys)),
       ),
       set: vi.fn((obj: Record<string, unknown>) => {
+        if (setup.failLocalSet) return Promise.reject(new Error('QUOTA_BYTES quota exceeded'));
         Object.assign(local, obj);
         return setup.holdLocalSet
           ? new Promise<void>((resolve) => {
@@ -134,6 +137,18 @@ describe('agent tab registry persistence', () => {
     env.registry.onUntrustedAgentTabsDropped((ids) => dropped.push(ids));
     expect(dropped).toEqual([[57]]);
     expect(env.registry.isAgentOwnedTabSync(58)).toBe(true);
+  });
+
+  it('no instance marker when the pruned lists could not be stored', async () => {
+    const env = await loadRegistry({
+      failLocalSet: true,
+      local: { [AGENT_TAB_IDS_KEY]: [57, 58], [AGENT_WINDOW_KEY]: 300 },
+      windows: { 300: agentsWindow(300, [58]) },
+    });
+    await env.registry.hydrateAgentTabRegistry();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(chromeAny.storage.local.set).toHaveBeenCalled();
+    expect(env.session[REGISTRY_INSTANCE_KEY]).toBeUndefined();
   });
 
   it('a service-worker restart drops nothing', async () => {

@@ -28,6 +28,7 @@ import {
   pingTab,
   prepareAgentTabForUnload,
   probeDialog,
+  takeBackTakenTab,
 } from './dialog-tracker';
 
 export interface PageReport {
@@ -493,7 +494,10 @@ export async function runWithSettle<T>(
   action: () => Promise<T>,
   options: SettleOptions = {},
 ): Promise<{ result: T; page: PageReport | null }> {
-  if (options.settle === false) return { result: await action(), page: null };
+  if (options.settle === false) {
+    if (options.expectNavigation) await takeBackTakenTab(tabId);
+    return { result: await action(), page: null };
+  }
 
   const timeoutMs =
     options.settleTimeoutMs ??
