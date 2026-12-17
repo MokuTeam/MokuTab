@@ -64,6 +64,11 @@ class CDPSessionManager {
     return this.sessions.get(tabId);
   }
 
+  /** True while this extension holds a debugger session on the tab (any owner). */
+  isAttached(tabId: number): boolean {
+    return Boolean(this.getState(tabId)?.attachedByUs);
+  }
+
   private setState(tabId: number, state: TabSessionState) {
     this.sessions.set(tabId, state);
   }

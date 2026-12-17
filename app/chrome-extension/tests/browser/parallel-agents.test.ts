@@ -25,6 +25,18 @@ import {
   clearPersistedAgentState,
 } from '@/entrypoints/background/agent-tab-registry';
 
+// The tab listeners the modules registered on load (vitest clears mock calls
+// before each test, so they are read here, once).
+const tabRemovedListeners: Array<(tabId: number, info: unknown) => void> = (
+  chrome.tabs.onRemoved.addListener as any
+).mock.calls.map((call: any[]) => call[0]);
+
+function fireTabRemoved(tabId: number, info: { windowId: number; isWindowClosing: boolean }) {
+  for (const listener of tabRemovedListeners) listener(tabId, info);
+}
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
 function deferred() {
   let resolve!: () => void;
   const promise = new Promise<void>((r) => (resolve = r));
@@ -303,6 +315,94 @@ describe('agent tabs', () => {
     await openAgentTab({ url: 'https://before-restart.example' });
     clearPersistedAgentState();
     expect(chrome.storage.local.remove).toHaveBeenCalled();
+  });
+
+  it('parallel first opens on a cold profile share one agents window', async () => {
+    let nextTab = 910;
+    (chrome.tabs.create as any) = vi.fn(async ({ windowId }: { windowId: number }) => ({
+      id: nextTab++,
+      windowId,
+    }));
+
+    const opened = await Promise.all([openAgentTab({}), openAgentTab({}), openAgentTab({})]);
+
+    expect(chrome.windows.create).toHaveBeenCalledTimes(1);
+    expect(opened.map((t) => t.windowId)).toEqual([900, 900, 900]);
+    expect(new Set(opened.map((t) => t.tabId)).size).toBe(3);
+  });
+
+  describe('agents window lifetime', () => {
+    let windowTabs: Array<{ id: number; url?: string }>;
+
+    beforeEach(() => {
+      windowTabs = [{ id: 901, url: AGENT_WINDOW_PLACEHOLDER_URL }];
+      const win = () => ({ id: 900, type: 'normal', state: 'minimized', tabs: [...windowTabs] });
+      (chrome.windows.get as any).mockImplementation(async () => win());
+      (chrome.windows.create as any).mockImplementation(async () => win());
+      (chrome.windows as any).remove = vi.fn().mockResolvedValue(undefined);
+      let nextTab = 920;
+      (chrome.tabs.create as any) = vi.fn(async ({ windowId }: { windowId: number }) => {
+        const tab = { id: nextTab++, windowId };
+        windowTabs.push({ id: tab.id, url: 'https://agent.example/' });
+        return tab;
+      });
+    });
+
+    const removeTab = (id: number) => {
+      windowTabs = windowTabs.filter((t) => t.id !== id);
+      fireTabRemoved(id, { windowId: 900, isWindowClosing: false });
+    };
+
+    it('closes the agents window when its last agent tab closes, not before', async () => {
+      const a = await openAgentTab({ url: 'https://a.example/' });
+      const b = await openAgentTab({ url: 'https://b.example/' });
+
+      removeTab(a.tabId);
+      await flush();
+      expect((chrome.windows as any).remove).not.toHaveBeenCalled();
+
+      removeTab(b.tabId);
+      await vi.waitFor(() => expect((chrome.windows as any).remove).toHaveBeenCalledWith(900));
+      expect(chrome.storage.local.remove).toHaveBeenCalledWith(AGENT_WINDOW_KEY);
+
+      // The next agent tab gets a new minimized window.
+      (chrome.windows.create as any).mockClear();
+      await openAgentTab({ url: 'https://c.example/' });
+      expect(chrome.windows.create).toHaveBeenCalledTimes(1);
+    });
+
+    it('never closes the agents window under an open in flight', async () => {
+      const a = await openAgentTab({ url: 'https://a.example/' });
+      let finishCreate!: () => void;
+      (chrome.tabs.create as any) = vi.fn(
+        ({ windowId }: { windowId: number }) =>
+          new Promise((resolve) => {
+            finishCreate = () => {
+              windowTabs.push({ id: 930, url: 'https://late.example/' });
+              resolve({ id: 930, windowId });
+            };
+          }),
+      );
+      const opening = openAgentTab({ url: 'https://late.example/' });
+      await vi.waitFor(() => expect(finishCreate).toBeDefined());
+
+      removeTab(a.tabId);
+      await flush();
+      expect((chrome.windows as any).remove).not.toHaveBeenCalled();
+
+      finishCreate();
+      await expect(opening).resolves.toEqual({ tabId: 930, windowId: 900 });
+      await flush();
+      expect((chrome.windows as any).remove).not.toHaveBeenCalled();
+    });
+
+    it('a window closing with all its tabs needs no extra close', async () => {
+      const a = await openAgentTab({ url: 'https://a.example/' });
+      windowTabs = [];
+      fireTabRemoved(a.tabId, { windowId: 900, isWindowClosing: true });
+      await flush();
+      expect((chrome.windows as any).remove).not.toHaveBeenCalled();
+    });
   });
 
   it('calls windows.update({ state: minimized }) if macOS windows.create ignores initial state', async () => {

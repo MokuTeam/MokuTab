@@ -150,6 +150,38 @@ export function scheduleBridgeSweep(now = Date.now()): void {
 
 type AutoCloseOutcome = 'closed' | 'forget' | 'retry';
 
+/** How long an awaited release notice may hold up chrome_release_tab. */
+export const RELEASE_NOTICE_TIMEOUT_MS = 3_000;
+
+/**
+ * Tell the profile's extension that no agent holds `tabId` any more although
+ * the tab stays open (AGENT_TAB_RELEASE): the extension stops treating it as an
+ * agent tab and disarms its beforeunload guard, so the person who works in it
+ * gets the page's own "Leave site?" prompts again. Skipped while another lease
+ * holds the tab. Best effort and never throws: an older extension answers
+ * "unknown request type" at once (one from before that answer existed times
+ * out), and a disconnected profile has no live guard left to disarm.
+ */
+export async function releaseTabToPerson(
+  profile: string,
+  tabId: number,
+  timeoutMs = RELEASE_NOTICE_TIMEOUT_MS,
+): Promise<boolean> {
+  if (!profileRegistry.getConnectedProfiles().includes(profile)) return false;
+  if (bridgeLeases.findByTab(profile, tabId)) return false;
+  try {
+    const reply = await profileRegistry.sendRequest(
+      profile,
+      { tabId },
+      NativeMessageType.AGENT_TAB_RELEASE,
+      timeoutMs,
+    );
+    return reply?.status === 'success' && reply?.data?.released === true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Safely close a tab for hygiene:
  * - `'forget'` when already gone, leased, pinned or on the profile's keep list
@@ -233,14 +265,20 @@ export async function sweepBridgeTabs(now = Date.now()): Promise<void> {
     const tasks: Array<Promise<void>> = [];
 
     for (const lease of expiredLeases) {
-      // Adopted tabs and Off profiles are forgotten without closing.
-      if (lease.adopted || getProfileIdleMs(lease.profile) === null) continue;
+      // Adopted tabs and Off profiles are forgotten without closing: the tab
+      // stays open, so it goes back to the person.
+      if (lease.adopted || getProfileIdleMs(lease.profile) === null) {
+        tasks.push(releaseTabToPerson(lease.profile, lease.tabId).then(() => undefined));
+        continue;
+      }
       const runIdBefore = profileRunIds.get(lease.profile);
       tasks.push(
         safeAutoCloseTab(lease.profile, lease.tabId, {
           kind: 'lease',
           lastUsed: lease.last_used,
-        }).then((outcome) => {
+        }).then(async (outcome) => {
+          // Forgotten with the tab open (pinned, kept, visited by the user).
+          if (outcome === 'forget') await releaseTabToPerson(lease.profile, lease.tabId);
           if (outcome !== 'retry') return;
           if (profileRunIds.get(lease.profile) !== runIdBefore) return;
           if (bridgeLeases.get(lease.lease) || bridgeLeases.findByTab(lease.profile, lease.tabId)) {
@@ -262,7 +300,8 @@ export async function sweepBridgeTabs(now = Date.now()): Promise<void> {
         safeAutoCloseTab(tracked.profile, tracked.tabId, {
           kind: 'tracked',
           lastUsed: tracked.last_used,
-        }).then((outcome) => {
+        }).then(async (outcome) => {
+          if (outcome === 'forget') await releaseTabToPerson(tracked.profile, tracked.tabId);
           if (outcome !== 'retry') return;
           if (profileRunIds.get(tracked.profile) !== runIdBefore) return;
           if (bridgeLeases.findByTab(tracked.profile, tracked.tabId)) return;

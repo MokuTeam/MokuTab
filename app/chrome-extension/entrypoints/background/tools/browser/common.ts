@@ -49,23 +49,40 @@ function mergeNotes(a?: string, b?: string): string | undefined {
 /** The JSON a navigate reply carries about the page it ended on. */
 function pageFields(page: PageReport | null, fallbackUrl?: string) {
   if (!page) return { url: fallbackUrl };
-  const dialogField = page.beforeunload_accepted
-    ? { dialog: 'beforeunload accepted' as const }
-    : {};
-  if (!page.pending_url) return { url: page.url, title: page.title, ...dialogField, page };
+  // Set only when the navigation went through over a beforeunload prompt.
+  const acceptedField = page.beforeunload_accepted ? { beforeunload_accepted: true as const } : {};
+  if (!page.pending_url) return { url: page.url, title: page.title, ...acceptedField, page };
   // url/title still name the page being left; without this an agent reads the
   // reply as "the navigation did nothing" and navigates again.
   return {
     url: page.url,
     title: page.title,
     pending_url: page.pending_url,
-    ...dialogField,
+    ...acceptedField,
     note:
       'The navigation started, but the server has not answered yet (a slow page, e.g. a PDF ' +
       'being generated), so url and title are still the previous page. Do not navigate again: ' +
       'check the tab again later (get_windows_and_tabs shows its url once it loads).',
     page,
   };
+}
+
+/**
+ * True for an about: URL with a fragment (about:blank#x, also about:blank# and
+ * case or whitespace variants), the navigation that crashes Chromium through
+ * tabs.update. Parsed the way Chrome parses it: the URL parser drops leading
+ * and trailing spaces and control characters and every tab or newline inside,
+ * so "ab\tout:blank#x" is about:blank#x too. Anything that does not parse as a
+ * URL is not about: and is left to the navigate logic.
+ */
+export function isAboutFragmentUrl(url: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(url.trim());
+  } catch {
+    return false;
+  }
+  return parsed.protocol === 'about:' && parsed.href.includes('#');
 }
 
 function buildNavigateUrlPatterns(input: string): string[] {
@@ -259,7 +276,7 @@ class NavigateTool extends BaseBrowserToolExecutor {
       // NavigationRequest::BeginNavigationImpl) when tabs.update navigates an
       // about: document to a fragment URL (e.g. about:blank#...). Refuse it
       // before calling chrome.tabs.update.
-      if (/^about:[^#]*#/i.test(url.trim())) {
+      if (isAboutFragmentUrl(url)) {
         return createErrorResponse(
           'Refusing fragment navigation on an about: URL (triggers a Chromium browser crash via tabs.update). Use a data: or http(s): URL instead.',
         );
@@ -651,7 +668,7 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
                 message: `Closed ${tabIdsToClose.length} tabs with URL: ${url}`,
                 closedCount: tabIdsToClose.length,
                 closedTabIds: tabIdsToClose,
-                ...(beforeUnloadAccepted ? { dialog: 'beforeunload accepted' } : {}),
+                ...(beforeUnloadAccepted ? { beforeunload_accepted: true } : {}),
               }),
             },
           ],
@@ -718,7 +735,7 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
                 closedCount: validTabIds.length,
                 closedTabIds: validTabIds,
                 invalidTabIds: tabIds.filter((id) => !validTabIds.includes(id)),
-                ...(beforeUnloadAccepted ? { dialog: 'beforeunload accepted' } : {}),
+                ...(beforeUnloadAccepted ? { beforeunload_accepted: true } : {}),
               }),
             },
           ],

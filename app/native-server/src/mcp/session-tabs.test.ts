@@ -125,6 +125,10 @@ const groupCalls = (sendRequest: any) =>
   sendRequest.mock.calls
     .filter((c: any[]) => c[2] === NativeMessageType.AGENT_TAB_GROUP)
     .map((c: any[]) => ({ profile: c[0], ...c[1] }));
+const releasedTabs = (sendRequest: any): number[] =>
+  sendRequest.mock.calls
+    .filter((c: any[]) => c[2] === NativeMessageType.AGENT_TAB_RELEASE)
+    .map((c: any[]) => c[1].tabId);
 const closedTabs = (sendRequest: any): number[] =>
   sendRequest.mock.calls
     .filter((c: any[]) => c[2] === NativeMessageType.AGENT_TAB_CLOSE)
@@ -314,6 +318,8 @@ describe('chrome_session_tabs', () => {
     expect(closedTabs(sendRequest)).not.toContain(theirs.tabId);
     expect(closedTabs(sendRequest)).not.toContain(56);
     expect(closedTabs(sendRequest)).not.toContain(104);
+    // The adopted tab stays open and goes back to the person; nothing else is handed over.
+    expect(releasedTabs(sendRequest)).toEqual([55]);
 
     // The session holds nothing any more; the other session's lease and tab remain.
     expect(bridgeLeases.get(leasedA.lease)).toBeUndefined();

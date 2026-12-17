@@ -21,9 +21,12 @@ import { cdpSessionManager } from '@/utils/cdp-session-manager';
 import {
   AGENT_WINDOW_KEY,
   AGENT_WINDOW_PLACEHOLDER_URL,
+  isAgentOwnedTab,
+  isAgentPlaceholderUrl,
   isMarkedAgentsWindow,
   onBrowserStartupReset,
   registerAgentTab,
+  releaseAgentTabOwnership,
   setAgentWindowId,
   unregisterAgentTab,
 } from './agent-tab-registry';
@@ -31,6 +34,7 @@ import { heldByPersonErrorPayload, isHeldTab } from './held-tabs';
 import {
   clearBeforeUnloadAccepted,
   consumeBeforeUnloadAccepted,
+  disarmBeforeUnloadGuard,
   ensureDialogWatch,
   prepareAgentTabForUnload,
 } from './tools/browser/dialog-tracker';
@@ -154,14 +158,101 @@ async function openMinimizedAgentsWindow(): Promise<number> {
   return win.id;
 }
 
+/** Opens on the shared agents window in flight: it is never closed under them. */
+let agentWindowUsers = 0;
+/** One lookup-or-create at a time, so parallel first opens share one window. */
+let agentsWindowPending: Promise<number> | null = null;
+let agentsWindowClosing: Promise<void> | null = null;
+
+function ensureAgentsWindow(): Promise<number> {
+  if (!agentsWindowPending) {
+    agentsWindowPending = (async () => {
+      if (agentsWindowClosing) await agentsWindowClosing;
+      return (await rememberedAgentWindow()) ?? (await openMinimizedAgentsWindow());
+    })().finally(() => {
+      agentsWindowPending = null;
+    });
+  }
+  return agentsWindowPending;
+}
+
+/**
+ * Close the shared agents window once only its placeholder is left, so it
+ * never outlives its last agent tab (and closing every visible window still
+ * quits Chrome). Never while an open is using it. Never throws.
+ */
+async function closeAgentsWindowIfEmpty(): Promise<void> {
+  if (agentsWindowClosing || agentsWindowPending || agentWindowUsers > 0) return;
+  const windowId = agentWindowId;
+  if (windowId === null) return;
+  let done!: () => void;
+  agentsWindowClosing = new Promise<void>((resolve) => {
+    done = resolve;
+  });
+  try {
+    let win: chrome.windows.Window | undefined;
+    try {
+      win = await chrome.windows.get(windowId, { populate: true });
+    } catch {
+      return; // Already gone.
+    }
+    // An open that started meanwhile waits on agentsWindowClosing and uses the window.
+    if (agentWindowUsers > 0 || agentWindowId !== windowId) return;
+    const tabs = Array.isArray(win?.tabs) ? win.tabs : [];
+    const onlyPlaceholder = tabs.every(
+      (tab) => isAgentPlaceholderUrl(tab?.url) || isAgentPlaceholderUrl(tab?.pendingUrl),
+    );
+    if (!onlyPlaceholder) return;
+    await clearStoredAgentWindow();
+    await chrome.windows.remove(windowId).catch(() => undefined);
+  } catch {
+    /* windows API unavailable */
+  } finally {
+    agentsWindowClosing = null;
+    done();
+  }
+}
+
+function watchAgentsWindowTabs(): void {
+  try {
+    chrome.tabs.onRemoved.addListener((_tabId, info) => {
+      if (!info?.isWindowClosing && info?.windowId === agentWindowId) {
+        void closeAgentsWindowIfEmpty();
+      }
+    });
+  } catch {
+    /* tabs API unavailable in tests */
+  }
+  try {
+    // A capture moves a tab out to a window of its own (promoteToOwnWindow).
+    chrome.tabs.onDetached.addListener((_tabId, info) => {
+      if (info?.oldWindowId === agentWindowId) void closeAgentsWindowIfEmpty();
+    });
+  } catch {
+    /* tabs API unavailable in tests */
+  }
+}
+
 /** Test seam: drop in-memory window id to simulate an extension reload. */
 export function __resetAgentWindowForTest(): void {
   agentWindowId = null;
   setAgentWindowId(null);
+  agentWindowUsers = 0;
+  agentsWindowPending = null;
+  agentsWindowClosing = null;
 }
 
-// Eagerly re-adopt an existing minimized agents window on extension reload.
-void rememberedAgentWindow();
+/** Test seam: run the empty-window check the tab listeners run. */
+export function __closeAgentsWindowIfEmptyForTest(): Promise<void> {
+  return closeAgentsWindowIfEmpty();
+}
+
+watchAgentsWindowTabs();
+// Eagerly re-adopt an existing minimized agents window on extension reload,
+// and close it when it holds nothing but its placeholder.
+void rememberedAgentWindow()
+  .then((id) => (id === null ? undefined : closeAgentsWindowIfEmpty()))
+  .catch(() => undefined);
 
 async function openWindow(url: string, focused = false): Promise<AgentTab> {
   const win = await chrome.windows.create({ url, focused });
@@ -191,15 +282,21 @@ export async function openAgentTab(args: AgentTabOpenArgs): Promise<AgentTab> {
     return created;
   }
 
-  let windowId = await rememberedAgentWindow();
-  if (windowId === null) {
-    windowId = await openMinimizedAgentsWindow();
+  agentWindowUsers += 1;
+  let created = false;
+  try {
+    const windowId = await ensureAgentsWindow();
+    const tab = await chrome.tabs.create({ windowId, url, active: false });
+    if (typeof tab.id !== 'number') throw new Error('Chrome did not return the new tab.');
+    created = true;
+    registerAgentTab(tab.id);
+    void ensureDialogWatch(tab.id);
+    return { tabId: tab.id, windowId };
+  } finally {
+    agentWindowUsers -= 1;
+    // A failed open may leave a fresh window with only its placeholder.
+    if (!created && agentWindowUsers === 0) void closeAgentsWindowIfEmpty();
   }
-  const tab = await chrome.tabs.create({ windowId, url, active: false });
-  if (typeof tab.id !== 'number') throw new Error('Chrome did not return the new tab.');
-  registerAgentTab(tab.id);
-  void ensureDialogWatch(tab.id);
-  return { tabId: tab.id, windowId };
 }
 
 /**
@@ -245,8 +342,8 @@ export interface AgentTabInfo {
   pinned?: boolean;
   /** Present when tab hygiene must never close this tab. */
   keep?: TabKeepReason;
-  /** Present when a beforeunload prompt was suppressed or auto-accepted on unload. */
-  dialog?: 'beforeunload accepted';
+  /** The navigation went through over a beforeunload prompt (unsaved input dropped). */
+  beforeunload_accepted?: true;
 }
 
 const MAX_TAB_WAIT_MS = 120_000;
@@ -489,11 +586,18 @@ export async function navigateAgentTab(args: {
   clearBeforeUnloadAccepted(tabId);
   await ensureDialogWatch(tabId);
   await prepareAgentTabForUnload(tabId);
-  const info = await waitTabComplete(tabId, waitMs(args?.timeout_ms, 60_000), () =>
-    chrome.tabs.update(tabId, { url }),
-  );
+  let info: AgentTabInfo;
+  try {
+    info = await waitTabComplete(tabId, waitMs(args?.timeout_ms, 60_000), () =>
+      chrome.tabs.update(tabId, { url }),
+    );
+  } catch (error) {
+    // The navigation did not start: nothing was dropped.
+    clearBeforeUnloadAccepted(tabId);
+    throw error;
+  }
   const accepted = consumeBeforeUnloadAccepted(tabId);
-  return accepted ? { ...info, dialog: 'beforeunload accepted' } : info;
+  return accepted ? { ...info, beforeunload_accepted: true } : info;
 }
 
 const PASTE_POLL_MS = 50;
@@ -733,7 +837,7 @@ export async function closeAgentTab(
   closed: boolean;
   gone: boolean;
   skipped?: 'active_focused' | 'kept' | 'held';
-  dialog?: 'beforeunload accepted';
+  beforeunload_accepted?: true;
 }> {
   if (typeof tabId !== 'number') throw new Error('tabId must be a number.');
   if (isHeldTab(tabId)) {
@@ -746,6 +850,8 @@ export async function closeAgentTab(
     const tab = await getTabOrNull(tabId);
     if (!tab) return { closed: false, gone: true };
     if (options.skipIfKept === true && (await keepReason(tab))) {
+      // The lease ends with the tab open: from now on it is the person's.
+      await handTabToPerson(tabId);
       return { closed: false, gone: false, skipped: 'kept' };
     }
     if (options.skipIfFocused === true && tab.active && (await isWindowFocused(tab.windowId))) {
@@ -753,8 +859,12 @@ export async function closeAgentTab(
     }
   }
   clearBeforeUnloadAccepted(tabId);
-  await ensureDialogWatch(tabId);
-  await prepareAgentTabForUnload(tabId);
+  // Only an agent's own tab gets the watch and the guard: an adopted tab of the
+  // person's keeps its prompt and never sees the debugger infobar.
+  if (await isAgentOwnedTab(tabId)) {
+    await ensureDialogWatch(tabId);
+    await prepareAgentTabForUnload(tabId);
+  }
   let closed: boolean;
   try {
     await chrome.tabs.remove(tabId);
@@ -769,8 +879,35 @@ export async function closeAgentTab(
   return {
     closed,
     gone,
-    ...(beforeUnloadAccepted ? { dialog: 'beforeunload accepted' as const } : {}),
+    ...(beforeUnloadAccepted && closed && gone ? { beforeunload_accepted: true as const } : {}),
   };
+}
+
+/** Unregister the tab and give the page its own beforeunload prompts back. */
+async function handTabToPerson(tabId: number): Promise<number> {
+  releaseAgentTabOwnership(tabId);
+  return disarmBeforeUnloadGuard(tabId, { releaseWatch: true });
+}
+
+/**
+ * The bridge ended an agent's hold on a tab that stays open (chrome_release_tab
+ * with keep_tab, an adopted lease ending, a lease the sweep forgets): the tab
+ * is the person's from now on. It is unregistered, kept out of the agents
+ * window rule, its new-document guard script is removed and the guard in the
+ * live page is disarmed in every frame, so the person's next close or
+ * navigation prompts as usual. Idempotent.
+ */
+export async function releaseAgentTab(args: {
+  tabId?: unknown;
+}): Promise<{ released: boolean; gone: boolean; disarmed_frames: number }> {
+  const tabId = args?.tabId;
+  if (typeof tabId !== 'number') throw new Error('tabId must be a number.');
+  if ((await getTabOrNull(tabId)) === null) {
+    unregisterAgentTab(tabId);
+    return { released: false, gone: true, disarmed_frames: 0 };
+  }
+  const disarmed = await handTabToPerson(tabId);
+  return { released: true, gone: false, disarmed_frames: disarmed };
 }
 
 // ---------------------------------------------------------------------------

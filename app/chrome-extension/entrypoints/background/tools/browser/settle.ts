@@ -461,7 +461,11 @@ async function finishReport(
     if (quiet === 'blocked') await probeDialog(tabId);
   }
   const tab = await getTabSafe(tabId);
-  const beforeUnloadAccepted = consumeBeforeUnloadAccepted(tabId);
+  const pendingUrl = pendingNavigationUrl(tab, state.pendingUrl);
+  // Reported only when the page was actually left: a prompt that was probed
+  // but stayed (no navigation) dropped nothing.
+  const beforeUnloadAccepted =
+    consumeBeforeUnloadAccepted(tabId) && (state.navigated || Boolean(pendingUrl));
   const report: PageReport = {
     url: tab?.url ?? '',
     title: tab?.title ?? '',
@@ -470,7 +474,6 @@ async function finishReport(
     ...(beforeUnloadAccepted ? { beforeunload_accepted: true } : {}),
     settled_ms: Date.now() - started,
   };
-  const pendingUrl = pendingNavigationUrl(tab, state.pendingUrl);
   if (pendingUrl) report.pending_url = pendingUrl;
   if (tab && tab.status === 'loading') report.loading = true;
   if (timedOut) report.timed_out = true;
@@ -530,6 +533,7 @@ export async function runWithSettle<T>(
     result = outcome.value;
   } catch (error) {
     watch.stop();
+    clearBeforeUnloadAccepted(tabId);
     if (focusEmulated) await disableFocusEmulation(tabId);
     throw error;
   }
@@ -585,7 +589,7 @@ export function formatPageReport(page: PageReport | null): string {
     );
   }
   if (page.beforeunload_accepted) {
-    parts.push('dialog: beforeunload accepted');
+    parts.push('beforeunload prompt accepted (unsaved input on the old page was dropped)');
   }
   if (page.new_tabs?.length) {
     const idleMinutes = getCachedTabIdleCloseMinutes();

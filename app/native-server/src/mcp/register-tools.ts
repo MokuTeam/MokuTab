@@ -88,6 +88,7 @@ import type { AgentIdentity } from './agent-identity';
 import {
   getProfileIdleMinutes,
   markSessionClosed,
+  releaseTabToPerson,
   safeAutoCloseTab,
   scheduleBridgeSweep,
   sweepBridgeTabs,
@@ -770,6 +771,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
     closeTrackedTab: (profile, tabId, lastUsed) =>
       safeAutoCloseTab(profile, tabId, { kind: 'tracked', lastUsed }),
     rescan: () => scheduleBridgeSweep(),
+    releaseTab: (profile, tabId) => releaseTabToPerson(profile, tabId),
   });
 
   /**
@@ -984,6 +986,9 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
     scheduleBridgeSweep();
     // An adopted tab stays open unless the caller explicitly asks to close it.
     const keep = lease.adopted ? args.keep_tab !== false : args.keep_tab === true;
+    // A kept tab is the person's from now on: the extension disarms its
+    // beforeunload guard before this call answers (an older one just declines).
+    if (keep) await releaseTabToPerson(lease.profile, lease.tabId);
     const closeError = keep ? null : await closeLeaseTab(lease);
     return leaseResult({
       released: lease.lease,

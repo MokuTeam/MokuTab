@@ -8,8 +8,29 @@ export const HELD_BY_PERSON_MESSAGE = 'a person has control of this tab; retry l
  * messages from the bridge and by the heldTabs array attached to CALL_TOOL.
  */
 const heldTabs = new Set<number>();
+const holdStartListeners: Array<(tabId: number) => void> = [];
+
+/**
+ * Called (synchronously) each time a tab that was not held becomes held, from
+ * either path: a viewer hold or the heldTabs list on a tool call. The tab
+ * stops being agent-owned for as long as the hold lasts.
+ */
+export function onHoldStart(listener: (tabId: number) => void): void {
+  holdStartListeners.push(listener);
+}
+
+function notifyHoldStart(tabId: number): void {
+  for (const listener of holdStartListeners) {
+    try {
+      listener(tabId);
+    } catch {
+      /* a listener must not break the hold */
+    }
+  }
+}
 
 export function setHeldTabs(tabIds: unknown): void {
+  const before = new Set(heldTabs);
   heldTabs.clear();
   if (!Array.isArray(tabIds)) return;
   for (const id of tabIds) {
@@ -17,12 +38,20 @@ export function setHeldTabs(tabIds: unknown): void {
       heldTabs.add(id);
     }
   }
+  for (const id of heldTabs) {
+    if (!before.has(id)) notifyHoldStart(id);
+  }
 }
 
 export function markTabHeld(tabId: number, held: boolean): void {
   if (typeof tabId !== 'number' || !Number.isInteger(tabId) || tabId < 0) return;
-  if (held) heldTabs.add(tabId);
-  else heldTabs.delete(tabId);
+  if (held) {
+    if (heldTabs.has(tabId)) return;
+    heldTabs.add(tabId);
+    notifyHoldStart(tabId);
+  } else {
+    heldTabs.delete(tabId);
+  }
 }
 
 export function clearHeldTabs(): void {

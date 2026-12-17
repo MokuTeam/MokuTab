@@ -2,10 +2,23 @@ import { defineConfig } from 'wxt';
 import tailwindcss from '@tailwindcss/vite';
 import { viteStaticCopy } from 'vite-plugin-static-copy';
 import { config } from 'dotenv';
+import { readFileSync } from 'fs';
 import { resolve } from 'path';
+
+// Read before the .env files load: a manifest version override comes from the
+// real environment only, never from a stray line in .env or .env.local.
+const ENV_EXTENSION_VERSION = process.env.CHROME_EXTENSION_VERSION?.trim() || undefined;
+const TEST_BUILD = process.env.MOKUTAB_TEST_BUILD === '1';
 
 config({ path: resolve(process.cwd(), '.env') });
 config({ path: resolve(process.cwd(), '.env.local') });
+
+if (!ENV_EXTENSION_VERSION && process.env.CHROME_EXTENSION_VERSION) {
+  console.warn(
+    'CHROME_EXTENSION_VERSION in .env or .env.local is ignored: pass it in the environment ' +
+      'of a test build, together with MOKUTAB_TEST_BUILD=1.',
+  );
+}
 
 // Public RSA key (NOT a secret — Chrome publishes the `key` field in every installed
 // manifest). Pinning it makes the unpacked-extension ID deterministic across machines,
@@ -15,10 +28,35 @@ config({ path: resolve(process.cwd(), '.env.local') });
 const DEFAULT_EXTENSION_KEY =
   'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA6GcfzFpYKGf9KZNpdXCWXSK3JpsXE5kBnT0tGRrkXYYclQA3iIHbQtu6e7L8Hh8uDelB6+T64IIKU4lxMsruChCTshgdS51F6OT3+KNDGijeliZifV5nV6JR0h2X9qyMlvC+N727FziYjqbEIn+8o9skR8wP/1qsZbknB6nz2nZxhMtyqMOmI+fFw9dIsTcxEpz/0U15oMAeV8MpKgUHELij/obv90kC80E+5o1W+SMqzno5Aa5msBdq/57mQoTwmVyQ/fiRTHltAfC/NtN7uWtIz1HD8Ra52sjJN2JR19eAyZPg7bnfi1SfifnpVNylgTT53D0ANtcxpJlsjqyIYwIDAQAB';
 const CHROME_EXTENSION_KEY = process.env.CHROME_EXTENSION_KEY ?? DEFAULT_EXTENSION_KEY;
-// Optional 1-4 part Chrome manifest version override (e.g. 2.12.0.1 for local
-// staged/test builds so Chrome never reuses a cached MV3 service worker across
-// an install or rollback to 2.12.0).
-const CHROME_EXTENSION_VERSION = process.env.CHROME_EXTENSION_VERSION?.trim() || undefined;
+/**
+ * Optional 1-4 part Chrome manifest version for local test builds (e.g.
+ * 2.12.0.1, so Chrome never reuses a cached MV3 service worker across an
+ * install or rollback to 2.12.0). It must come from the real environment
+ * together with MOKUTAB_TEST_BUILD=1: a build where it differs from
+ * package.json without the flag fails, so a release can never ship a version
+ * someone left in their shell.
+ */
+function manifestVersionOverride(): string | undefined {
+  const value = ENV_EXTENSION_VERSION;
+  if (!value) return undefined;
+  const packageVersion: string = JSON.parse(
+    readFileSync(resolve(process.cwd(), 'package.json'), 'utf8'),
+  ).version;
+  if (value === packageVersion) return undefined;
+  if (!TEST_BUILD) {
+    throw new Error(
+      `CHROME_EXTENSION_VERSION=${value} differs from package.json (${packageVersion}). ` +
+        'It is for test builds only: set MOKUTAB_TEST_BUILD=1 as well, or unset it.',
+    );
+  }
+  if (!/^\d{1,5}(\.\d{1,5}){0,3}$/.test(value)) {
+    throw new Error(
+      `CHROME_EXTENSION_VERSION=${value} is not a Chrome manifest version (1 to 4 numbers).`,
+    );
+  }
+  return value;
+}
+const CHROME_EXTENSION_VERSION = manifestVersionOverride();
 // Detect dev mode early for manifest-level switches
 const IS_DEV = process.env.NODE_ENV !== 'production' && process.env.MODE !== 'production';
 

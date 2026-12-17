@@ -22,6 +22,10 @@ export enum NativeMessageType {
   // Bridge -> extension: tabs for chrome_lease_tab / chrome_release_tab
   AGENT_TAB_OPEN = 'agent_tab_open',
   AGENT_TAB_CLOSE = 'agent_tab_close',
+  // The lease ended with the tab left open: the tab is the person's again, so
+  // the extension unregisters it and disarms its beforeunload guard. An older
+  // extension answers "unknown request type", which the bridge ignores.
+  AGENT_TAB_RELEASE = 'agent_tab_release',
   // Bridge -> extension: put tabs into a named Chrome tab group (chrome_session_tabs)
   AGENT_TAB_GROUP = 'agent_tab_group',
   // Extension -> bridge: per-profile idle tab auto-close setting (minutes, or
