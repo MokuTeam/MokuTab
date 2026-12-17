@@ -1,7 +1,10 @@
-import { afterEach, describe, expect, jest, test } from '@jest/globals';
+import { afterEach, beforeEach, describe, expect, jest, test } from '@jest/globals';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import { createToolRouter } from '../../mcp/register-tools';
 import { profileRegistry } from '../../server/profile-registry';
-import { isContextChangingTool, parseSwitchResult } from './switch-environment';
+import { isContextChangingTool, parseSwitchResult, readSwitchDenyList } from './switch-environment';
 
 /** A workato_session_context response, as the extension returns it. */
 const sessionContextReply = (tabId: number) => ({
@@ -137,6 +140,228 @@ describe('workato_switch_environment routing', () => {
 
     const listed = await router.handleToolCall('chrome_list_profiles', {});
     expect(JSON.parse((listed.content?.[0] as any).text).session_context).toMatchObject({
+      environment: 'Development',
+    });
+  });
+});
+
+describe('workato_switch_deny', () => {
+  const prevDataDir = process.env.MOKUTAB_DATA_DIR;
+  let tmpDir: string;
+
+  const writeConfig = (doc: unknown) => {
+    fs.writeFileSync(
+      path.join(tmpDir, 'config.json'),
+      typeof doc === 'string' ? doc : JSON.stringify(doc),
+    );
+  };
+
+  const mockProfiles = (profiles: string[], active = profiles[0]) => {
+    jest.spyOn(profileRegistry, 'getConnectedProfiles').mockReturnValue(profiles);
+    jest.spyOn(profileRegistry, 'getActiveProfile').mockReturnValue(active);
+    return jest
+      .spyOn(profileRegistry, 'sendRequest')
+      .mockImplementation(async (_profile: any, payload: any) => {
+        if (payload?.name === 'workato_session_context') {
+          return sessionContextReply(payload.args.tabId) as any;
+        }
+        return switchReply('Production', 8070980) as any;
+      });
+  };
+
+  const switchRouter = () => createToolRouter({ switch: { isEnabled: () => true } });
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mokutab-switchdeny-'));
+    process.env.MOKUTAB_DATA_DIR = tmpDir;
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    if (prevDataDir === undefined) delete process.env.MOKUTAB_DATA_DIR;
+    else process.env.MOKUTAB_DATA_DIR = prevDataDir;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  test('refuses numeric workspace and environment ids in the profile deny list before sending', async () => {
+    writeConfig({ workato_switch_deny: { work: [1234567, '1234568'] } });
+    const sendRequest = mockProfiles(['work', 'other'], 'work');
+    const router = switchRouter();
+
+    for (const args of [
+      { workspace: 1234567, environment: 'prod' },
+      { workspace: '1234567', environment: 'prod' },
+      { environment: 1234568 },
+      { environment: '1234568' },
+    ]) {
+      const res = await router.handleToolCall('workato_switch_environment', args);
+      expect(res.isError).toBe(true);
+      const parsed = JSON.parse((res.content[0] as any).text);
+      expect(parsed.error.code).toBe('SwitchDenied');
+      expect(parsed.error.message).toContain('profile "work"');
+    }
+    expect(sendRequest).not.toHaveBeenCalled();
+  });
+
+  test('passes _switch_deny for non-numeric targets in that profile only and leaves other profiles untouched', async () => {
+    writeConfig({ workato_switch_deny: { work: [1234567, 1234568] } });
+    const sendRequest = mockProfiles(['work', 'other'], 'work');
+    const router = switchRouter();
+
+    await router.handleToolCall('workato_switch_environment', {
+      workspace: 'Blocked Corp',
+      environment: 'prod',
+      _switch_deny: { profile: 'spoofed', ids: [999] },
+    });
+    expect((sendRequest.mock.calls[0][1] as any).args).toEqual({
+      workspace: 'Blocked Corp',
+      environment: 'prod',
+      _switch_deny: { profile: 'work', ids: [1234567, 1234568] },
+    });
+
+    sendRequest.mockClear();
+    await router.handleToolCall('workato_switch_environment', {
+      profile: 'other',
+      workspace: 1234567,
+      environment: 'prod',
+      _switch_deny: { profile: 'spoofed', ids: [999] },
+    });
+    expect((sendRequest.mock.calls[0][1] as any).args).toEqual({
+      workspace: 1234567,
+      environment: 'prod',
+    });
+  });
+
+  test('missing config or missing key means no deny, and fresh reads pick up edits', async () => {
+    const sendRequest = mockProfiles(['work'], 'work');
+    const router = switchRouter();
+
+    await router.handleToolCall('workato_switch_environment', {
+      workspace: 1234567,
+      environment: 'prod',
+    });
+    expect((sendRequest.mock.calls[0][1] as any).args._switch_deny).toBeUndefined();
+
+    writeConfig({ modules: { workato: true } });
+    sendRequest.mockClear();
+    await router.handleToolCall('workato_switch_environment', {
+      workspace: 1234567,
+      environment: 'prod',
+    });
+    expect(sendRequest).toHaveBeenCalledTimes(1);
+
+    writeConfig({ workato_switch_deny: { work: [1234567] } });
+    sendRequest.mockClear();
+    const refused = await router.handleToolCall('workato_switch_environment', {
+      workspace: 1234567,
+      environment: 'prod',
+    });
+    expect(refused.isError).toBe(true);
+    expect(sendRequest).not.toHaveBeenCalled();
+  });
+
+  test('malformed workato_switch_deny means no deny and logs once per issue', async () => {
+    const sendRequest = mockProfiles(['work'], 'work');
+    const router = switchRouter();
+    const logs: string[] = [];
+    const file = path.join(tmpDir, 'config.json');
+
+    writeConfig('{bad json');
+    expect(readSwitchDenyList('work', file, (m) => logs.push(m))).toEqual([]);
+    expect(readSwitchDenyList('work', file, (m) => logs.push(m))).toEqual([]);
+    expect(logs).toHaveLength(1);
+
+    writeConfig({ workato_switch_deny: ['not-an-object'] });
+    const res = await router.handleToolCall('workato_switch_environment', {
+      workspace: 1234567,
+      environment: 'prod',
+    });
+    expect(res.isError).not.toBe(true);
+    expect(sendRequest).toHaveBeenCalledTimes(1);
+
+    logs.length = 0;
+    writeConfig({ workato_switch_deny: { work: 'not-an-array' } });
+    expect(readSwitchDenyList('work', file, (m) => logs.push(m))).toEqual([]);
+    expect(readSwitchDenyList('work', file, (m) => logs.push(m))).toEqual([]);
+    expect(logs).toHaveLength(1);
+  });
+
+  test('keeps the last good deny list when config.json becomes unreadable or invalid JSON', async () => {
+    const file = path.join(tmpDir, 'config.json');
+    const sendRequest = mockProfiles(['work'], 'work');
+    const router = switchRouter();
+
+    writeConfig({ workato_switch_deny: { work: [1234567] } });
+    const first = await router.handleToolCall('workato_switch_environment', { workspace: 1234567 });
+    expect(first.isError).toBe(true);
+
+    writeConfig('{bad json');
+    const afterBadJson = await router.handleToolCall('workato_switch_environment', {
+      workspace: 1234567,
+    });
+    expect(afterBadJson.isError).toBe(true);
+    expect(JSON.parse((afterBadJson.content[0] as any).text).error.code).toBe('SwitchDenied');
+    expect(sendRequest).not.toHaveBeenCalled();
+
+    fs.chmodSync(file, 0o000);
+    try {
+      const afterUnreadable = await router.handleToolCall('workato_switch_environment', {
+        workspace: 1234567,
+      });
+      expect(afterUnreadable.isError).toBe(true);
+      expect(JSON.parse((afterUnreadable.content[0] as any).text).error.code).toBe('SwitchDenied');
+      expect(sendRequest).not.toHaveBeenCalled();
+    } finally {
+      fs.chmodSync(file, 0o644);
+    }
+
+    writeConfig({ modules: { workato: true } });
+    const cleared = await router.handleToolCall('workato_switch_environment', {
+      workspace: 1234567,
+      environment: 'prod',
+    });
+    expect(cleared.isError).not.toBe(true);
+    expect(sendRequest).toHaveBeenCalledTimes(1);
+  });
+
+  test('an extension SwitchDenied refusal folds cleanly and leaves the session pin untouched', async () => {
+    writeConfig({ workato_switch_deny: { work: [1234567] } });
+    jest.spyOn(profileRegistry, 'getConnectedProfiles').mockReturnValue(['work']);
+    jest.spyOn(profileRegistry, 'getActiveProfile').mockReturnValue('work');
+    jest.spyOn(profileRegistry, 'sendRequest').mockImplementation(async (_p: any, payload: any) => {
+      if (payload?.name === 'workato_session_context') {
+        return sessionContextReply(payload.args.tabId) as any;
+      }
+      const deny = payload?.args?._switch_deny;
+      if (deny?.profile === 'work' && Array.isArray(deny.ids) && deny.ids.includes(1234567)) {
+        return {
+          status: 'success',
+          data: {
+            content: [
+              {
+                type: 'text',
+                text: 'SwitchDenied: Switching profile "work" to workspace Blocked Corp (1234567) is blocked by workato_switch_deny in the bridge config.json.',
+              },
+            ],
+            isError: true,
+          },
+        } as any;
+      }
+      return switchReply('Production', 8070980) as any;
+    });
+    const router = switchRouter();
+    await router.handleToolCall('chrome_switch_profile', { profile: 'work', tabId: 42 });
+
+    const refused = await router.handleToolCall('workato_switch_environment', {
+      workspace: 'Blocked Corp',
+      environment: 'dev',
+    });
+    expect(refused.isError).toBe(true);
+    expect(JSON.parse((refused.content[0] as any).text).error.code).toBe('SwitchDenied');
+
+    const listed = await router.handleToolCall('chrome_list_profiles', {});
+    expect(JSON.parse((listed.content?.[0] as any).text).session_context).toMatchObject({
+      workspace_id: 8070978,
       environment: 'Development',
     });
   });

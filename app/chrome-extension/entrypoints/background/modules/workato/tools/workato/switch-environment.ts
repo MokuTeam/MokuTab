@@ -200,6 +200,21 @@ interface SwitchArgs {
   workspace?: string | number;
   return_to?: string;
   tabId?: number;
+  _switch_deny?: { profile?: string; ids?: number[] };
+}
+
+function switchDenied(
+  deny: SwitchArgs['_switch_deny'],
+  kind: 'workspace' | 'environment',
+  target: { id: number; name: string },
+  navigated = false,
+): ToolResult {
+  const who = deny?.profile ? `profile "${deny.profile}"` : 'this profile';
+  const label = target.name ? `${target.name} (${target.id})` : String(target.id);
+  const moved = navigated ? ' The workspace switch already happened.' : '';
+  return createErrorResponse(
+    `SwitchDenied: Switching ${who} to ${kind} ${label} is blocked by workato_switch_deny in the bridge config.json.${moved}`,
+  );
 }
 
 class WorkatoSwitchEnvironmentTool extends BaseBrowserToolExecutor {
@@ -214,19 +229,31 @@ class WorkatoSwitchEnvironmentTool extends BaseBrowserToolExecutor {
       if (!hasEnv && !hasWs) {
         return createErrorResponse('Pass [environment], [workspace], or both.');
       }
-      if (
-        args.return_to !== undefined &&
-        (typeof args.return_to !== 'string' || !args.return_to.startsWith('/'))
-      ) {
-        return createErrorResponse(
-          'Param [return_to] must be an app path starting with "/", e.g. "/recipes/123".',
-        );
+      if (args.return_to !== undefined) {
+        if (typeof args.return_to !== 'string' || !args.return_to.startsWith('/')) {
+          return createErrorResponse(
+            'Param [return_to] must be an app path starting with "/", e.g. "/recipes/123".',
+          );
+        }
+        let returnPath = args.return_to;
+        try {
+          returnPath = new URL(args.return_to, 'https://app.workato.com').pathname;
+        } catch {}
+        if (
+          /^\/+users\/+switch_/i.test(args.return_to) ||
+          /^\/+users\/+switch_/i.test(returnPath)
+        ) {
+          return createErrorResponse(
+            'Param [return_to] cannot target /users/switch_* endpoints; use [workspace] or [environment] instead.',
+          );
+        }
       }
 
       const tab = await findWorkatoTab(args.tabId);
       const tabInfo = await chrome.tabs.get(tab.tabId);
       const baseUrl = tabInfo.url ?? tab.origin;
       const before = await readAuthUser(tab.tabId);
+      const deniedIds = new Set(Array.isArray(args._switch_deny?.ids) ? args._switch_deny.ids : []);
       let current = before;
       let landedUrl = baseUrl;
       let navigated = false;
@@ -238,6 +265,9 @@ class WorkatoSwitchEnvironmentTool extends BaseBrowserToolExecutor {
         }
         const target = resolveWorkspace(args.workspace, candidates);
         if (!target.ok) return createErrorResponse(target.error);
+        if (deniedIds.has(target.value.id)) {
+          return switchDenied(args._switch_deny, 'workspace', target.value);
+        }
         if (target.value.id !== current.workspace?.id) {
           const url = sameOrigin(
             baseUrl,
@@ -266,6 +296,9 @@ class WorkatoSwitchEnvironmentTool extends BaseBrowserToolExecutor {
               (current.workspace ? ` (workspace ${current.workspace.name})` : '') +
               (navigated ? '. The workspace switch already happened.' : ''),
           );
+        }
+        if (deniedIds.has(target.value.id)) {
+          return switchDenied(args._switch_deny, 'environment', target.value, navigated);
         }
         if (target.value.id !== current.environment?.id) {
           const returnTo = args.return_to ? `&return_to=${encodeURIComponent(args.return_to)}` : '';
