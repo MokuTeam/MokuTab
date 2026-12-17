@@ -515,6 +515,29 @@ describe('dialog-tracker beforeunload handling (agent tabs vs owner tabs)', () =
     handleTabRemoved(tabId);
   });
 
+  it('NavigateTool back or forward on a taken tab is refused before it raises the tab', async () => {
+    const tabId = 498;
+    registerAgentTab(tabId);
+    guardedTabMocks('guard-25', 100);
+    await handAgentTabToPersonForNow(tabId);
+    const savedWindows = chromeAny.windows;
+    chromeAny.windows = { ...savedWindows, update: vi.fn(async () => undefined) };
+    chromeAny.tabs.update = vi.fn(async () => undefined);
+    chromeAny.tabs.goBack = vi.fn(async () => undefined);
+    onTestFinished(() => {
+      chromeAny.windows = savedWindows;
+    });
+    for (const url of ['back', 'forward']) {
+      const res = await navigateTool.execute({ tabId, url, background: false });
+      expect(res.isError).toBe(true);
+      expect(JSON.parse((res.content[0] as any).text).error.code).toBe('taken_by_person');
+    }
+    expect(chromeAny.tabs.update).not.toHaveBeenCalled();
+    expect(chromeAny.windows.update).not.toHaveBeenCalled();
+    expect(chromeAny.tabs.goBack).not.toHaveBeenCalled();
+    handleTabRemoved(tabId);
+  });
+
   it('tab hygiene never closes a tab a person took: it becomes theirs', async () => {
     const tabId = 489;
     registerAgentTab(tabId);
@@ -1165,6 +1188,22 @@ describe('end-to-end navigation and close reporting without focusing agents wind
     expect(page?.navigated).toBe(false);
     expect(page?.beforeunload_accepted).toBeUndefined();
     expect(consumeBeforeUnloadAccepted(tabId)).toBe(false);
+  });
+
+  it('with a bridge that hands no tabs back, the page keeps its own beforeunload handler', async () => {
+    const tabId = 704;
+    registerAgentTab(tabId);
+    const handler = () => 'Leave?';
+    window.onbeforeunload = handler;
+    chromeAny.scripting = { executeScript: runInPage() };
+    setBridgeHandsTabsBack(false);
+    try {
+      expect(await prepareAgentTabForUnload(tabId)).toBe(false);
+      expect(window.onbeforeunload).toBe(handler);
+      expect(chromeAny.scripting.executeScript).not.toHaveBeenCalled();
+    } finally {
+      window.onbeforeunload = null;
+    }
   });
 
   it('prepareAgentTabForUnload is a no-op for owner tabs', async () => {

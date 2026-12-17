@@ -292,6 +292,8 @@ class NavigateTool extends BaseBrowserToolExecutor {
         if (!targetTab.id) {
           return createErrorResponse('No target tab found for history navigation');
         }
+        // Refused before any focus: a tab a person took is not raised for them.
+        if (await isTakenByPerson(targetTab.id)) return takenByPersonToolResult();
 
         // Respect background flag for focus behavior
         await this.ensureFocus(targetTab, {

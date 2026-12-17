@@ -855,6 +855,9 @@ try {
  * records whether unsaved input would have triggered a prompt. Never throws.
  */
 export async function prepareAgentTabForUnload(tabId: number): Promise<boolean> {
+  // A bridge that hands no tabs back may leave this tab to a person: its page
+  // keeps its own handlers.
+  if (!bridgeHandsTabsBack) return false;
   if (!(await isAgentOwnedTab(tabId))) return false;
   await takenTabsLoaded;
   // A tab a person took keeps its prompts: a navigate there is refused and a
