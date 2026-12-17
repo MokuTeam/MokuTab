@@ -17,6 +17,7 @@
  */
 
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
+import { isAgentOwnedTab, isAgentOwnedTabSync } from '../../agent-tab-registry';
 
 export interface TrackedDialog {
   type: string;
@@ -26,12 +27,190 @@ export interface TrackedDialog {
   at: number;
 }
 
+/**
+ * Injected into agent-owned tabs via Page.addScriptToEvaluateOnNewDocument so
+ * beforeunload never triggers Chrome's native "Leave site?" prompt or surfaces
+ * a minimized agents window.
+ *
+ * Page beforeunload handlers are still probed with a synthetic event via
+ * __mokutabCheckAndClearBeforeUnload (called before explicit navigate/close) so
+ * we can tell the agent when unsaved input (e.g. a dirty Slack composer) was
+ * dropped, without enabling the CDP Runtime domain on watched tabs.
+ */
+export const BEFOREUNLOAD_GUARD_SCRIPT = `(() => {
+  const FLAG = '__mokutabBeforeUnloadGuard';
+  const CHECK_FN = '__mokutabCheckAndClearBeforeUnload';
+  if (window[FLAG]) return;
+  try {
+    Object.defineProperty(window, FLAG, { value: true, configurable: true });
+  } catch {
+    window[FLAG] = true;
+  }
+
+  const listeners = [];
+  const origAdd = window.addEventListener.bind(window);
+  const origRemove = window.removeEventListener.bind(window);
+
+  function normalizeCapture(options) {
+    if (typeof options === 'boolean') return options;
+    return Boolean(options && options.capture);
+  }
+
+  function runProbe() {
+    let wouldPrompt = false;
+    let rvSet = false;
+    const probe = {
+      type: 'beforeunload',
+      cancelable: true,
+      defaultPrevented: false,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+      stopPropagation() {},
+      stopImmediatePropagation() {},
+      get returnValue() {
+        return rvSet ? '' : undefined;
+      },
+      set returnValue(v) {
+        if (v !== undefined && v !== null && v !== false) {
+          rvSet = true;
+        }
+      },
+    };
+
+    const onbu = window.onbeforeunload;
+    try {
+      window.onbeforeunload = null;
+    } catch {}
+    if (typeof onbu === 'function') {
+      try {
+        const ret = onbu.call(window, probe);
+        if (probe.defaultPrevented || rvSet || (ret !== undefined && ret !== null)) {
+          wouldPrompt = true;
+        }
+      } catch {}
+    }
+
+    const snapshot = listeners.slice();
+    for (let i = 0; i < snapshot.length; i++) {
+      const entry = snapshot[i];
+      if (entry.once) {
+        const idx = listeners.indexOf(entry);
+        if (idx !== -1) listeners.splice(idx, 1);
+      }
+      try {
+        if (typeof entry.listener === 'function') {
+          entry.listener.call(window, probe);
+        } else if (entry.listener && typeof entry.listener.handleEvent === 'function') {
+          entry.listener.handleEvent(probe);
+        }
+      } catch {}
+      if (probe.defaultPrevented || rvSet) {
+        wouldPrompt = true;
+      }
+    }
+
+    return wouldPrompt;
+  }
+
+  origAdd(
+    'beforeunload',
+    (event) => {
+      try {
+        event.stopImmediatePropagation();
+      } catch {}
+      runProbe();
+    },
+    true,
+  );
+
+  try {
+    Object.defineProperty(window, 'addEventListener', {
+      configurable: true,
+      writable: true,
+      value: function (type, listener, options) {
+        if (type === 'beforeunload' && listener) {
+          const capture = normalizeCapture(options);
+          const once = Boolean(options && typeof options === 'object' && options.once);
+          const exists = listeners.some(
+            (e) => e.listener === listener && e.capture === capture,
+          );
+          if (!exists) {
+            listeners.push({ listener, capture, once });
+          }
+          if (options && typeof options === 'object' && options.signal) {
+            const sig = options.signal;
+            const remove = () => {
+              const idx = listeners.findIndex(
+                (e) => e.listener === listener && e.capture === capture,
+              );
+              if (idx !== -1) listeners.splice(idx, 1);
+            };
+            if (sig.aborted) {
+              remove();
+            } else if (typeof sig.addEventListener === 'function') {
+              sig.addEventListener('abort', remove, { once: true });
+            }
+          }
+          return;
+        }
+        return origAdd(type, listener, options);
+      },
+    });
+    Object.defineProperty(window, 'removeEventListener', {
+      configurable: true,
+      writable: true,
+      value: function (type, listener, options) {
+        if (type === 'beforeunload' && listener) {
+          const capture = normalizeCapture(options);
+          const idx = listeners.findIndex(
+            (e) => e.listener === listener && e.capture === capture,
+          );
+          if (idx !== -1) listeners.splice(idx, 1);
+          return;
+        }
+        return origRemove(type, listener, options);
+      },
+    });
+  } catch {}
+
+  try {
+    Object.defineProperty(window, CHECK_FN, {
+      configurable: true,
+      value: function () {
+        const wouldPrompt = runProbe();
+        listeners.length = 0;
+        return wouldPrompt;
+      },
+    });
+  } catch {}
+})();`;
+
 const dialogs = new Map<number, TrackedDialog>();
+const beforeUnloadAccepted = new Map<number, number>();
+const beforeUnloadGuarded = new Set<number>();
 let listenersRegistered = false;
 
 const PING_TIMEOUT_MS = 400;
 const PROBE_EVENT_WAIT_MS = 400;
+const UNLOAD_PREP_TIMEOUT_MS = 500;
 const PROBE_OWNER = 'dialog-probe';
+
+export function recordBeforeUnloadAccepted(tabId: number): void {
+  beforeUnloadAccepted.set(tabId, Date.now());
+}
+
+export function clearBeforeUnloadAccepted(tabId: number): void {
+  beforeUnloadAccepted.delete(tabId);
+}
+
+/**
+ * Return true once if a beforeunload dialog on this agent tab was suppressed or
+ * auto-accepted since the last clear/consume.
+ */
+export function consumeBeforeUnloadAccepted(tabId: number): boolean {
+  return beforeUnloadAccepted.delete(tabId);
+}
 
 /** chrome.debugger.onEvent handler: CDP dialog events from any of our sessions. */
 export function handleDebuggerEvent(
@@ -42,15 +221,32 @@ export function handleDebuggerEvent(
   const tabId = source.tabId;
   if (typeof tabId !== 'number') return;
   if (method === 'Page.javascriptDialogOpening') {
+    const type = String(params?.type ?? 'alert');
+    const message = String(params?.message ?? '');
+    if (type === 'beforeunload' && isAgentOwnedTabSync(tabId)) {
+      recordBeforeUnloadAccepted(tabId);
+      cdpSessionManager
+        .sendCommand(tabId, 'Page.handleJavaScriptDialog', { accept: true })
+        .catch(() => undefined);
+      return;
+    }
     dialogs.set(tabId, {
-      type: String(params?.type ?? 'alert'),
-      message: String(params?.message ?? ''),
+      type,
+      message,
       confirmed: true,
       at: Date.now(),
     });
   } else if (method === 'Page.javascriptDialogClosed') {
     dialogs.delete(tabId);
   }
+}
+
+/** chrome.tabs.onRemoved handler: forget dialog state and cancel idle watch timer. */
+export function handleTabRemoved(tabId: number): void {
+  dialogs.delete(tabId);
+  beforeUnloadGuarded.delete(tabId);
+  cancelWatchTimer(tabId);
+  watching.delete(tabId);
 }
 
 function registerListeners(): void {
@@ -62,7 +258,7 @@ function registerListeners(): void {
     console.warn('[dialog-tracker] could not register debugger.onEvent listener:', e);
   }
   try {
-    chrome.tabs.onRemoved.addListener((tabId) => dialogs.delete(tabId));
+    chrome.tabs.onRemoved.addListener(handleTabRemoved);
   } catch {
     /* tabs API unavailable in tests */
   }
@@ -94,9 +290,16 @@ const WATCH_ENABLE_TIMEOUT_MS = 1500;
 const watchTimers = new Map<number, ReturnType<typeof setTimeout>>();
 const watching = new Set<number>();
 
-function scheduleWatchRelease(tabId: number): void {
+function cancelWatchTimer(tabId: number): void {
   const prev = watchTimers.get(tabId);
-  if (prev) clearTimeout(prev);
+  if (prev) {
+    clearTimeout(prev);
+    watchTimers.delete(tabId);
+  }
+}
+
+function scheduleWatchRelease(tabId: number): void {
+  cancelWatchTimer(tabId);
   watchTimers.set(
     tabId,
     setTimeout(() => {
@@ -108,6 +311,7 @@ function scheduleWatchRelease(tabId: number): void {
         return;
       }
       if (!watching.delete(tabId)) return;
+      beforeUnloadGuarded.delete(tabId);
       cdpSessionManager.detach(tabId, WATCH_OWNER).catch(() => undefined);
     }, WATCH_IDLE_MS),
   );
@@ -131,6 +335,24 @@ async function attachWatch(tabId: number): Promise<void> {
   await pending;
 }
 
+async function armBeforeUnloadGuardOnAttachedTab(tabId: number): Promise<void> {
+  if (beforeUnloadGuarded.has(tabId)) return;
+  beforeUnloadGuarded.add(tabId);
+  try {
+    await Promise.race([
+      cdpSessionManager.sendCommand(
+        tabId,
+        'Page.addScriptToEvaluateOnNewDocument',
+        { source: BEFOREUNLOAD_GUARD_SCRIPT },
+        { timeoutMs: WATCH_ENABLE_TIMEOUT_MS },
+      ),
+      delay(WATCH_ENABLE_TIMEOUT_MS),
+    ]);
+  } catch {
+    beforeUnloadGuarded.delete(tabId);
+  }
+}
+
 /** Arm the dialog watch on a tab (idempotent). Never throws. */
 export async function ensureDialogWatch(tabId: number): Promise<void> {
   try {
@@ -142,11 +364,96 @@ export async function ensureDialogWatch(tabId: number): Promise<void> {
         .catch(() => undefined),
       delay(WATCH_ENABLE_TIMEOUT_MS),
     ]);
+    if (await isAgentOwnedTab(tabId)) {
+      await armBeforeUnloadGuardOnAttachedTab(tabId);
+    }
   } catch {
     // Another debugger (DevTools) owns the tab: dialogs are still reported by
     // pingTab/probeDialog, just not answerable by us.
   }
   scheduleWatchRelease(tabId);
+}
+
+/**
+ * In-page helper (plain synchronous JS, no outer closures): probes and clears
+ * any beforeunload handler on the current document and returns true if one
+ * would have prompted the user.
+ */
+export function checkAndClearBeforeUnloadInPage(): boolean {
+  const win = window as unknown as Record<string, unknown>;
+  const checkFn = win.__mokutabCheckAndClearBeforeUnload;
+  if (typeof checkFn === 'function') {
+    try {
+      return Boolean((checkFn as () => unknown)());
+    } catch {
+      return false;
+    }
+  }
+  let wouldPrompt = false;
+  let rvSet = false;
+  const probe = {
+    type: 'beforeunload',
+    cancelable: true,
+    defaultPrevented: false,
+    preventDefault() {
+      this.defaultPrevented = true;
+    },
+    stopPropagation() {},
+    stopImmediatePropagation() {},
+    get returnValue() {
+      return rvSet ? '' : undefined;
+    },
+    set returnValue(v: unknown) {
+      if (v !== undefined && v !== null && v !== false) {
+        rvSet = true;
+      }
+    },
+  };
+  const onbu = window.onbeforeunload;
+  try {
+    window.onbeforeunload = null;
+  } catch {
+    /* ignore */
+  }
+  if (typeof onbu === 'function') {
+    try {
+      const ret = onbu.call(window, probe as unknown as BeforeUnloadEvent);
+      if (probe.defaultPrevented || rvSet || (ret !== undefined && ret !== null)) {
+        wouldPrompt = true;
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return wouldPrompt;
+}
+
+/**
+ * Prepare an agent-owned tab before an explicit navigation or close: probes and
+ * clears any beforeunload handlers in all frames (never touches owner tabs) and
+ * records whether unsaved input would have triggered a prompt. Never throws.
+ */
+export async function prepareAgentTabForUnload(tabId: number): Promise<boolean> {
+  if (!(await isAgentOwnedTab(tabId))) return false;
+  try {
+    const exec = chrome.scripting?.executeScript;
+    if (typeof exec !== 'function') return false;
+    const results = await Promise.race([
+      exec({
+        target: { tabId, allFrames: true },
+        world: 'MAIN',
+        func: checkAndClearBeforeUnloadInPage,
+      }).catch(() => []),
+      delay(UNLOAD_PREP_TIMEOUT_MS).then(() => []),
+    ]);
+    const prompted = Array.isArray(results) && results.some((r) => r?.result === true);
+    if (prompted) {
+      recordBeforeUnloadAccepted(tabId);
+    }
+    return prompted;
+  } catch {
+    return false;
+  }
 }
 
 /** True when this extension holds a Page-enabled session on the tab (so a dialog can be answered). */
@@ -156,10 +463,27 @@ export function isDialogWatched(tabId: number): boolean {
 
 try {
   chrome.debugger.onDetach.addListener((source) => {
-    if (typeof source.tabId === 'number') watching.delete(source.tabId);
+    if (typeof source.tabId === 'number') {
+      cancelWatchTimer(source.tabId);
+      watching.delete(source.tabId);
+      beforeUnloadGuarded.delete(source.tabId);
+    }
   });
 } catch {
   /* debugger API unavailable in tests */
+}
+
+/** Test seam. */
+export async function __resetBeforeUnloadStateForTest(): Promise<void> {
+  beforeUnloadAccepted.clear();
+  beforeUnloadGuarded.clear();
+  for (const timer of watchTimers.values()) clearTimeout(timer);
+  watchTimers.clear();
+  const ids = [...watching];
+  watching.clear();
+  for (const id of ids) {
+    await cdpSessionManager.detach(id, WATCH_OWNER).catch(() => undefined);
+  }
 }
 
 /** The dialog tracked for a tab, confirmed or suspected. */

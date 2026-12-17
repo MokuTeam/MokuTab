@@ -18,9 +18,23 @@ import {
 import { STORAGE_KEYS } from '@/common/constants';
 import { readTabKeepPatterns } from '@/common/tab-hygiene';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
+import {
+  AGENT_WINDOW_KEY,
+  AGENT_WINDOW_PLACEHOLDER_URL,
+  isMarkedAgentsWindow,
+  onBrowserStartupReset,
+  registerAgentTab,
+  setAgentWindowId,
+  unregisterAgentTab,
+} from './agent-tab-registry';
 import { heldByPersonErrorPayload, isHeldTab } from './held-tabs';
+import {
+  clearBeforeUnloadAccepted,
+  consumeBeforeUnloadAccepted,
+  ensureDialogWatch,
+  prepareAgentTabForUnload,
+} from './tools/browser/dialog-tracker';
 
-const AGENT_WINDOW_KEY = 'agentWindowId';
 const DEFAULT_URL = 'about:blank';
 
 export interface AgentTabOpenArgs {
@@ -35,40 +49,119 @@ export interface AgentTab {
   focused?: boolean;
 }
 
-// Survives a service-worker restart via storage.session; verified before use.
+// Survives extension reloads via chrome.storage.local (validated by marker tab);
+// cleared on browser startup (chrome.runtime.onStartup) so stale IDs are never trusted.
 let agentWindowId: number | null = null;
 
-async function rememberedAgentWindow(): Promise<number | null> {
-  let id = agentWindowId;
-  if (id === null) {
-    try {
-      const stored = await chrome.storage.session.get(AGENT_WINDOW_KEY);
-      const value = stored[AGENT_WINDOW_KEY];
-      id = typeof value === 'number' ? value : null;
-    } catch {
-      id = null;
-    }
-  }
-  if (id === null) return null;
+onBrowserStartupReset(() => {
+  agentWindowId = null;
+});
+
+async function clearStoredAgentWindow(): Promise<void> {
+  agentWindowId = null;
+  setAgentWindowId(null);
   try {
-    await chrome.windows.get(id);
-    agentWindowId = id;
-    return id;
+    await chrome.storage?.local?.remove?.(AGENT_WINDOW_KEY);
   } catch {
-    // The user closed it (or it closed with its last tab).
-    agentWindowId = null;
-    return null;
+    /* storage.local unavailable */
   }
+}
+
+async function findExistingMarkedAgentsWindow(): Promise<number | null> {
+  try {
+    const getAll = chrome.windows?.getAll;
+    if (typeof getAll !== 'function') return null;
+    const windows = await getAll({ populate: true, windowTypes: ['normal'] });
+    const found = windows.find((win) => isMarkedAgentsWindow(win));
+    if (found && typeof found.id === 'number') {
+      await rememberAgentWindow(found.id);
+      return found.id;
+    }
+  } catch {
+    /* windows.getAll unavailable */
+  }
+  return null;
+}
+
+async function rememberedAgentWindow(): Promise<number | null> {
+  if (agentWindowId !== null) {
+    try {
+      const win = await chrome.windows.get(agentWindowId);
+      if (!win?.type || win.type === 'normal') {
+        setAgentWindowId(agentWindowId);
+        return agentWindowId;
+      }
+    } catch {
+      // The user closed it (or it closed with its last tab).
+    }
+    await clearStoredAgentWindow();
+  }
+
+  let storedId: number | null = null;
+  try {
+    const stored = await chrome.storage?.local?.get?.(AGENT_WINDOW_KEY);
+    const value = stored?.[AGENT_WINDOW_KEY];
+    storedId = typeof value === 'number' ? value : null;
+  } catch {
+    storedId = null;
+  }
+
+  if (storedId !== null) {
+    try {
+      const win = await chrome.windows.get(storedId, { populate: true });
+      if (isMarkedAgentsWindow(win)) {
+        agentWindowId = storedId;
+        setAgentWindowId(storedId);
+        return storedId;
+      }
+    } catch {
+      // Gone or from a previous browser run.
+    }
+    await clearStoredAgentWindow();
+  }
+
+  return findExistingMarkedAgentsWindow();
 }
 
 async function rememberAgentWindow(id: number): Promise<void> {
   agentWindowId = id;
+  setAgentWindowId(id);
   try {
-    await chrome.storage.session.set({ [AGENT_WINDOW_KEY]: id });
+    await chrome.storage?.local?.set?.({ [AGENT_WINDOW_KEY]: id });
   } catch {
-    // Memory alone is enough until the next service-worker restart.
+    // Memory alone is enough until the next reload.
   }
 }
+
+async function openMinimizedAgentsWindow(): Promise<number> {
+  const win = await chrome.windows.create({
+    url: AGENT_WINDOW_PLACEHOLDER_URL,
+    state: 'minimized',
+  });
+  if (!win || typeof win.id !== 'number') {
+    throw new Error('Chrome did not return the new agents window.');
+  }
+  // On macOS, chrome.windows.create({ state: 'minimized' }) can return a normal
+  // window; explicitly minimize it if Chrome did not honour the initial state.
+  if (win.state !== 'minimized' && typeof chrome.windows?.update === 'function') {
+    await chrome.windows.update(win.id, { state: 'minimized' }).catch(() => undefined);
+  }
+  await rememberAgentWindow(win.id);
+  const placeholderTab = win.tabs?.[0];
+  if (typeof placeholderTab?.id === 'number') {
+    registerAgentTab(placeholderTab.id);
+  }
+  return win.id;
+}
+
+/** Test seam: drop in-memory window id to simulate an extension reload. */
+export function __resetAgentWindowForTest(): void {
+  agentWindowId = null;
+  setAgentWindowId(null);
+}
+
+// Eagerly re-adopt an existing minimized agents window on extension reload.
+void rememberedAgentWindow();
 
 async function openWindow(url: string, focused = false): Promise<AgentTab> {
   const win = await chrome.windows.create({ url, focused });
@@ -91,17 +184,22 @@ export async function openAgentTab(args: AgentTabOpenArgs): Promise<AgentTab> {
   if (focused && args?.own_window === false) {
     throw new Error('focused requires own_window (cannot focus a shared agents window).');
   }
-  if (args?.own_window === true || focused) return openWindow(url, focused);
-
-  const windowId = await rememberedAgentWindow();
-  if (windowId !== null) {
-    const tab = await chrome.tabs.create({ windowId, url, active: false });
-    if (typeof tab.id !== 'number') throw new Error('Chrome did not return the new tab.');
-    return { tabId: tab.id, windowId };
+  if (args?.own_window === true || focused) {
+    const created = await openWindow(url, focused);
+    registerAgentTab(created.tabId);
+    void ensureDialogWatch(created.tabId);
+    return created;
   }
-  const created = await openWindow(url);
-  await rememberAgentWindow(created.windowId);
-  return created;
+
+  let windowId = await rememberedAgentWindow();
+  if (windowId === null) {
+    windowId = await openMinimizedAgentsWindow();
+  }
+  const tab = await chrome.tabs.create({ windowId, url, active: false });
+  if (typeof tab.id !== 'number') throw new Error('Chrome did not return the new tab.');
+  registerAgentTab(tab.id);
+  void ensureDialogWatch(tab.id);
+  return { tabId: tab.id, windowId };
 }
 
 /**
@@ -147,6 +245,8 @@ export interface AgentTabInfo {
   pinned?: boolean;
   /** Present when tab hygiene must never close this tab. */
   keep?: TabKeepReason;
+  /** Present when a beforeunload prompt was suppressed or auto-accepted on unload. */
+  dialog?: 'beforeunload accepted';
 }
 
 const MAX_TAB_WAIT_MS = 120_000;
@@ -386,9 +486,14 @@ export async function navigateAgentTab(args: {
     await chrome.tabs.update(tabId, { url });
     return describeTab(tabId, await getTabOrNull(tabId));
   }
-  return waitTabComplete(tabId, waitMs(args?.timeout_ms, 60_000), () =>
+  clearBeforeUnloadAccepted(tabId);
+  await ensureDialogWatch(tabId);
+  await prepareAgentTabForUnload(tabId);
+  const info = await waitTabComplete(tabId, waitMs(args?.timeout_ms, 60_000), () =>
     chrome.tabs.update(tabId, { url }),
   );
+  const accepted = consumeBeforeUnloadAccepted(tabId);
+  return accepted ? { ...info, dialog: 'beforeunload accepted' } : info;
 }
 
 const PASTE_POLL_MS = 50;
@@ -624,7 +729,12 @@ export async function pasteAgentTab(args: AgentTabPasteArgs): Promise<{ length: 
 export async function closeAgentTab(
   tabId: unknown,
   options?: { skipIfFocused?: boolean; skipIfKept?: boolean },
-): Promise<{ closed: boolean; gone: boolean; skipped?: 'active_focused' | 'kept' | 'held' }> {
+): Promise<{
+  closed: boolean;
+  gone: boolean;
+  skipped?: 'active_focused' | 'kept' | 'held';
+  dialog?: 'beforeunload accepted';
+}> {
   if (typeof tabId !== 'number') throw new Error('tabId must be a number.');
   if (isHeldTab(tabId)) {
     if (options?.skipIfFocused === true || options?.skipIfKept === true) {
@@ -642,6 +752,9 @@ export async function closeAgentTab(
       return { closed: false, gone: false, skipped: 'active_focused' };
     }
   }
+  clearBeforeUnloadAccepted(tabId);
+  await ensureDialogWatch(tabId);
+  await prepareAgentTabForUnload(tabId);
   let closed: boolean;
   try {
     await chrome.tabs.remove(tabId);
@@ -650,7 +763,14 @@ export async function closeAgentTab(
     // Already gone: releasing a lease on a closed tab is fine.
     closed = false;
   }
-  return { closed, gone: (await getTabOrNull(tabId)) === null };
+  const gone = (await getTabOrNull(tabId)) === null;
+  const beforeUnloadAccepted = consumeBeforeUnloadAccepted(tabId);
+  if (gone) unregisterAgentTab(tabId);
+  return {
+    closed,
+    gone,
+    ...(beforeUnloadAccepted ? { dialog: 'beforeunload accepted' as const } : {}),
+  };
 }
 
 // ---------------------------------------------------------------------------

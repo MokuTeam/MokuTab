@@ -12,11 +12,18 @@ import {
   lookupUid,
 } from '@/entrypoints/background/tools/browser/snapshot/uid-store';
 import {
+  __resetAgentWindowForTest,
   closeAgentTab,
   navigateAgentTab,
   openAgentTab,
   promoteToOwnWindow,
 } from '@/entrypoints/background/agent-tabs';
+import {
+  __resetAgentTabRegistryForTest,
+  AGENT_WINDOW_KEY,
+  AGENT_WINDOW_PLACEHOLDER_URL,
+  clearPersistedAgentState,
+} from '@/entrypoints/background/agent-tab-registry';
 
 function deferred() {
   let resolve!: () => void;
@@ -176,33 +183,140 @@ describe('snapshot uids across snapshots of one tab', () => {
 
 describe('agent tabs', () => {
   beforeEach(() => {
+    __resetAgentWindowForTest();
+    __resetAgentTabRegistryForTest();
     (chrome as any).windows = {
-      create: vi.fn().mockResolvedValue({ id: 900, tabs: [{ id: 901 }] }),
-      get: vi.fn().mockResolvedValue({ id: 900 }),
+      create: vi.fn().mockResolvedValue({
+        id: 900,
+        type: 'normal',
+        state: 'minimized',
+        tabs: [{ id: 901, url: AGENT_WINDOW_PLACEHOLDER_URL }],
+      }),
+      get: vi.fn().mockResolvedValue({
+        id: 900,
+        type: 'normal',
+        state: 'minimized',
+        tabs: [{ id: 901, url: AGENT_WINDOW_PLACEHOLDER_URL }],
+      }),
+      getAll: vi.fn().mockResolvedValue([]),
+    };
+    const localStore: Record<string, unknown> = {};
+    (chrome as any).storage.local = {
+      get: vi.fn(async (keys?: unknown) => {
+        if (typeof keys === 'string') return { [keys]: localStore[keys] };
+        if (Array.isArray(keys)) {
+          const out: Record<string, unknown> = {};
+          for (const k of keys) out[k] = localStore[k];
+          return out;
+        }
+        return { ...localStore };
+      }),
+      set: vi.fn(async (obj: Record<string, unknown>) => {
+        Object.assign(localStore, obj);
+      }),
+      remove: vi.fn(async (keys: string | string[]) => {
+        for (const k of Array.isArray(keys) ? keys : [keys]) delete localStore[k];
+      }),
     };
     (chrome as any).storage.session = {
       get: vi.fn().mockResolvedValue({}),
       set: vi.fn().mockResolvedValue(undefined),
     };
-    (chrome.tabs.create as any) = vi.fn().mockResolvedValue({ id: 902 });
+    (chrome.tabs.create as any) = vi
+      .fn()
+      .mockResolvedValueOnce({ id: 902 })
+      .mockResolvedValue({ id: 903 });
   });
 
-  it('opens tabs unfocused, reusing one agents window, and own_window gets its own', async () => {
+  it('opens shared agents window minimized with marker tab, reuses it across tabs, and own_window gets its own', async () => {
     const first = await openAgentTab({ url: 'https://example.com' });
     const second = await openAgentTab({});
     expect(chrome.windows.create).toHaveBeenCalledWith({
-      url: 'https://example.com',
-      focused: false,
+      url: AGENT_WINDOW_PLACEHOLDER_URL,
+      state: 'minimized',
     });
-    expect(chrome.tabs.create).toHaveBeenCalledWith({
+    expect(chrome.tabs.create).toHaveBeenNthCalledWith(1, {
+      windowId: 900,
+      url: 'https://example.com',
+      active: false,
+    });
+    expect(chrome.tabs.create).toHaveBeenNthCalledWith(2, {
       windowId: first.windowId,
       url: 'about:blank',
       active: false,
     });
-    expect(second).toEqual({ tabId: 902, windowId: 900 });
+    expect(first).toEqual({ tabId: 902, windowId: 900 });
+    expect(second).toEqual({ tabId: 903, windowId: 900 });
 
     await openAgentTab({ own_window: true });
     expect(chrome.windows.create).toHaveBeenCalledTimes(2);
+    expect(chrome.windows.create).toHaveBeenLastCalledWith({
+      url: 'about:blank',
+      focused: false,
+    });
+  });
+
+  it('re-adopts the existing minimized agents window from storage.local after an extension reload', async () => {
+    const first = await openAgentTab({ url: 'https://first.example' });
+    expect(first.windowId).toBe(900);
+    expect(chrome.windows.create).toHaveBeenCalledTimes(1);
+
+    // Simulate extension reload: in-memory state cleared, storage.local preserved.
+    __resetAgentWindowForTest();
+    __resetAgentTabRegistryForTest();
+    (chrome.windows.create as any).mockClear();
+
+    const afterReload = await openAgentTab({ url: 'https://second.example' });
+    expect(afterReload.windowId).toBe(900);
+    expect(chrome.windows.create).not.toHaveBeenCalled();
+    expect(chrome.windows.get).toHaveBeenCalledWith(900, { populate: true });
+  });
+
+  it('does not trust a stale window id from a previous browser run without the marker tab', async () => {
+    await chrome.storage.local.set({ [AGENT_WINDOW_KEY]: 777 });
+    (chrome.windows.get as any).mockImplementation(async (id: number) => {
+      if (id === 777) {
+        // Recycled window id belonging to the owner (no marker tab).
+        return {
+          id: 777,
+          type: 'normal',
+          tabs: [{ id: 1, url: 'https://mail.google.com/' }],
+        };
+      }
+      return {
+        id,
+        type: 'normal',
+        state: 'minimized',
+        tabs: [{ id: 901, url: AGENT_WINDOW_PLACEHOLDER_URL }],
+      };
+    });
+
+    const opened = await openAgentTab({ url: 'https://agent.example' });
+    expect(opened.windowId).toBe(900);
+    expect(chrome.windows.create).toHaveBeenCalledWith({
+      url: AGENT_WINDOW_PLACEHOLDER_URL,
+      state: 'minimized',
+    });
+  });
+
+  it('clears persisted agents window and tab ids on browser startup reset', async () => {
+    await openAgentTab({ url: 'https://before-restart.example' });
+    clearPersistedAgentState();
+    expect(chrome.storage.local.remove).toHaveBeenCalled();
+  });
+
+  it('calls windows.update({ state: minimized }) if macOS windows.create ignores initial state', async () => {
+    (chrome.windows as any).update = vi.fn().mockResolvedValue({ id: 900, state: 'minimized' });
+    (chrome.windows.create as any).mockResolvedValueOnce({
+      id: 900,
+      type: 'normal',
+      state: 'normal',
+      tabs: [{ id: 901, url: AGENT_WINDOW_PLACEHOLDER_URL }],
+    });
+
+    const opened = await openAgentTab({ url: 'https://macos.example' });
+    expect(opened.windowId).toBe(900);
+    expect(chrome.windows.update).toHaveBeenCalledWith(900, { state: 'minimized' });
   });
 
   it('closing a tab that is already gone is not an error', async () => {

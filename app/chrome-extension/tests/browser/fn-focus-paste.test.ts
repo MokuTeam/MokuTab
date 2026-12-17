@@ -6,6 +6,8 @@ import {
   promoteToOwnWindow,
 } from '@/entrypoints/background/agent-tabs';
 import { clearHeldTabs, markTabHeld } from '@/entrypoints/background/held-tabs';
+import { __resetAgentTabRegistryForTest } from '@/entrypoints/background/agent-tab-registry';
+import { __resetBeforeUnloadStateForTest } from '@/entrypoints/background/tools/browser/dialog-tracker';
 
 describe('agent tabs: target.focus and paste', () => {
   type UpdatedListener = (
@@ -65,8 +67,10 @@ describe('agent tabs: target.focus and paste', () => {
     (chrome.debugger as any).sendCommand = vi.fn().mockResolvedValue({});
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     clearHeldTabs();
+    __resetAgentTabRegistryForTest();
+    await __resetBeforeUnloadStateForTest();
     vi.useRealTimers();
     document.body.innerHTML = '';
     delete (globalThis as Record<string, unknown>).__mokutabPasteBefore;
@@ -122,20 +126,20 @@ describe('agent tabs: target.focus and paste', () => {
 
   describe('navigateAgentTab', () => {
     function wireNavigationUpdates() {
-      (chrome.tabs.update as any) = vi.fn(async (_id: number, props: { url?: string }) => {
+      (chrome.tabs.update as any) = vi.fn(async (id: number, props: { url?: string }) => {
         if (props.url) {
           setTimeout(() => {
             updatedListeners.forEach((l) =>
-              l(901, { status: 'loading', url: props.url }, {
-                id: 901,
+              l(id, { status: 'loading', url: props.url }, {
+                id,
                 windowId: 900,
                 url: props.url,
                 status: 'loading',
               } as chrome.tabs.Tab),
             );
             updatedListeners.forEach((l) =>
-              l(901, { status: 'complete' }, {
-                id: 901,
+              l(id, { status: 'complete' }, {
+                id,
                 windowId: 900,
                 url: props.url,
                 status: 'complete',
@@ -143,7 +147,7 @@ describe('agent tabs: target.focus and paste', () => {
             );
           }, 0);
         }
-        return { id: 901, active: true };
+        return { id, active: true };
       });
     }
 
@@ -250,19 +254,20 @@ describe('agent tabs: target.focus and paste', () => {
 
     it('still navigates a non-focus tab after promoteToOwnWindow moves it to a new window', async () => {
       const opened = await openAgentTab({ url: 'https://example.com/start' });
-      expect(opened).toEqual({ tabId: 901, windowId: 900 });
+      expect(opened).toEqual({ tabId: 902, windowId: 900 });
+      (chrome.windows.update as any).mockClear();
       (chrome.tabs.get as any).mockResolvedValue({
-        id: 901,
+        id: 902,
         windowId: 900,
         active: false,
         url: 'https://example.com/start',
         status: 'complete',
       });
       (chrome.windows.create as any).mockResolvedValueOnce({ id: 950 });
-      await expect(promoteToOwnWindow(901)).resolves.toBe(950);
+      await expect(promoteToOwnWindow(902)).resolves.toBe(950);
 
       (chrome.tabs.get as any).mockResolvedValue({
-        id: 901,
+        id: 902,
         windowId: 950,
         active: true,
         url: 'https://example.com/start',
@@ -270,7 +275,7 @@ describe('agent tabs: target.focus and paste', () => {
       });
       wireNavigationUpdates();
       const info = await navigateAgentTab({
-        tabId: 901,
+        tabId: 902,
         url: 'https://example.com/after-shot',
         timeout_ms: 1000,
       });

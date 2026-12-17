@@ -4,6 +4,19 @@ All notable changes to MokuTab, called WorkatoMCP before 2.0. Versions refer to 
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions. Dates are the commit dates of the corresponding release.
 
+## Unreleased
+
+### Added
+
+- **`CHROME_EXTENSION_VERSION` build override.** Optional 1-4 part manifest version override in `wxt.config.ts` for local test builds so Chrome does not reuse a cached MV3 service worker across swaps or rollbacks.
+
+### Fixed
+
+- **Suppress `beforeunload` prompts on agent-owned tabs.** Leased tabs, shared agents-window tabs and function windows install a capture-phase `beforeunload` guard via `Page.addScriptToEvaluateOnNewDocument`, probe and clear handlers before explicit navigation or close, and auto-accept `Page.javascriptDialogOpening` (`type: "beforeunload"`) as a fallback. Minimized agents windows stay minimized instead of coming forward on "Leave site?" dialogs, and tool results report `dialog: "beforeunload accepted"` when unsaved input was dropped. Owner tabs and viewer-held tabs keep their normal prompts.
+- **Keep the shared agents window across extension reloads.** Store the shared agents window ID and agent tab IDs in `chrome.storage.local` (cleared on `chrome.runtime.onStartup`), create new shared agents windows minimized with a `data:` placeholder tab (`MokuTab Agents`), and re-adopt the marked window on reload instead of opening a new visible window.
+- **Prevent Chromium `SIGTRAP` crash on `about:` fragment navigation.** Refuse `about:<...>#<fragment>` URLs in `chrome_navigate` before calling `chrome.tabs.update`, avoiding a browser-process CHECK failure in Chromium's `NavigationRequest::BeginNavigationImpl`.
+- **Cancel dialog watch idle timers on tab removal and debugger detach.** Stop pending 60 s detach timers when a watched tab closes, and avoid enabling the CDP `Runtime` domain in `ensureDialogWatch`.
+
 ## bridge 2.13.0 · shared 2.13.0 (2026-12-16)
 
 ### Added
