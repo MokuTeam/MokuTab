@@ -844,6 +844,7 @@ describe('tab hygiene', () => {
     expect(bridgeLeases.get(workLease.lease)).toBeDefined();
     expect(bridgeTrackedTabs.has('work', 201)).toBe(true);
     expect(closedTargets(sendRequest)).toHaveLength(2);
+    expect(releaseNotices(sendRequest)).toEqual([]);
 
     // When session closes under Off, grace forgets entries without closing tabs so other sessions are unblocked.
     router.close();
@@ -852,6 +853,10 @@ describe('tab hygiene', () => {
     expect(bridgeLeases.get(workLease.lease)).toBeUndefined();
     expect(bridgeTrackedTabs.has('work', 201)).toBe(false);
     expect(hasActiveSweepTimer()).toBe(false);
+    // The forgotten lease's tab stays open, so it goes back to the person.
+    expect(releaseNotices(sendRequest)).toEqual([
+      { profile: 'work', tabId: workLease.tabId, timeoutMs: RELEASE_NOTICE_TIMEOUT_MS },
+    ]);
 
     const nextSession = createToolRouter();
     const unblocked = await nextSession.handleToolCall('chrome_read_page', {
@@ -1465,6 +1470,40 @@ describe('tab hygiene', () => {
       socket.hygiene('r2', 'run-1');
       await tick();
       expect(releaseNotices(sendRequest).map((n: any) => n.tabId)).toEqual([303, 303]);
+    });
+
+    test('a tab leased again before the reconnect is not handed over', async () => {
+      const registry = new ProfileRegistry();
+      installTabHygieneSync({ registry });
+      const socket = new HygieneSocket();
+      registry.register('work', socket);
+      socket.hygiene('r1', 'run-1');
+      await tick();
+
+      const connected = jest.spyOn(profileRegistry, 'getConnectedProfiles').mockReturnValue([]);
+      const sendRequest = jest
+        .spyOn(profileRegistry, 'sendRequest')
+        .mockResolvedValue({ status: 'success', data: { released: true } } as any);
+      await expect(releaseTabToPerson('work', 304)).resolves.toBe(false);
+      expect(pendingReleasesFor('work')).toEqual([304]);
+
+      // An agent leases the same tab while the profile is away.
+      bridgeLeases.add({
+        lease: 'Lagain',
+        profile: 'work',
+        tabId: 304,
+        windowId: 1,
+        owner: 'S-new',
+        created_at: 1000,
+        last_used: 1000,
+      });
+
+      connected.mockReturnValue(['work']);
+      socket.hygiene('r2', 'run-1');
+      await tick();
+      expect(releaseNotices(sendRequest)).toEqual([]);
+      expect(pendingReleasesFor('work')).toEqual([]);
+      expect(bridgeLeases.get('Lagain')).toBeDefined();
     });
   });
 

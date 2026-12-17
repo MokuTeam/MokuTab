@@ -36,9 +36,9 @@ export interface SessionTabsDeps {
   rescan: () => void;
   /**
    * Hand a tab that stays open back to the person (the extension disarms its
-   * beforeunload guard). Defaults to an AGENT_TAB_RELEASE through `send`.
+   * beforeunload guard). Skips a tab another lease holds.
    */
-  releaseTab?: (profile: string, tabId: number) => Promise<unknown>;
+  releaseTab: (profile: string, tabId: number) => Promise<unknown>;
 }
 
 function result(body: unknown, isError = false): CallToolResult {
@@ -61,13 +61,8 @@ export class SessionTabs {
 
   /** No agent holds the tab any more but it stays open: give it back to the person. */
   private async releaseToPerson(profile: string, tabId: number): Promise<void> {
-    if (this.deps.leases.findByTab(profile, tabId)) return;
     try {
-      if (this.deps.releaseTab) {
-        await this.deps.releaseTab(profile, tabId);
-      } else {
-        await this.deps.send(profile, { tabId }, NativeMessageType.AGENT_TAB_RELEASE, 3_000);
-      }
+      await this.deps.releaseTab(profile, tabId);
     } catch {
       // An older extension declines: it never armed a guard.
     }

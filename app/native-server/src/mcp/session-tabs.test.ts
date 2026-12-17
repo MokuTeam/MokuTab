@@ -341,6 +341,8 @@ describe('chrome_session_tabs', () => {
       { profile: 'work', tabId: 100, reason: expect.stringContaining('visited') },
     ]);
     expect(closedTabs(sendRequest)).toEqual([]);
+    // It stays open with nobody holding it: the person gets the page's own prompts back.
+    expect(releasedTabs(sendRequest)).toEqual([100]);
   });
   for (const [why, owned, reason] of [
     [
