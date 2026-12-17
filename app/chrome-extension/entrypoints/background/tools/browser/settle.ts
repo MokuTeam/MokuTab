@@ -19,7 +19,16 @@
 import type { ToolResult } from '@/common/tool-handler';
 import { getCachedTabIdleCloseMinutes } from '@/common/tab-hygiene';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
-import { clearDialog, ensureDialogWatch, getDialog, pingTab, probeDialog } from './dialog-tracker';
+import {
+  clearBeforeUnloadAccepted,
+  clearDialog,
+  consumeBeforeUnloadAccepted,
+  ensureDialogWatch,
+  getDialog,
+  pingTab,
+  prepareAgentTabForUnload,
+  probeDialog,
+} from './dialog-tracker';
 
 export interface PageReport {
   url: string;
@@ -36,6 +45,8 @@ export interface PageReport {
   loading?: boolean;
   /** A JS dialog is open now; input tools are refused until chrome_handle_dialog. */
   dialog?: { type: string; message: string } | null;
+  /** A beforeunload prompt on an agent tab was suppressed or auto-accepted (unsaved input may have been dropped). */
+  beforeunload_accepted?: boolean;
   /** Tabs this action opened (openerTabId is the acted-on tab). */
   new_tabs?: Array<{ tabId: number; url: string }>;
   /** Milliseconds spent waiting after the action. */
@@ -450,11 +461,13 @@ async function finishReport(
     if (quiet === 'blocked') await probeDialog(tabId);
   }
   const tab = await getTabSafe(tabId);
+  const beforeUnloadAccepted = consumeBeforeUnloadAccepted(tabId);
   const report: PageReport = {
     url: tab?.url ?? '',
     title: tab?.title ?? '',
     navigated: state.navigated,
     dialog: openDialog(tabId),
+    ...(beforeUnloadAccepted ? { beforeunload_accepted: true } : {}),
     settled_ms: Date.now() - started,
   };
   const pendingUrl = pendingNavigationUrl(tab, state.pendingUrl);
@@ -486,7 +499,11 @@ export async function runWithSettle<T>(
   const beforeUrl = before?.url ?? '';
   // A navigation needs no focus; only input into a hidden tab does.
   // Page domain on before acting, so a dialog the action opens is reported and answerable.
+  clearBeforeUnloadAccepted(tabId);
   await ensureDialogWatch(tabId);
+  if (options.expectNavigation) {
+    await prepareAgentTabForUnload(tabId);
+  }
   const focusEmulated = options.expectNavigation ? false : await enableFocusEmulation(before);
   const watch = watchTab(tabId);
 
@@ -566,6 +583,9 @@ export function formatPageReport(page: PageReport | null): string {
     parts.push(
       `dialog open: ${page.dialog.type} "${page.dialog.message}" (use chrome_handle_dialog)`,
     );
+  }
+  if (page.beforeunload_accepted) {
+    parts.push('dialog: beforeunload accepted');
   }
   if (page.new_tabs?.length) {
     const idleMinutes = getCachedTabIdleCloseMinutes();

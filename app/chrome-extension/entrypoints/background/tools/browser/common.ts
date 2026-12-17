@@ -2,6 +2,13 @@ import { createErrorResponse, ToolResult } from '@/common/tool-handler';
 import { readTabIdleCloseMinutes, type TabIdleCloseMinutes } from '@/common/tab-hygiene';
 import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES } from '@mokuhub/mokutab-shared';
+import { isAgentOwnedTab } from '../../agent-tab-registry';
+import {
+  clearBeforeUnloadAccepted,
+  consumeBeforeUnloadAccepted,
+  ensureDialogWatch,
+  prepareAgentTabForUnload,
+} from './dialog-tracker';
 import { captureFrameOnAction, isAutoCaptureActive } from './gif-recorder';
 import {
   NAVIGATE_SETTLE_TIMEOUT_MS,
@@ -42,13 +49,17 @@ function mergeNotes(a?: string, b?: string): string | undefined {
 /** The JSON a navigate reply carries about the page it ended on. */
 function pageFields(page: PageReport | null, fallbackUrl?: string) {
   if (!page) return { url: fallbackUrl };
-  if (!page.pending_url) return { url: page.url, title: page.title, page };
+  const dialogField = page.beforeunload_accepted
+    ? { dialog: 'beforeunload accepted' as const }
+    : {};
+  if (!page.pending_url) return { url: page.url, title: page.title, ...dialogField, page };
   // url/title still name the page being left; without this an agent reads the
   // reply as "the navigation did nothing" and navigates again.
   return {
     url: page.url,
     title: page.title,
     pending_url: page.pending_url,
+    ...dialogField,
     note:
       'The navigation started, but the server has not answered yet (a slow page, e.g. a PDF ' +
       'being generated), so url and title are still the previous page. Do not navigate again: ' +
@@ -609,7 +620,17 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
           return createErrorResponse('Found tabs but could not get their IDs');
         }
 
+        for (const id of tabIdsToClose) {
+          if (await isAgentOwnedTab(id)) {
+            clearBeforeUnloadAccepted(id);
+            await ensureDialogWatch(id);
+            await prepareAgentTabForUnload(id);
+          }
+        }
+
         await chrome.tabs.remove(tabIdsToClose);
+
+        const beforeUnloadAccepted = tabIdsToClose.some((id) => consumeBeforeUnloadAccepted(id));
 
         return {
           content: [
@@ -620,6 +641,7 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
                 message: `Closed ${tabIdsToClose.length} tabs with URL: ${url}`,
                 closedCount: tabIdsToClose.length,
                 closedTabIds: tabIdsToClose,
+                ...(beforeUnloadAccepted ? { dialog: 'beforeunload accepted' } : {}),
               }),
             },
           ],
@@ -664,7 +686,17 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
           };
         }
 
+        for (const id of validTabIds) {
+          if (await isAgentOwnedTab(id)) {
+            clearBeforeUnloadAccepted(id);
+            await ensureDialogWatch(id);
+            await prepareAgentTabForUnload(id);
+          }
+        }
+
         await chrome.tabs.remove(validTabIds);
+
+        const beforeUnloadAccepted = validTabIds.some((id) => consumeBeforeUnloadAccepted(id));
 
         return {
           content: [
@@ -676,6 +708,7 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
                 closedCount: validTabIds.length,
                 closedTabIds: validTabIds,
                 invalidTabIds: tabIds.filter((id) => !validTabIds.includes(id)),
+                ...(beforeUnloadAccepted ? { dialog: 'beforeunload accepted' } : {}),
               }),
             },
           ],

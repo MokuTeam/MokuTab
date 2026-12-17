@@ -6,6 +6,8 @@ import {
   promoteToOwnWindow,
 } from '@/entrypoints/background/agent-tabs';
 import { clearHeldTabs, markTabHeld } from '@/entrypoints/background/held-tabs';
+import { __resetAgentTabRegistryForTest } from '@/entrypoints/background/agent-tab-registry';
+import { __resetBeforeUnloadStateForTest } from '@/entrypoints/background/tools/browser/dialog-tracker';
 
 describe('agent tabs: target.focus and paste', () => {
   type UpdatedListener = (
@@ -65,8 +67,10 @@ describe('agent tabs: target.focus and paste', () => {
     (chrome.debugger as any).sendCommand = vi.fn().mockResolvedValue({});
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     clearHeldTabs();
+    __resetAgentTabRegistryForTest();
+    await __resetBeforeUnloadStateForTest();
     vi.useRealTimers();
     document.body.innerHTML = '';
     delete (globalThis as Record<string, unknown>).__mokutabPasteBefore;
