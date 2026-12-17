@@ -720,6 +720,9 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       if (reply?.status !== 'success') {
         return { error: reply?.error || 'the extension refused', beforeunloadAccepted: false };
       }
+      if (reply?.data?.skipped === 'kept') {
+        return { error: 'a person took this tab: it stays open', beforeunloadAccepted: false };
+      }
       // A page that asked to stay can outlive the close: the tab is still open.
       if (reply?.data?.gone === false) {
         return {

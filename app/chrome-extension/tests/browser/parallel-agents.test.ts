@@ -43,6 +43,14 @@ const tabDetachedListeners: Array<(tabId: number, info: unknown) => void> = (
   chrome.tabs.onDetached.addListener as any
 ).mock.calls.map((call: any[]) => call[0]);
 
+const tabAttachedListeners: Array<(tabId: number, info: unknown) => void> = (
+  chrome.tabs.onAttached.addListener as any
+).mock.calls.map((call: any[]) => call[0]);
+
+function fireTabAttached(tabId: number, info: { newWindowId: number; newPosition: number }) {
+  for (const listener of tabAttachedListeners) listener(tabId, info);
+}
+
 function fireTabDetached(tabId: number, info: { oldWindowId: number; oldPosition: number }) {
   for (const listener of tabDetachedListeners) listener(tabId, info);
 }
@@ -474,6 +482,29 @@ describe('agent tabs', () => {
       await vi.waitFor(() => expect(chrome.tabs.remove).toHaveBeenCalledWith([901]));
     });
 
+    it('closes a placeholder Chrome refused to close during a drag once the drag ends', async () => {
+      const a = await openAgentTab({ url: 'https://a.example/' });
+      let refuse = true;
+      (chrome.tabs as any).remove = vi.fn(async (ids: unknown) => {
+        if (Array.isArray(ids) && refuse) {
+          throw new Error('Tabs cannot be edited right now (user may be dragging a tab).');
+        }
+      });
+      // The person drags the agent's tab out: it leaves, the placeholder stays.
+      windowTabs = windowTabs.filter((t) => t.id !== a.tabId);
+      fireTabDetached(a.tabId, { oldWindowId: 900, oldPosition: 1 });
+      await vi.waitFor(() => expect(chrome.tabs.remove).toHaveBeenCalledWith([901]));
+      await new Promise((r) => setTimeout(r, 20));
+
+      refuse = false;
+      (chrome.tabs.remove as any).mockClear();
+      fireTabAttached(a.tabId, { newWindowId: 960, newPosition: 0 });
+      // Right away, not on the slower retry timer.
+      await vi.waitFor(() => expect(chrome.tabs.remove).toHaveBeenCalledWith([901]), {
+        timeout: 300,
+      });
+    });
+
     it('never closes a window whose tabs it could not read', async () => {
       const a = await openAgentTab({ url: 'https://a.example/' });
       (chrome.windows.get as any).mockImplementation(async () => ({ id: 900, type: 'normal' }));
@@ -511,7 +542,7 @@ describe('agent tabs', () => {
           ),
         );
         // Still the agent's, but taken: the person's dialogs are theirs until the
-        // agent's next navigate or close arms the guard again.
+        // agent's next navigate arms the guard again.
         expect(isAgentOwnedTabSync(a.tabId)).toBe(true);
         expect(await isTakenByPerson(a.tabId)).toBe(true);
       } finally {

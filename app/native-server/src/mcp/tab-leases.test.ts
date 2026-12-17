@@ -1309,6 +1309,27 @@ describe('tab hygiene', () => {
     expect(released).toMatchObject({ tab_closed: true, beforeunload_accepted: true });
   });
 
+  test('a release of a tab a person took leaves it open, says so and hands it over', async () => {
+    const sendRequest = mockExtension();
+    const base = sendRequest.getMockImplementation()!;
+    sendRequest.mockImplementation(async (profile: string, payload: any, type?: string) =>
+      type === NativeMessageType.AGENT_TAB_CLOSE
+        ? { status: 'success', data: { closed: false, gone: false, skipped: 'kept' } }
+        : base(profile, payload, type),
+    );
+    const router = createToolRouter();
+    const lease = parse(await router.handleToolCall('chrome_lease_tab', { profile: 'centium' }));
+
+    const released = parse(
+      await router.handleToolCall('chrome_release_tab', { lease: lease.lease }),
+    );
+    expect(released).toMatchObject({ tab_closed: false });
+    expect(released.close_error).toMatch(/a person took this tab/);
+    expect(releaseNotices(sendRequest)).toEqual([
+      { profile: 'centium', tabId: 77, timeoutMs: RELEASE_NOTICE_TIMEOUT_MS },
+    ]);
+  });
+
   test('a release whose page keeps its tab open hands the tab to the person', async () => {
     const sendRequest = mockExtension();
     const base = sendRequest.getMockImplementation()!;

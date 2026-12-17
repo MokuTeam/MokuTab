@@ -352,7 +352,7 @@ describe('dialog-tracker beforeunload handling (agent tabs vs owner tabs)', () =
     await ensureDialogWatch(tabId);
     expect(send).not.toHaveBeenCalledWith(...addScriptCall(tabId));
 
-    // The agent's next explicit navigate or close takes the tab back.
+    // The agent's next explicit navigate takes the tab back.
     await prepareAgentTabForUnload(tabId);
     expect(send).toHaveBeenCalledWith(...addScriptCall(tabId));
     send.mockClear();
@@ -443,8 +443,21 @@ describe('dialog-tracker beforeunload handling (agent tabs vs owner tabs)', () =
       ).resolves.toEqual({ closed: false, gone: false, skipped: 'kept' });
       expect(chromeAny.tabs.remove).not.toHaveBeenCalled();
       expect(isReleasedAgentTab(tabId)).toBe(true);
+
+      // Nor does the agent's explicit close (a release without keep_tab).
+      registerAgentTab(491);
+      await handAgentTabToPersonForNow(491);
+      await expect(closeAgentTab(491)).resolves.toEqual({
+        closed: false,
+        gone: false,
+        skipped: 'kept',
+      });
+      expect(chromeAny.tabs.remove).not.toHaveBeenCalled();
+      expect(isReleasedAgentTab(491)).toBe(true);
     } finally {
       chromeAny.tabs.remove = savedRemove;
+      handleTabRemoved(tabId);
+      handleTabRemoved(491);
     }
   });
 

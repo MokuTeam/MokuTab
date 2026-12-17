@@ -40,6 +40,7 @@ if (typeof globalThis.chrome === 'undefined') {
       onCreated: { addListener: vi.fn(), removeListener: vi.fn() },
       onUpdated: { addListener: vi.fn(), removeListener: vi.fn() },
       onDetached: { addListener: vi.fn(), removeListener: vi.fn() },
+      onAttached: { addListener: vi.fn(), removeListener: vi.fn() },
     },
     webRequest: {
       onBeforeRequest: { addListener: vi.fn(), removeListener: vi.fn() },

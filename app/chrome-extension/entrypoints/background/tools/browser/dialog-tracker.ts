@@ -244,9 +244,9 @@ const guardScripts = new Map<number, GuardScript>();
 
 /**
  * Agent tabs a person took without the viewer (Cancel on Chrome's debugging
- * bar, a drag out of the agents window). Until the agent's next explicit
- * navigate or close, their prompts are the person's: never auto-accepted, and
- * no guard is armed in them.
+ * bar, a drag out of the agents window). The agent never closes them; until
+ * its next explicit navigate, their prompts are the person's: never
+ * auto-accepted, and no guard is armed in them.
  */
 const takenByPerson = new Set<number>();
 const TAKEN_TAB_IDS_KEY = 'agentTakenTabIds';
@@ -685,9 +685,10 @@ onHoldStart((tabId) => {
 
 /**
  * A person took an agent tab without the viewer: its page gets its own prompts
- * back and a "Leave site?" dialog there is theirs to answer. The tab stays the
- * agent's; its next explicit navigate or close takes it back and arms the
- * guard again. Resolves the number of frames where something was restored.
+ * back and a "Leave site?" dialog there is theirs to answer. The agent never
+ * closes it; the tab stays the agent's, and its next explicit navigate takes it
+ * back and arms the guard again. Resolves the number of frames where something
+ * was restored.
  */
 export async function handAgentTabToPersonForNow(tabId: number): Promise<number> {
   await takenTabsLoaded;
@@ -795,7 +796,8 @@ try {
  */
 export async function prepareAgentTabForUnload(tabId: number): Promise<boolean> {
   if (!(await isAgentOwnedTab(tabId))) return false;
-  // The agent's explicit navigate or close takes back a tab a person took.
+  // The agent's explicit navigate takes back a tab a person took (a close never
+  // reaches here for one: closeAgentTab leaves it open).
   await takenTabsLoaded;
   if (takenByPerson.delete(tabId)) {
     persistTakenTabs();
@@ -835,7 +837,7 @@ try {
       forgetGuardScript(source.tabId);
       // The person pressed Cancel on Chrome's debugging bar (it stops every
       // session of this extension): the pages get their own prompts back until
-      // each agent's next navigate or close.
+      // each agent's next navigate.
       if (reason === 'canceled_by_user') void takeFromAgentOnCancel(source.tabId);
     }
   });

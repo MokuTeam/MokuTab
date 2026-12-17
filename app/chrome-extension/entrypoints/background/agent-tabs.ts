@@ -169,6 +169,20 @@ let agentsWindowPending: Promise<number> | null = null;
 let agentsWindowClosing: Promise<void> | null = null;
 /** A tab left the agents window while a check was reading it: check again. */
 let agentsWindowRecheck = false;
+/** Chrome refuses to edit tabs while a person drags one: look again shortly. */
+const AGENTS_WINDOW_RETRY_MS = 1000;
+const AGENTS_WINDOW_RETRIES = 30;
+let agentsWindowRetryTimer: ReturnType<typeof setTimeout> | null = null;
+let agentsWindowRetriesLeft = AGENTS_WINDOW_RETRIES;
+
+function retryAgentsWindowCloseLater(): void {
+  if (agentsWindowRetryTimer !== null || agentsWindowRetriesLeft <= 0) return;
+  agentsWindowRetriesLeft -= 1;
+  agentsWindowRetryTimer = setTimeout(() => {
+    agentsWindowRetryTimer = null;
+    void closeAgentsWindowIfEmpty();
+  }, AGENTS_WINDOW_RETRY_MS);
+}
 /** Tabs this extension is moving out of the agents window (promoteToOwnWindow). */
 const movingOutOfAgentsWindow = new Set<number>();
 
@@ -258,10 +272,30 @@ async function closeAgentsWindowOnce(windowId: number): Promise<boolean> {
   await clearStoredAgentWindow();
   // Close the placeholder, not the window: Chrome closes a window with its last
   // tab, and a tab that arrived after the read is not taken along.
-  if (placeholderIds.length > 0) {
-    await chrome.tabs.remove(placeholderIds).catch(() => undefined);
-  } else {
-    await chrome.windows.remove(windowId).catch(() => undefined);
+  const removed = await (
+    placeholderIds.length > 0 ? chrome.tabs.remove(placeholderIds) : chrome.windows.remove(windowId)
+  ).then(
+    () => true,
+    () => false,
+  );
+  if (removed) {
+    agentsWindowRetriesLeft = AGENTS_WINDOW_RETRIES;
+    for (const id of placeholderIds) unregisterAgentTab(id);
+    return true;
+  }
+  // Refused, most likely because a person is dragging a tab out of it. Keep the
+  // window as the agents window and look again once the drag is over.
+  const still = await settleWithin(
+    chrome.windows.get(windowId).then(
+      () => true,
+      () => false,
+    ),
+    AGENTS_WINDOW_CALL_TIMEOUT_MS,
+    true,
+  );
+  if (still && agentWindowId === null) {
+    await rememberAgentWindow(windowId);
+    retryAgentsWindowCloseLater();
   }
   return true;
 }
@@ -303,6 +337,11 @@ function watchAgentsWindowTabs(): void {
         void closeAgentsWindowIfEmpty();
       })();
     });
+    // A drag ends with the tab attached to its new window: Chrome lets the
+    // extension edit tabs again, so a placeholder it refused to close can go.
+    chrome.tabs.onAttached.addListener(() => {
+      if (agentWindowId !== null) void closeAgentsWindowIfEmpty();
+    });
   } catch {
     /* tabs API unavailable in tests */
   }
@@ -316,6 +355,9 @@ export function __resetAgentWindowForTest(): void {
   agentsWindowPending = null;
   agentsWindowClosing = null;
   agentsWindowRecheck = false;
+  if (agentsWindowRetryTimer !== null) clearTimeout(agentsWindowRetryTimer);
+  agentsWindowRetryTimer = null;
+  agentsWindowRetriesLeft = AGENTS_WINDOW_RETRIES;
   movingOutOfAgentsWindow.clear();
   bridgeRunSync = Promise.resolve();
 }
@@ -929,15 +971,18 @@ export async function closeAgentTab(
     }
     throw new Error(JSON.stringify(heldByPersonErrorPayload()));
   }
+  // A tab a person took (Cancel on the debugging bar, a drag out of the agents
+  // window) is theirs to close: no close of the agent's, explicit or not, ends
+  // it. Its lease ends with the tab open.
+  if (await isTakenByPerson(tabId)) {
+    if (!(await getTabOrNull(tabId))) return { closed: false, gone: true };
+    await handTabToPerson(tabId);
+    return { closed: false, gone: false, skipped: 'kept' };
+  }
   if (options?.skipIfFocused === true || options?.skipIfKept === true) {
     const tab = await getTabOrNull(tabId);
     if (!tab) return { closed: false, gone: true };
-    // A tab the person took (dragged out of the agents window) is never closed by
-    // tab hygiene either: its lease ends with the tab open.
-    if (
-      (options.skipIfKept === true && (await keepReason(tab))) ||
-      (await isTakenByPerson(tabId))
-    ) {
+    if (options.skipIfKept === true && (await keepReason(tab))) {
       // The lease ends with the tab open: from now on it is the person's.
       await handTabToPerson(tabId);
       return { closed: false, gone: false, skipped: 'kept' };
