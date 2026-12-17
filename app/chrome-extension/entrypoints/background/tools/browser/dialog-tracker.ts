@@ -27,20 +27,19 @@ export interface TrackedDialog {
   at: number;
 }
 
-export const BEFOREUNLOAD_BINDING = '__mokutabBeforeUnload';
-
 /**
- * Injected into agent-owned tabs via Page.addScriptToEvaluateOnNewDocument (and
- * into already-loaded documents on arm) so beforeunload never triggers Chrome's
- * native "Leave site?" prompt or surfaces a minimized agents window.
+ * Injected into agent-owned tabs via Page.addScriptToEvaluateOnNewDocument so
+ * beforeunload never triggers Chrome's native "Leave site?" prompt or surfaces
+ * a minimized agents window.
  *
- * Page beforeunload handlers are still probed with a synthetic event so we can
- * tell the agent when unsaved input (e.g. a dirty Slack composer) was dropped.
+ * Page beforeunload handlers are still probed with a synthetic event via
+ * __mokutabCheckAndClearBeforeUnload (called before explicit navigate/close) so
+ * we can tell the agent when unsaved input (e.g. a dirty Slack composer) was
+ * dropped, without enabling the CDP Runtime domain on watched tabs.
  */
 export const BEFOREUNLOAD_GUARD_SCRIPT = `(() => {
   const FLAG = '__mokutabBeforeUnloadGuard';
   const CHECK_FN = '__mokutabCheckAndClearBeforeUnload';
-  const BINDING = '${BEFOREUNLOAD_BINDING}';
   if (window[FLAG]) return;
   try {
     Object.defineProperty(window, FLAG, { value: true, configurable: true });
@@ -114,22 +113,13 @@ export const BEFOREUNLOAD_GUARD_SCRIPT = `(() => {
     return wouldPrompt;
   }
 
-  function notifyIfPrompt(wouldPrompt) {
-    if (!wouldPrompt) return;
-    try {
-      const fn = window[BINDING];
-      if (typeof fn === 'function') fn('1');
-    } catch {}
-  }
-
   origAdd(
     'beforeunload',
     (event) => {
       try {
         event.stopImmediatePropagation();
       } catch {}
-      const wouldPrompt = runProbe();
-      notifyIfPrompt(wouldPrompt);
+      runProbe();
     },
     true,
   );
@@ -248,11 +238,15 @@ export function handleDebuggerEvent(
     });
   } else if (method === 'Page.javascriptDialogClosed') {
     dialogs.delete(tabId);
-  } else if (method === 'Runtime.bindingCalled' && params?.name === BEFOREUNLOAD_BINDING) {
-    if (isAgentOwnedTabSync(tabId)) {
-      recordBeforeUnloadAccepted(tabId);
-    }
   }
+}
+
+/** chrome.tabs.onRemoved handler: forget dialog state and cancel idle watch timer. */
+export function handleTabRemoved(tabId: number): void {
+  dialogs.delete(tabId);
+  beforeUnloadGuarded.delete(tabId);
+  cancelWatchTimer(tabId);
+  watching.delete(tabId);
 }
 
 function registerListeners(): void {
@@ -264,10 +258,7 @@ function registerListeners(): void {
     console.warn('[dialog-tracker] could not register debugger.onEvent listener:', e);
   }
   try {
-    chrome.tabs.onRemoved.addListener((tabId) => {
-      dialogs.delete(tabId);
-      beforeUnloadGuarded.delete(tabId);
-    });
+    chrome.tabs.onRemoved.addListener(handleTabRemoved);
   } catch {
     /* tabs API unavailable in tests */
   }
@@ -299,9 +290,16 @@ const WATCH_ENABLE_TIMEOUT_MS = 1500;
 const watchTimers = new Map<number, ReturnType<typeof setTimeout>>();
 const watching = new Set<number>();
 
-function scheduleWatchRelease(tabId: number): void {
+function cancelWatchTimer(tabId: number): void {
   const prev = watchTimers.get(tabId);
-  if (prev) clearTimeout(prev);
+  if (prev) {
+    clearTimeout(prev);
+    watchTimers.delete(tabId);
+  }
+}
+
+function scheduleWatchRelease(tabId: number): void {
+  cancelWatchTimer(tabId);
   watchTimers.set(
     tabId,
     setTimeout(() => {
@@ -342,33 +340,12 @@ async function armBeforeUnloadGuardOnAttachedTab(tabId: number): Promise<void> {
   beforeUnloadGuarded.add(tabId);
   try {
     await Promise.race([
-      (async () => {
-        await cdpSessionManager.sendCommand(
-          tabId,
-          'Page.addScriptToEvaluateOnNewDocument',
-          { source: BEFOREUNLOAD_GUARD_SCRIPT },
-          { timeoutMs: WATCH_ENABLE_TIMEOUT_MS },
-        );
-        await cdpSessionManager
-          .sendCommand(tabId, 'Runtime.enable', undefined, { timeoutMs: WATCH_ENABLE_TIMEOUT_MS })
-          .catch(() => undefined);
-        await cdpSessionManager
-          .sendCommand(
-            tabId,
-            'Runtime.addBinding',
-            { name: BEFOREUNLOAD_BINDING },
-            { timeoutMs: WATCH_ENABLE_TIMEOUT_MS },
-          )
-          .catch(() => undefined);
-        await cdpSessionManager
-          .sendCommand(
-            tabId,
-            'Runtime.evaluate',
-            { expression: BEFOREUNLOAD_GUARD_SCRIPT },
-            { timeoutMs: WATCH_ENABLE_TIMEOUT_MS },
-          )
-          .catch(() => undefined);
-      })(),
+      cdpSessionManager.sendCommand(
+        tabId,
+        'Page.addScriptToEvaluateOnNewDocument',
+        { source: BEFOREUNLOAD_GUARD_SCRIPT },
+        { timeoutMs: WATCH_ENABLE_TIMEOUT_MS },
+      ),
       delay(WATCH_ENABLE_TIMEOUT_MS),
     ]);
   } catch {
@@ -487,6 +464,7 @@ export function isDialogWatched(tabId: number): boolean {
 try {
   chrome.debugger.onDetach.addListener((source) => {
     if (typeof source.tabId === 'number') {
+      cancelWatchTimer(source.tabId);
       watching.delete(source.tabId);
       beforeUnloadGuarded.delete(source.tabId);
     }

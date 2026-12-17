@@ -10,13 +10,13 @@ import { clearHeldTabs, markTabHeld } from '@/entrypoints/background/held-tabs';
 import { closeAgentTab, navigateAgentTab, openAgentTab } from '@/entrypoints/background/agent-tabs';
 import {
   __resetBeforeUnloadStateForTest,
-  BEFOREUNLOAD_BINDING,
   BEFOREUNLOAD_GUARD_SCRIPT,
   checkAndClearBeforeUnloadInPage,
   clearDialog,
   consumeBeforeUnloadAccepted,
   ensureDialogWatch,
   handleDebuggerEvent,
+  handleTabRemoved,
   prepareAgentTabForUnload,
 } from '@/entrypoints/background/tools/browser/dialog-tracker';
 import {
@@ -48,13 +48,9 @@ describe('BEFOREUNLOAD_GUARD_SCRIPT (in-page behavior)', () => {
     window.onbeforeunload = null;
     delete (window as any).__mokutabBeforeUnloadGuard;
     delete (window as any).__mokutabCheckAndClearBeforeUnload;
-    delete (window as any)[BEFOREUNLOAD_BINDING];
   });
 
-  it('suppresses addEventListener(beforeunload) and reports when composer is dirty', () => {
-    const notify = vi.fn();
-    (window as any)[BEFOREUNLOAD_BINDING] = notify;
-
+  it('suppresses addEventListener(beforeunload) and detects dirty vs clean composer', () => {
     // Install guard before page scripts run.
     (0, eval)(BEFOREUNLOAD_GUARD_SCRIPT);
 
@@ -70,21 +66,20 @@ describe('BEFOREUNLOAD_GUARD_SCRIPT (in-page behavior)', () => {
     // Fire a real beforeunload event: real event must NOT be defaultPrevented.
     const ev = new Event('beforeunload', { cancelable: true });
     window.dispatchEvent(ev);
-
     expect(ev.defaultPrevented).toBe(false);
-    expect(notify).toHaveBeenCalledTimes(1);
-    expect(notify).toHaveBeenCalledWith('1');
 
-    // When composer is clean, firing beforeunload does NOT falsely notify.
-    notify.mockClear();
+    // Pre-unload check accurately detects dirty vs clean state.
     dirty = false;
-    const cleanEv = new Event('beforeunload', { cancelable: true });
-    window.dispatchEvent(cleanEv);
-    expect(cleanEv.defaultPrevented).toBe(false);
-    expect(notify).not.toHaveBeenCalled();
+    expect(checkAndClearBeforeUnloadInPage()).toBe(false);
+
+    // Re-register handler with dirty composer and verify pre-unload check detects it and clears.
+    dirty = true;
+    window.addEventListener('beforeunload', slackHandler);
+    expect(checkAndClearBeforeUnloadInPage()).toBe(true);
+    expect(checkAndClearBeforeUnloadInPage()).toBe(false);
 
     // Removing the handler stops it from being probed.
-    dirty = true;
+    window.addEventListener('beforeunload', slackHandler);
     window.removeEventListener('beforeunload', slackHandler);
     expect(checkAndClearBeforeUnloadInPage()).toBe(false);
   });
@@ -196,7 +191,7 @@ describe('dialog-tracker beforeunload handling (agent tabs vs owner tabs)', () =
     sendSpy.mockClear();
     registerAgentTab(501);
 
-    // Agent tab: installs addScriptToEvaluateOnNewDocument + Runtime binding + current doc eval.
+    // Agent tab: installs Page.addScriptToEvaluateOnNewDocument only (never Runtime.enable).
     await ensureDialogWatch(501);
     expect(sendSpy).toHaveBeenCalledWith(
       501,
@@ -204,11 +199,17 @@ describe('dialog-tracker beforeunload handling (agent tabs vs owner tabs)', () =
       { source: BEFOREUNLOAD_GUARD_SCRIPT },
       expect.any(Object),
     );
-    expect(sendSpy).toHaveBeenCalledWith(
+    expect(sendSpy).not.toHaveBeenCalledWith(
+      501,
+      'Runtime.enable',
+      expect.anything(),
+      expect.anything(),
+    );
+    expect(sendSpy).not.toHaveBeenCalledWith(
       501,
       'Runtime.addBinding',
-      { name: BEFOREUNLOAD_BINDING },
-      expect.any(Object),
+      expect.anything(),
+      expect.anything(),
     );
   });
 
@@ -223,19 +224,21 @@ describe('dialog-tracker beforeunload handling (agent tabs vs owner tabs)', () =
     expect(await isAgentOwnedTab(882)).toBe(false);
   });
 
-  it('records beforeunload via Runtime.bindingCalled only for agent tabs', () => {
-    registerAgentTab(601);
-    handleDebuggerEvent({ tabId: 601 }, 'Runtime.bindingCalled', {
-      name: BEFOREUNLOAD_BINDING,
-      payload: '1',
-    });
-    expect(consumeBeforeUnloadAccepted(601)).toBe(true);
+  it('cancels watch release timer when a watched tab is removed', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(cdpSessionManager, 'attach').mockResolvedValue(undefined);
+      vi.spyOn(cdpSessionManager, 'sendCommand').mockResolvedValue(undefined);
+      const detachSpy = vi.spyOn(cdpSessionManager, 'detach').mockResolvedValue(undefined);
 
-    handleDebuggerEvent({ tabId: 602 }, 'Runtime.bindingCalled', {
-      name: BEFOREUNLOAD_BINDING,
-      payload: '1',
-    });
-    expect(consumeBeforeUnloadAccepted(602)).toBe(false);
+      await ensureDialogWatch(605);
+      handleTabRemoved(605);
+
+      await vi.advanceTimersByTimeAsync(70_000);
+      expect(detachSpy).not.toHaveBeenCalledWith(605, 'dialog-watch');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
