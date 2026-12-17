@@ -88,6 +88,7 @@ import type { AgentIdentity } from './agent-identity';
 import {
   getProfileIdleMinutes,
   markSessionClosed,
+  releaseTabToPerson,
   safeAutoCloseTab,
   scheduleBridgeSweep,
   sweepBridgeTabs,
@@ -700,9 +701,14 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
   };
   let closed = false;
 
-  const closeLeaseTab = async (lease: TabLease): Promise<string | null> => {
+  const closeLeaseTab = async (
+    lease: TabLease,
+  ): Promise<{ error: string | null; beforeunloadAccepted: boolean }> => {
     if (viewerStreamManager.isHeld(lease.profile, lease.tabId)) {
-      return 'a person has control of this tab; retry later';
+      return {
+        error: 'a person has control of this tab: it stays open',
+        beforeunloadAccepted: false,
+      };
     }
     try {
       const reply = await profileRegistry.sendRequest(
@@ -711,9 +717,22 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
         NativeMessageType.AGENT_TAB_CLOSE,
         15000,
       );
-      return reply?.status === 'success' ? null : reply?.error || 'the extension refused';
+      if (reply?.status !== 'success') {
+        return { error: reply?.error || 'the extension refused', beforeunloadAccepted: false };
+      }
+      if (reply?.data?.skipped === 'kept') {
+        return { error: 'a person took this tab: it stays open', beforeunloadAccepted: false };
+      }
+      // A page that asked to stay can outlive the close: the tab is still open.
+      if (reply?.data?.gone === false) {
+        return {
+          error: 'the tab is still open (its page may be asking to stay)',
+          beforeunloadAccepted: false,
+        };
+      }
+      return { error: null, beforeunloadAccepted: reply?.data?.beforeunload_accepted === true };
     } catch (err: any) {
-      return err?.message || String(err);
+      return { error: err?.message || String(err), beforeunloadAccepted: false };
     }
   };
 
@@ -744,7 +763,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       if (data?.skipped === 'kept') {
         return {
           status: 'kept',
-          reason: 'pinned or on the keep list: left open, lease released',
+          reason: 'pinned, on the keep list or taken by a person: left open, lease released',
           release: true,
         };
       }
@@ -770,6 +789,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
     closeTrackedTab: (profile, tabId, lastUsed) =>
       safeAutoCloseTab(profile, tabId, { kind: 'tracked', lastUsed }),
     rescan: () => scheduleBridgeSweep(),
+    releaseTab: (profile, tabId) => releaseTabToPerson(profile, tabId),
   });
 
   /**
@@ -984,12 +1004,20 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
     scheduleBridgeSweep();
     // An adopted tab stays open unless the caller explicitly asks to close it.
     const keep = lease.adopted ? args.keep_tab !== false : args.keep_tab === true;
-    const closeError = keep ? null : await closeLeaseTab(lease);
+    // A kept tab is the person's from now on: the extension disarms its
+    // beforeunload guard before this call answers (an older one just declines).
+    if (keep) await releaseTabToPerson(lease.profile, lease.tabId);
+    const close = keep ? null : await closeLeaseTab(lease);
+    const closeError = close?.error ?? null;
+    // A tab that stayed open with no lease left is the person's from now on.
+    if (closeError) await releaseTabToPerson(lease.profile, lease.tabId);
     return leaseResult({
       released: lease.lease,
       tabId: lease.tabId,
       tab_closed: !keep && closeError === null,
       ...(closeError ? { close_error: closeError } : {}),
+      // The close went through over a "Leave site?" prompt: unsaved input was dropped.
+      ...(close?.beforeunloadAccepted ? { beforeunload_accepted: true } : {}),
     });
   };
 

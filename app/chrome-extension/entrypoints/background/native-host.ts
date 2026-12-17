@@ -19,8 +19,11 @@ import {
   navigateAgentTab,
   openAgentTab,
   pasteAgentTab,
+  releaseAgentTab,
+  syncBridgeRun,
 } from './agent-tabs';
 import { runWatchProbe } from './watch-probe';
+import { setBridgeHandsTabsBack } from './tools/browser/dialog-tracker';
 import { applyBridgeModulesState, clearModuleStates, moduleExplicitlyOn } from './extension-module';
 import { answerModuleBridgeRequest, findModuleBridgeRequest } from './module-bridge-requests';
 import { EXTENSION_MODULES } from './modules';
@@ -493,7 +496,8 @@ async function connectWebSocket(port: number): Promise<boolean> {
       };
       void saveServerStatus(currentServerStatus);
       broadcastServerStatusChange(currentServerStatus);
-      void tabHygieneSync.pushCurrent();
+      // A bridge that restarted holds none of the old leases: their tabs go back to the person.
+      void syncBridgeRun(() => tabHygieneSync.pushCurrent());
 
       resolve(true);
     };
@@ -571,7 +575,8 @@ async function connectWebSocket(port: number): Promise<boolean> {
             message.type === NativeMessageType.AGENT_TAB_INFO ||
             message.type === NativeMessageType.AGENT_TAB_NAVIGATE ||
             message.type === NativeMessageType.AGENT_TAB_PASTE ||
-            message.type === NativeMessageType.AGENT_TAB_GROUP) &&
+            message.type === NativeMessageType.AGENT_TAB_GROUP ||
+            message.type === NativeMessageType.AGENT_TAB_RELEASE) &&
           message.requestId
         ) {
           let payload: Record<string, unknown>;
@@ -587,10 +592,12 @@ async function connectWebSocket(port: number): Promise<boolean> {
                       ? await pasteAgentTab(message.payload ?? {})
                       : message.type === NativeMessageType.AGENT_TAB_GROUP
                         ? await groupAgentTabs(message.payload ?? {})
-                        : await closeAgentTab(message.payload?.tabId, {
-                            skipIfFocused: message.payload?.skip_if_focused === true,
-                            skipIfKept: message.payload?.skip_if_kept === true,
-                          });
+                        : message.type === NativeMessageType.AGENT_TAB_RELEASE
+                          ? await releaseAgentTab(message.payload ?? {})
+                          : await closeAgentTab(message.payload?.tabId, {
+                              skipIfFocused: message.payload?.skip_if_focused === true,
+                              skipIfKept: message.payload?.skip_if_kept === true,
+                            });
             payload = { status: 'success', data };
           } catch (error) {
             payload = {
@@ -669,6 +676,8 @@ async function connectWebSocket(port: number): Promise<boolean> {
       isWsConnecting = false;
       bridgeRequests.rejectAll('the bridge connection closed');
       void viewerCapture.stopAll();
+      // Until the next bridge says it hands tabs back, no guard is armed.
+      setBridgeHandsTabsBack(false);
 
       // If we didn't initiate a manual disconnect, handle reconnection
       if (!manualDisconnect && autoConnectEnabled) {

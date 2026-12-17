@@ -382,7 +382,7 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
   {
     name: CORE_TOOL_NAMES.BROWSER.NAVIGATE,
     description:
-      'Navigate to a URL, refresh the current tab, or navigate browser history (back/forward)',
+      "Navigate to a URL, refresh the current tab, or navigate browser history (back/forward). A tab a person took (Cancel on Chrome's debugging bar, a drag out of the agents window) answers taken_by_person: open a new tab.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -735,7 +735,7 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
   {
     name: CORE_TOOL_NAMES.BROWSER.RELEASE_TAB,
     description:
-      'End a lease from chrome_lease_tab and close its tab (keep_tab:true leaves the tab open). Call it when the agent is done.',
+      'End a lease from chrome_lease_tab and close its tab (keep_tab:true leaves the tab open). Call it when the agent is done. The answer says tab_closed:false with close_error when a person took the tab or its page kept it open, and beforeunload_accepted:true when the close dropped a "Leave site?" prompt.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -993,7 +993,7 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
   {
     name: CORE_TOOL_NAMES.BROWSER.CLOSE_TABS,
     description:
-      'Close browser tabs by tabIds or by exact url. Pass one of them: a call with neither is refused (it used to close the active tab, which under parallel agents is another agent tab). For a leased tab use chrome_release_tab.',
+      'Close browser tabs by tabIds or by exact url. Pass one of them: a call with neither is refused (it used to close the active tab, which under parallel agents is another agent tab). For a leased tab use chrome_release_tab. The answer lists keptTabIds for tabs a person took (left open) and beforeunload_accepted:true when a close dropped a "Leave site?" prompt.',
     inputSchema: {
       type: 'object',
       properties: {

@@ -17,7 +17,16 @@
  */
 
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
-import { isAgentOwnedTab, isAgentOwnedTabSync } from '../../agent-tab-registry';
+import {
+  hydrateAgentTabRegistry,
+  isAgentOwnedTab,
+  isAgentOwnedTabSync,
+  getCachedAgentWindowId,
+  isReleasedAgentTab,
+  onUntrustedAgentTabsDropped,
+  releaseAgentTabOwnership,
+} from '../../agent-tab-registry';
+import { isHeldTab, onHoldStart } from '../../held-tabs';
 
 export interface TrackedDialog {
   type: string;
@@ -32,14 +41,23 @@ export interface TrackedDialog {
  * beforeunload never triggers Chrome's native "Leave site?" prompt or surfaces
  * a minimized agents window.
  *
- * Page beforeunload handlers are still probed with a synthetic event via
- * __mokutabCheckAndClearBeforeUnload (called before explicit navigate/close) so
- * we can tell the agent when unsaved input (e.g. a dirty Slack composer) was
- * dropped, without enabling the CDP Runtime domain on watched tabs.
+ * A capture listener stops every real beforeunload event, and the page's own
+ * window.addEventListener('beforeunload', ...) listeners are kept aside instead
+ * of being registered. __mokutabCheckAndClearBeforeUnload probes them and
+ * window.onbeforeunload with a synthetic event (called before an explicit
+ * navigate or close) so the agent can be told that unsaved input was dropped;
+ * it changes nothing in the page. It returns null once the guard is disarmed.
+ *
+ * __mokutabDisarmBeforeUnloadGuard undoes all of it when the tab stops being
+ * agent-owned: the capture listener goes, window.addEventListener and
+ * removeEventListener are the page's again, and the listeners kept aside are
+ * registered for real, in order and with their original options, so the page's
+ * prompts work as if the guard had never been there.
  */
 export const BEFOREUNLOAD_GUARD_SCRIPT = `(() => {
   const FLAG = '__mokutabBeforeUnloadGuard';
   const CHECK_FN = '__mokutabCheckAndClearBeforeUnload';
+  const DISARM_FN = '__mokutabDisarmBeforeUnloadGuard';
   if (window[FLAG]) return;
   try {
     Object.defineProperty(window, FLAG, { value: true, configurable: true });
@@ -47,13 +65,31 @@ export const BEFOREUNLOAD_GUARD_SCRIPT = `(() => {
     window[FLAG] = true;
   }
 
+  let disarmed = false;
   const listeners = [];
-  const origAdd = window.addEventListener.bind(window);
-  const origRemove = window.removeEventListener.bind(window);
+  const nativeAdd = window.addEventListener;
+  const nativeRemove = window.removeEventListener;
+  // Normally inherited from EventTarget.prototype; kept to put back exactly.
+  const ownAdd = Object.getOwnPropertyDescriptor(window, 'addEventListener');
+  const ownRemove = Object.getOwnPropertyDescriptor(window, 'removeEventListener');
 
-  function normalizeCapture(options) {
+  function restoreOwn(name, wrapper, own) {
+    // A page that wrapped our wrapper keeps its own: ours pass through now.
+    if (window[name] !== wrapper) return;
+    if (own) Object.defineProperty(window, name, own);
+    else delete window[name];
+  }
+
+  function captureOf(options) {
     if (typeof options === 'boolean') return options;
     return Boolean(options && options.capture);
+  }
+
+  function findEntry(listener, capture) {
+    for (let i = 0; i < listeners.length; i++) {
+      if (listeners[i].listener === listener && listeners[i].capture === capture) return i;
+    }
+    return -1;
   }
 
   function runProbe() {
@@ -79,9 +115,6 @@ export const BEFOREUNLOAD_GUARD_SCRIPT = `(() => {
     };
 
     const onbu = window.onbeforeunload;
-    try {
-      window.onbeforeunload = null;
-    } catch {}
     if (typeof onbu === 'function') {
       try {
         const ret = onbu.call(window, probe);
@@ -94,10 +127,6 @@ export const BEFOREUNLOAD_GUARD_SCRIPT = `(() => {
     const snapshot = listeners.slice();
     for (let i = 0; i < snapshot.length; i++) {
       const entry = snapshot[i];
-      if (entry.once) {
-        const idx = listeners.indexOf(entry);
-        if (idx !== -1) listeners.splice(idx, 1);
-      }
       try {
         if (typeof entry.listener === 'function') {
           entry.listener.call(window, probe);
@@ -113,64 +142,60 @@ export const BEFOREUNLOAD_GUARD_SCRIPT = `(() => {
     return wouldPrompt;
   }
 
-  origAdd(
-    'beforeunload',
-    (event) => {
-      try {
-        event.stopImmediatePropagation();
-      } catch {}
-      runProbe();
-    },
-    true,
-  );
+  const guardListener = function (event) {
+    if (disarmed) return;
+    try {
+      event.stopImmediatePropagation();
+    } catch {}
+  };
+  nativeAdd.call(window, 'beforeunload', guardListener, true);
+
+  const wrappedAdd = function (type, listener, options) {
+    const target = this == null ? window : this;
+    if (!disarmed && type === 'beforeunload' && listener && target === window) {
+      const capture = captureOf(options);
+      const signal = options && typeof options === 'object' ? options.signal : undefined;
+      if (signal && signal.aborted) return;
+      if (findEntry(listener, capture) !== -1) return;
+      const entry = { listener, capture, options };
+      listeners.push(entry);
+      if (signal && typeof signal.addEventListener === 'function') {
+        signal.addEventListener(
+          'abort',
+          () => {
+            const idx = listeners.indexOf(entry);
+            if (idx !== -1) listeners.splice(idx, 1);
+          },
+          { once: true },
+        );
+      }
+      return;
+    }
+    return nativeAdd.call(target, type, listener, options);
+  };
+
+  const wrappedRemove = function (type, listener, options) {
+    const target = this == null ? window : this;
+    if (!disarmed && type === 'beforeunload' && listener && target === window) {
+      const idx = findEntry(listener, captureOf(options));
+      if (idx !== -1) {
+        listeners.splice(idx, 1);
+        return;
+      }
+    }
+    return nativeRemove.call(target, type, listener, options);
+  };
 
   try {
     Object.defineProperty(window, 'addEventListener', {
       configurable: true,
       writable: true,
-      value: function (type, listener, options) {
-        if (type === 'beforeunload' && listener) {
-          const capture = normalizeCapture(options);
-          const once = Boolean(options && typeof options === 'object' && options.once);
-          const exists = listeners.some(
-            (e) => e.listener === listener && e.capture === capture,
-          );
-          if (!exists) {
-            listeners.push({ listener, capture, once });
-          }
-          if (options && typeof options === 'object' && options.signal) {
-            const sig = options.signal;
-            const remove = () => {
-              const idx = listeners.findIndex(
-                (e) => e.listener === listener && e.capture === capture,
-              );
-              if (idx !== -1) listeners.splice(idx, 1);
-            };
-            if (sig.aborted) {
-              remove();
-            } else if (typeof sig.addEventListener === 'function') {
-              sig.addEventListener('abort', remove, { once: true });
-            }
-          }
-          return;
-        }
-        return origAdd(type, listener, options);
-      },
+      value: wrappedAdd,
     });
     Object.defineProperty(window, 'removeEventListener', {
       configurable: true,
       writable: true,
-      value: function (type, listener, options) {
-        if (type === 'beforeunload' && listener) {
-          const capture = normalizeCapture(options);
-          const idx = listeners.findIndex(
-            (e) => e.listener === listener && e.capture === capture,
-          );
-          if (idx !== -1) listeners.splice(idx, 1);
-          return;
-        }
-        return origRemove(type, listener, options);
-      },
+      value: wrappedRemove,
     });
   } catch {}
 
@@ -178,22 +203,124 @@ export const BEFOREUNLOAD_GUARD_SCRIPT = `(() => {
     Object.defineProperty(window, CHECK_FN, {
       configurable: true,
       value: function () {
-        const wouldPrompt = runProbe();
-        listeners.length = 0;
-        return wouldPrompt;
+        return disarmed ? null : runProbe();
       },
     });
+    Object.defineProperty(window, DISARM_FN, {
+      configurable: true,
+      value: function () {
+        if (disarmed) return false;
+        disarmed = true;
+        try {
+          nativeRemove.call(window, 'beforeunload', guardListener, true);
+        } catch {}
+        try {
+          restoreOwn('addEventListener', wrappedAdd, ownAdd);
+          restoreOwn('removeEventListener', wrappedRemove, ownRemove);
+        } catch {}
+        const pending = listeners.splice(0, listeners.length);
+        for (let i = 0; i < pending.length; i++) {
+          try {
+            nativeAdd.call(window, 'beforeunload', pending[i].listener, pending[i].options);
+          } catch {}
+        }
+        return true;
+      },
+    });
+  } catch {}
+
+  // A document that goes into the back/forward cache drops its guard: whoever
+  // goes back to it may be a person, and no disarm reaches a cached document.
+  try {
+    nativeAdd.call(
+      window,
+      'pagehide',
+      function (event) {
+        if (event && event.persisted) {
+          try {
+            window[DISARM_FN]();
+          } catch {}
+        }
+      },
+      true,
+    );
   } catch {}
 })();`;
 
 const dialogs = new Map<number, TrackedDialog>();
 const beforeUnloadAccepted = new Map<number, number>();
-const beforeUnloadGuarded = new Set<number>();
+/**
+ * The guard's new-document script in this extension's debugger session on a
+ * tab. Present only while the dialog watch holds that session; `identifier`
+ * stays null until Page.addScriptToEvaluateOnNewDocument answers.
+ */
+interface GuardScript {
+  identifier: string | null;
+  cancelled: boolean;
+}
+const guardScripts = new Map<number, GuardScript>();
+
+/**
+ * Agent tabs a person took without the viewer (Cancel on Chrome's debugging
+ * bar, a drag out of the agents window). The agent never closes them and a
+ * navigate there is refused (taken_by_person); their prompts are the person's:
+ * never auto-accepted, and no guard is armed in them. A drag back into the
+ * agents window ends the mark.
+ */
+const takenByPerson = new Set<number>();
+const TAKEN_TAB_IDS_KEY = 'agentTakenTabIds';
+
+function persistTakenTabs(): void {
+  try {
+    void chrome.storage?.session
+      ?.set?.({ [TAKEN_TAB_IDS_KEY]: [...takenByPerson] })
+      ?.catch?.(() => undefined);
+  } catch {
+    /* storage.session unavailable in tests */
+  }
+}
+
+/**
+ * Taken tabs outlive a service-worker restart (chrome.storage.session; after an
+ * extension reload the registry no longer trusts the tab, see
+ * onUntrustedAgentTabsDropped, and a browser restart starts over).
+ */
+const takenTabsLoaded: Promise<void> = (async () => {
+  try {
+    const stored = await chrome.storage?.session?.get?.(TAKEN_TAB_IDS_KEY);
+    const ids = stored?.[TAKEN_TAB_IDS_KEY];
+    if (Array.isArray(ids)) {
+      for (const id of ids) if (typeof id === 'number') takenByPerson.add(id);
+    }
+  } catch {
+    /* storage.session unavailable */
+  }
+})();
+
+/**
+ * Whether the bridge on this connection hands tabs back (its answer to the
+ * settings push carried a run id). An older bridge never sends
+ * AGENT_TAB_RELEASE, so a tab it lets go of would keep its guard: with such a
+ * bridge no guard is armed and no prompt is accepted, as before agent tabs had
+ * a guard.
+ */
+let bridgeHandsTabsBack = false;
+
+export function setBridgeHandsTabsBack(value: boolean): void {
+  bridgeHandsTabsBack = value;
+}
+
+/** Whether a person took this agent tab without the viewer. */
+export async function isTakenByPerson(tabId: number): Promise<boolean> {
+  await takenTabsLoaded;
+  return takenByPerson.has(tabId);
+}
 let listenersRegistered = false;
 
 const PING_TIMEOUT_MS = 400;
 const PROBE_EVENT_WAIT_MS = 400;
 const UNLOAD_PREP_TIMEOUT_MS = 500;
+const DISARM_TIMEOUT_MS = 2000;
 const PROBE_OWNER = 'dialog-probe';
 
 export function recordBeforeUnloadAccepted(tabId: number): void {
@@ -223,7 +350,12 @@ export function handleDebuggerEvent(
   if (method === 'Page.javascriptDialogOpening') {
     const type = String(params?.type ?? 'alert');
     const message = String(params?.message ?? '');
-    if (type === 'beforeunload' && isAgentOwnedTabSync(tabId)) {
+    if (
+      type === 'beforeunload' &&
+      bridgeHandsTabsBack &&
+      isAgentOwnedTabSync(tabId) &&
+      !takenByPerson.has(tabId)
+    ) {
       recordBeforeUnloadAccepted(tabId);
       cdpSessionManager
         .sendCommand(tabId, 'Page.handleJavaScriptDialog', { accept: true })
@@ -244,7 +376,8 @@ export function handleDebuggerEvent(
 /** chrome.tabs.onRemoved handler: forget dialog state and cancel idle watch timer. */
 export function handleTabRemoved(tabId: number): void {
   dialogs.delete(tabId);
-  beforeUnloadGuarded.delete(tabId);
+  if (takenByPerson.delete(tabId)) persistTakenTabs();
+  forgetGuardScript(tabId);
   cancelWatchTimer(tabId);
   watching.delete(tabId);
 }
@@ -311,8 +444,12 @@ function scheduleWatchRelease(tabId: number): void {
         return;
       }
       if (!watching.delete(tabId)) return;
-      beforeUnloadGuarded.delete(tabId);
-      cdpSessionManager.detach(tabId, WATCH_OWNER).catch(() => undefined);
+      // Another owner (the viewer) can keep the debugger session alive, and
+      // the guard script with it: take the script out before letting go.
+      void removeGuardScript(tabId)
+        .catch(() => undefined)
+        .then(() => cdpSessionManager.detach(tabId, WATCH_OWNER))
+        .catch(() => undefined);
     }, WATCH_IDLE_MS),
   );
 }
@@ -335,21 +472,77 @@ async function attachWatch(tabId: number): Promise<void> {
   await pending;
 }
 
-async function armBeforeUnloadGuardOnAttachedTab(tabId: number): Promise<void> {
-  if (beforeUnloadGuarded.has(tabId)) return;
-  beforeUnloadGuarded.add(tabId);
-  try {
-    await Promise.race([
-      cdpSessionManager.sendCommand(
+/** The session's script is gone with it (detach, closed tab): nothing to remove. */
+function forgetGuardScript(tabId: number): void {
+  const script = guardScripts.get(tabId);
+  if (!script) return;
+  script.cancelled = true;
+  guardScripts.delete(tabId);
+}
+
+async function removeScriptById(tabId: number, identifier: string): Promise<void> {
+  // Only through a session we still hold: sendCommand would otherwise attach
+  // the debugger just to remove a script that died with the old session.
+  if (!cdpSessionManager.isAttached(tabId)) return;
+  await Promise.race([
+    cdpSessionManager
+      .sendCommand(
         tabId,
-        'Page.addScriptToEvaluateOnNewDocument',
-        { source: BEFOREUNLOAD_GUARD_SCRIPT },
+        'Page.removeScriptToEvaluateOnNewDocument',
+        { identifier },
         { timeoutMs: WATCH_ENABLE_TIMEOUT_MS },
-      ),
-      delay(WATCH_ENABLE_TIMEOUT_MS),
-    ]);
-  } catch {
-    beforeUnloadGuarded.delete(tabId);
+      )
+      .catch(() => undefined),
+    delay(WATCH_ENABLE_TIMEOUT_MS),
+  ]);
+}
+
+/**
+ * Take the guard's new-document script out of the tab's debugger session, so
+ * no later document in the tab gets the guard. A script still being added is
+ * removed as soon as Chrome answers with its identifier. Never throws.
+ */
+async function removeGuardScript(tabId: number): Promise<void> {
+  const script = guardScripts.get(tabId);
+  if (!script) return;
+  script.cancelled = true;
+  guardScripts.delete(tabId);
+  if (script.identifier) await removeScriptById(tabId, script.identifier);
+}
+
+async function armBeforeUnloadGuardOnAttachedTab(tabId: number): Promise<void> {
+  // A person may have taken the tab while the caller was checking ownership.
+  if (!bridgeHandsTabsBack || guardScripts.has(tabId) || takenByPerson.has(tabId)) return;
+  const script: GuardScript = { identifier: null, cancelled: false };
+  guardScripts.set(tabId, script);
+  const added = cdpSessionManager
+    .sendCommand<{
+      identifier?: unknown;
+    }>(
+      tabId,
+      'Page.addScriptToEvaluateOnNewDocument',
+      { source: BEFOREUNLOAD_GUARD_SCRIPT },
+      { timeoutMs: WATCH_ENABLE_TIMEOUT_MS },
+    )
+    .then(
+      (reply) => {
+        const identifier = typeof reply?.identifier === 'string' ? reply.identifier : null;
+        if (script.cancelled) {
+          // Disarmed while the add was in flight: undo it.
+          if (identifier) return removeScriptById(tabId, identifier);
+          return undefined;
+        }
+        script.identifier = identifier;
+        return undefined;
+      },
+      () => {
+        if (guardScripts.get(tabId) === script) guardScripts.delete(tabId);
+      },
+    );
+  await Promise.race([added, delay(WATCH_ENABLE_TIMEOUT_MS)]);
+  // A hold, a release or a take that landed while the script was being added.
+  if (!script.cancelled && (takenByPerson.has(tabId) || !(await isAgentOwnedTab(tabId)))) {
+    await removeGuardScript(tabId);
   }
 }
 
@@ -364,7 +557,8 @@ export async function ensureDialogWatch(tabId: number): Promise<void> {
         .catch(() => undefined),
       delay(WATCH_ENABLE_TIMEOUT_MS),
     ]);
-    if (await isAgentOwnedTab(tabId)) {
+    await takenTabsLoaded;
+    if (!takenByPerson.has(tabId) && (await isAgentOwnedTab(tabId))) {
       await armBeforeUnloadGuardOnAttachedTab(tabId);
     }
   } catch {
@@ -375,16 +569,23 @@ export async function ensureDialogWatch(tabId: number): Promise<void> {
 }
 
 /**
- * In-page helper (plain synchronous JS, no outer closures): probes and clears
- * any beforeunload handler on the current document and returns true if one
- * would have prompted the user.
+ * In-page helper (plain synchronous JS, no outer closures): returns true when a
+ * beforeunload handler on the current document would have prompted.
+ *
+ * With an armed guard it only probes: the guard swallows the real event. With
+ * no guard (or a disarmed one) it probes window.onbeforeunload and clears it so
+ * the coming navigation does not prompt, keeping the handler aside so a later
+ * disarm can put it back if the page stays. Listeners added with
+ * addEventListener cannot be seen without the guard; their prompt is accepted
+ * through the CDP dialog watch instead.
  */
 export function checkAndClearBeforeUnloadInPage(): boolean {
   const win = window as unknown as Record<string, unknown>;
   const checkFn = win.__mokutabCheckAndClearBeforeUnload;
   if (typeof checkFn === 'function') {
     try {
-      return Boolean((checkFn as () => unknown)());
+      const armed = (checkFn as () => unknown)();
+      if (armed === true || armed === false) return armed;
     } catch {
       return false;
     }
@@ -410,22 +611,242 @@ export function checkAndClearBeforeUnloadInPage(): boolean {
     },
   };
   const onbu = window.onbeforeunload;
+  if (typeof onbu !== 'function') return false;
+  try {
+    Object.defineProperty(window, '__mokutabStashedOnBeforeUnload', {
+      value: onbu,
+      configurable: true,
+      writable: true,
+    });
+  } catch {
+    /* ignore */
+  }
   try {
     window.onbeforeunload = null;
   } catch {
     /* ignore */
   }
-  if (typeof onbu === 'function') {
+  try {
+    const ret = onbu.call(window, probe as unknown as BeforeUnloadEvent);
+    if (probe.defaultPrevented || rvSet || (ret !== undefined && ret !== null)) {
+      wouldPrompt = true;
+    }
+  } catch {
+    /* ignore */
+  }
+  return wouldPrompt;
+}
+
+/**
+ * In-page helper (plain synchronous JS, no outer closures): undo everything
+ * this extension did to beforeunload in the current document, so the page's
+ * own prompts work again. Returns true when something was restored.
+ */
+export function disarmBeforeUnloadGuardInPage(): boolean {
+  const win = window as unknown as Record<string, unknown>;
+  let restored = false;
+  const disarm = win.__mokutabDisarmBeforeUnloadGuard;
+  if (typeof disarm === 'function') {
     try {
-      const ret = onbu.call(window, probe as unknown as BeforeUnloadEvent);
-      if (probe.defaultPrevented || rvSet || (ret !== undefined && ret !== null)) {
-        wouldPrompt = true;
-      }
+      restored = (disarm as () => unknown)() === true;
     } catch {
       /* ignore */
     }
   }
-  return wouldPrompt;
+  const stashed = win.__mokutabStashedOnBeforeUnload;
+  if (typeof stashed === 'function') {
+    try {
+      delete win.__mokutabStashedOnBeforeUnload;
+    } catch {
+      /* ignore */
+    }
+    // A handler the page set since then wins.
+    if (window.onbeforeunload === null) {
+      try {
+        window.onbeforeunload = stashed as (
+          this: WindowEventHandlers,
+          ev: BeforeUnloadEvent,
+        ) => unknown;
+        restored = true;
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  return restored;
+}
+
+/**
+ * The tab stops being agent-owned (released to a person, or held in the
+ * viewer): take the guard's new-document script out of the debugger session
+ * and disarm the guard in the live document of every frame through
+ * chrome.scripting, which needs no debugger. With `releaseWatch` the dialog
+ * watch lets go of the tab too. Resolves the number of frames where something
+ * was restored. Never throws.
+ */
+export async function disarmBeforeUnloadGuard(
+  tabId: number,
+  options: { releaseWatch?: boolean } = {},
+): Promise<number> {
+  if (typeof tabId !== 'number') return 0;
+  clearBeforeUnloadAccepted(tabId);
+  await removeGuardScript(tabId).catch(() => undefined);
+  if (options.releaseWatch && dialogs.get(tabId)?.confirmed !== true) {
+    cancelWatchTimer(tabId);
+    if (watching.delete(tabId)) {
+      await cdpSessionManager.detach(tabId, WATCH_OWNER).catch(() => undefined);
+    } else if (!cdpSessionManager.isAttached(tabId) && (await debuggerAttachedTo(tabId))) {
+      // A worker that restarted lost its handle on the session and on the guard
+      // script in it: ending the session removes the script. Only this
+      // extension's own session can be detached from here.
+      try {
+        await chrome.debugger.detach({ tabId });
+      } catch {
+        /* not attached by this extension, or already gone */
+      }
+    }
+  }
+  try {
+    const exec = chrome.scripting?.executeScript;
+    if (typeof exec !== 'function') return 0;
+    const results = await Promise.race([
+      exec({
+        target: { tabId, allFrames: true },
+        world: 'MAIN',
+        func: disarmBeforeUnloadGuardInPage,
+      }).catch(() => []),
+      delay(DISARM_TIMEOUT_MS).then(() => []),
+    ]);
+    return Array.isArray(results) ? results.filter((r) => r?.result === true).length : 0;
+  } catch {
+    return 0;
+  }
+}
+
+// A person taking a tab in the viewer gets the page's own prompts for as long
+// as the hold lasts. The registry entry stays, so the agent's next navigate or
+// close after the hold arms the guard again.
+onHoldStart((tabId) => {
+  void disarmBeforeUnloadGuard(tabId);
+});
+
+/**
+ * A person took an agent tab without the viewer: its page gets its own prompts
+ * back and a "Leave site?" dialog there is theirs to answer. The agent never
+ * closes it or navigates it; the agent's close or release hands it to the
+ * person for good. Resolves the number of frames where something was restored.
+ */
+export async function handAgentTabToPersonForNow(tabId: number): Promise<number> {
+  await takenTabsLoaded;
+  takenByPerson.add(tabId);
+  persistTakenTabs();
+  return disarmBeforeUnloadGuard(tabId, { releaseWatch: true });
+}
+
+/**
+ * Cancel on the debugging bar stops every session of this extension. Agent
+ * tabs a person can see are handed over; tabs in the agents window keep their
+ * guard while it is minimized (nobody types there). Never throws.
+ */
+async function takeFromAgentOnCancel(tabId: number): Promise<void> {
+  try {
+    // A worker woken by this event has not read its registry yet.
+    await hydrateAgentTabRegistry();
+    if (!isAgentOwnedTabSync(tabId)) return;
+    const tab = await chrome.tabs.get(tabId);
+    const agentsWindow = getCachedAgentWindowId();
+    if (agentsWindow !== null && tab?.windowId === agentsWindow) {
+      let minimized = false;
+      try {
+        minimized = (await chrome.windows.get(agentsWindow))?.state === 'minimized';
+      } catch {
+        /* unreadable: the person may see it */
+      }
+      if (minimized) return;
+    }
+    await handAgentTabToPersonForNow(tabId);
+  } catch {
+    /* tab gone */
+  }
+}
+
+/**
+ * A close of the agent's reached a tab a person took: the tab stays open and is
+ * the person's from now on (unregistered, its guard disarmed). True when the
+ * tab was taken, so the caller must not close it.
+ */
+export async function keepTakenTabForPerson(tabId: number): Promise<boolean> {
+  if (!(await isTakenByPerson(tabId))) return false;
+  releaseAgentTabOwnership(tabId);
+  await disarmBeforeUnloadGuard(tabId, { releaseWatch: true });
+  return true;
+}
+
+/** A taken tab a person put back into the agents window is the agent's again. */
+export async function clearTakenMark(tabId: number): Promise<void> {
+  await takenTabsLoaded;
+  if (takenByPerson.delete(tabId)) persistTakenTabs();
+}
+
+/** Whether any debugger is attached to the tab (true when that cannot be told). */
+async function debuggerAttachedTo(tabId: number): Promise<boolean> {
+  try {
+    const targets = await chrome.debugger.getTargets();
+    return targets.some((target) => target.tabId === tabId && target.attached);
+  } catch {
+    return true;
+  }
+}
+
+// An extension reload or update keeps only the agents window's tabs as agent
+// tabs: a page in any other tab it had may still carry a live guard.
+onUntrustedAgentTabsDropped((tabIds) => {
+  for (const tabId of tabIds) void disarmBeforeUnloadGuard(tabId);
+});
+
+/**
+ * Disarm the guard in a frame that just committed, when the tab is a person's
+ * (held, taken, or released by the agents) and a debugger session that may
+ * still hold a guard script is attached. A no-op where there is no guard.
+ * Never throws.
+ */
+async function disarmCommittedFrameOfPersonTab(tabId: number, frameId: number): Promise<void> {
+  try {
+    await takenTabsLoaded;
+    if (!isHeldTab(tabId) && !takenByPerson.has(tabId)) {
+      await hydrateAgentTabRegistry();
+      if (!isReleasedAgentTab(tabId)) return;
+    }
+    // Only a debugger session can have left a guard script behind.
+    if (!(await debuggerAttachedTo(tabId))) return;
+    const exec = chrome.scripting?.executeScript;
+    if (typeof exec !== 'function') return;
+    await Promise.race([
+      exec({
+        target: { tabId, frameIds: [frameId] },
+        world: 'MAIN',
+        func: disarmBeforeUnloadGuardInPage,
+      }).catch(() => []),
+      delay(DISARM_TIMEOUT_MS),
+    ]);
+  } catch {
+    /* scripting unavailable */
+  }
+}
+
+// A guard script whose identifier this worker no longer knows (it restarted,
+// or an add timed out after Chrome applied it) would arm every new document of
+// a tab a person has: each new document of such a tab is disarmed.
+try {
+  chrome.webNavigation.onCommitted.addListener((details) => {
+    if (typeof details?.tabId !== 'number' || details.tabId < 0) return;
+    void disarmCommittedFrameOfPersonTab(
+      details.tabId,
+      typeof details.frameId === 'number' ? details.frameId : 0,
+    );
+  });
+} catch {
+  /* webNavigation unavailable in tests */
 }
 
 /**
@@ -434,7 +855,14 @@ export function checkAndClearBeforeUnloadInPage(): boolean {
  * records whether unsaved input would have triggered a prompt. Never throws.
  */
 export async function prepareAgentTabForUnload(tabId: number): Promise<boolean> {
+  // A bridge that hands no tabs back may leave this tab to a person: its page
+  // keeps its own handlers.
+  if (!bridgeHandsTabsBack) return false;
   if (!(await isAgentOwnedTab(tabId))) return false;
+  await takenTabsLoaded;
+  // A tab a person took keeps its prompts: a navigate there is refused and a
+  // close looks again right before closing and keeps the tab open.
+  if (takenByPerson.has(tabId)) return false;
   try {
     const exec = chrome.scripting?.executeScript;
     if (typeof exec !== 'function') return false;
@@ -462,11 +890,15 @@ export function isDialogWatched(tabId: number): boolean {
 }
 
 try {
-  chrome.debugger.onDetach.addListener((source) => {
+  chrome.debugger.onDetach.addListener((source, reason) => {
     if (typeof source.tabId === 'number') {
       cancelWatchTimer(source.tabId);
       watching.delete(source.tabId);
-      beforeUnloadGuarded.delete(source.tabId);
+      forgetGuardScript(source.tabId);
+      // The person pressed Cancel on Chrome's debugging bar (it stops every
+      // session of this extension): the pages a person can see get their own
+      // prompts back.
+      if (reason === 'canceled_by_user') void takeFromAgentOnCancel(source.tabId);
     }
   });
 } catch {
@@ -476,7 +908,9 @@ try {
 /** Test seam. */
 export async function __resetBeforeUnloadStateForTest(): Promise<void> {
   beforeUnloadAccepted.clear();
-  beforeUnloadGuarded.clear();
+  takenByPerson.clear();
+  for (const script of guardScripts.values()) script.cancelled = true;
+  guardScripts.clear();
   for (const timer of watchTimers.values()) clearTimeout(timer);
   watchTimers.clear();
   const ids = [...watching];

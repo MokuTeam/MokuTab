@@ -4,6 +4,7 @@
  * auto-closing.
  */
 
+import { randomUUID } from 'node:crypto';
 import { NativeMessageType, type TabHygieneSettingPayload } from '@mokuhub/mokutab-shared';
 import { profileActivity } from '../server/profile-activity';
 import { profileRegistry, type ProfileRegistry } from '../server/profile-registry';
@@ -21,6 +22,47 @@ export const USER_VISIT_SLOP_MS = 60_000;
 
 const profileIdleMinutes = new Map<string, number | null>();
 const profileRunIds = new Map<string, string>();
+
+/**
+ * This bridge process's run id, sent in the TAB_HYGIENE_SET answer. An extension
+ * that sees it change knows the leases it served are gone (a restart) and hands
+ * their tabs back to the person.
+ */
+export const BRIDGE_RUN_ID = randomUUID();
+
+/**
+ * Releases that could not be delivered because the profile was disconnected,
+ * per profile, with the Chrome run id their tab ids belong to.
+ */
+const pendingReleases = new Map<string, { runId: string | undefined; tabIds: Set<number> }>();
+
+function queueRelease(profile: string, tabId: number): void {
+  const runId = profileRunIds.get(profile);
+  let entry = pendingReleases.get(profile);
+  if (!entry || entry.runId !== runId) {
+    entry = { runId, tabIds: new Set() };
+    pendingReleases.set(profile, entry);
+  }
+  entry.tabIds.add(tabId);
+}
+
+/**
+ * Deliver the releases queued while the profile was away, once it reports the
+ * Chrome run they belong to. After a Chrome restart those tab ids name other
+ * tabs, so the queue is dropped instead.
+ */
+function flushPendingReleases(profile: string, runId: string): void {
+  const entry = pendingReleases.get(profile);
+  if (!entry) return;
+  pendingReleases.delete(profile);
+  if (entry.runId === undefined || entry.runId !== runId) return;
+  for (const tabId of entry.tabIds) void releaseTabToPerson(profile, tabId);
+}
+
+/** Test seam: the tab ids queued for a profile. */
+export function pendingReleasesFor(profile: string): number[] {
+  return [...(pendingReleases.get(profile)?.tabIds ?? [])];
+}
 
 let sweepTimer: NodeJS.Timeout | null = null;
 let sweepScheduledAt: number | null = null;
@@ -95,6 +137,7 @@ export function getProfileIdleMs(profile: string): number | null {
 export function clearProfileIdleMinutes(): void {
   profileIdleMinutes.clear();
   profileRunIds.clear();
+  pendingReleases.clear();
 }
 
 /** Wire extension -> bridge tab hygiene settings sync. */
@@ -107,10 +150,16 @@ export function installTabHygieneSync(deps: { registry?: ProfileRegistry } = {})
       if (raw !== null && (typeof raw !== 'number' || !Number.isFinite(raw))) {
         throw new Error('idle_close_minutes must be a number (5 to 1440, or 0 for Off) or null');
       }
-      if (typeof payload?.browser_run_id === 'string' && payload.browser_run_id.trim() !== '') {
-        updateProfileRunId(profile, payload.browser_run_id.trim());
+      const runId =
+        typeof payload?.browser_run_id === 'string' ? payload.browser_run_id.trim() : '';
+      if (runId !== '') {
+        updateProfileRunId(profile, runId);
+        flushPendingReleases(profile, runId);
       }
-      return { idle_close_minutes: setProfileIdleMinutes(profile, raw) };
+      return {
+        idle_close_minutes: setProfileIdleMinutes(profile, raw),
+        bridge_run_id: BRIDGE_RUN_ID,
+      };
     },
   );
 }
@@ -149,6 +198,44 @@ export function scheduleBridgeSweep(now = Date.now()): void {
 }
 
 type AutoCloseOutcome = 'closed' | 'forget' | 'retry';
+
+/** How long an awaited release notice may hold up chrome_release_tab. */
+export const RELEASE_NOTICE_TIMEOUT_MS = 3_000;
+
+/**
+ * Tell the profile's extension that no agent holds `tabId` any more although
+ * the tab stays open (AGENT_TAB_RELEASE): the extension stops treating it as an
+ * agent tab and disarms its beforeunload guard, so the person who works in it
+ * gets the page's own "Leave site?" prompts again. Skipped while another lease
+ * holds the tab. Best effort and never throws: an older extension answers
+ * "unknown request type" at once (one from before that answer existed times
+ * out). A profile that is away gets the release when it reconnects in the same
+ * Chrome run.
+ */
+export async function releaseTabToPerson(
+  profile: string,
+  tabId: number,
+  timeoutMs = RELEASE_NOTICE_TIMEOUT_MS,
+): Promise<boolean> {
+  if (bridgeLeases.findByTab(profile, tabId)) return false;
+  if (!profileRegistry.getConnectedProfiles().includes(profile)) {
+    queueRelease(profile, tabId);
+    return false;
+  }
+  try {
+    const reply = await profileRegistry.sendRequest(
+      profile,
+      { tabId },
+      NativeMessageType.AGENT_TAB_RELEASE,
+      timeoutMs,
+    );
+    return reply?.status === 'success' && reply?.data?.released === true;
+  } catch {
+    // Dropped mid-call: deliver it on the reconnect.
+    if (!profileRegistry.getConnectedProfiles().includes(profile)) queueRelease(profile, tabId);
+    return false;
+  }
+}
 
 /**
  * Safely close a tab for hygiene:
@@ -212,6 +299,8 @@ export async function safeAutoCloseTab(
     ) {
       return 'retry';
     }
+    // A page that asked to stay kept the tab open: it goes to the person.
+    if (reply?.data?.gone === false) return 'forget';
     return 'closed';
   } catch {
     return 'retry';
@@ -233,14 +322,20 @@ export async function sweepBridgeTabs(now = Date.now()): Promise<void> {
     const tasks: Array<Promise<void>> = [];
 
     for (const lease of expiredLeases) {
-      // Adopted tabs and Off profiles are forgotten without closing.
-      if (lease.adopted || getProfileIdleMs(lease.profile) === null) continue;
+      // Adopted tabs and Off profiles are forgotten without closing: the tab
+      // stays open, so it goes back to the person.
+      if (lease.adopted || getProfileIdleMs(lease.profile) === null) {
+        tasks.push(releaseTabToPerson(lease.profile, lease.tabId).then(() => undefined));
+        continue;
+      }
       const runIdBefore = profileRunIds.get(lease.profile);
       tasks.push(
         safeAutoCloseTab(lease.profile, lease.tabId, {
           kind: 'lease',
           lastUsed: lease.last_used,
-        }).then((outcome) => {
+        }).then(async (outcome) => {
+          // Forgotten with the tab open (pinned, kept, visited by the user).
+          if (outcome === 'forget') await releaseTabToPerson(lease.profile, lease.tabId);
           if (outcome !== 'retry') return;
           if (profileRunIds.get(lease.profile) !== runIdBefore) return;
           if (bridgeLeases.get(lease.lease) || bridgeLeases.findByTab(lease.profile, lease.tabId)) {
@@ -262,7 +357,8 @@ export async function sweepBridgeTabs(now = Date.now()): Promise<void> {
         safeAutoCloseTab(tracked.profile, tracked.tabId, {
           kind: 'tracked',
           lastUsed: tracked.last_used,
-        }).then((outcome) => {
+        }).then(async (outcome) => {
+          if (outcome === 'forget') await releaseTabToPerson(tracked.profile, tracked.tabId);
           if (outcome !== 'retry') return;
           if (profileRunIds.get(tracked.profile) !== runIdBefore) return;
           if (bridgeLeases.findByTab(tracked.profile, tracked.tabId)) return;

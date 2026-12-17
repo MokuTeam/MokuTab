@@ -34,6 +34,11 @@ export interface SessionTabsDeps {
   closeTrackedTab: (profile: string, tabId: number, lastUsed: number) => Promise<Outcome>;
   /** Re-arm the idle sweep after entries were removed. */
   rescan: () => void;
+  /**
+   * Hand a tab that stays open back to the person (the extension disarms its
+   * beforeunload guard). Skips a tab another lease holds.
+   */
+  releaseTab: (profile: string, tabId: number) => Promise<unknown>;
 }
 
 function result(body: unknown, isError = false): CallToolResult {
@@ -52,6 +57,15 @@ export class SessionTabs {
   /** The session's name, or null while it has none. */
   get name(): string | null {
     return this.title;
+  }
+
+  /** No agent holds the tab any more but it stays open: give it back to the person. */
+  private async releaseToPerson(profile: string, tabId: number): Promise<void> {
+    try {
+      await this.deps.releaseTab(profile, tabId);
+    } catch {
+      // An older extension declines: it never armed a guard.
+    }
   }
 
   /** Group tabs of this session under its name; a session without a name does nothing. */
@@ -196,6 +210,7 @@ export class SessionTabs {
       const { profile, tabId } = lease;
       if (lease.adopted) {
         kept.push({ profile, tabId, reason: 'adopted tab: lease released, tab left open' });
+        tasks.push(this.releaseToPerson(profile, tabId));
         continue;
       }
       tasks.push(
@@ -224,10 +239,11 @@ export class SessionTabs {
       this.deps.tracked.untrack(tab.profile, tab.tabId);
       const { profile, tabId } = tab;
       tasks.push(
-        this.deps.closeTrackedTab(profile, tabId, tab.last_used).then((outcome) => {
+        this.deps.closeTrackedTab(profile, tabId, tab.last_used).then(async (outcome) => {
           if (outcome === 'closed')
             closed.push({ profile, tabId, reason: 'opened by this session' });
           else if (outcome === 'forget') {
+            await this.releaseToPerson(profile, tabId);
             kept.push({
               profile,
               tabId,

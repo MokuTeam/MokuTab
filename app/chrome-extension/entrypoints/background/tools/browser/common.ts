@@ -3,10 +3,13 @@ import { readTabIdleCloseMinutes, type TabIdleCloseMinutes } from '@/common/tab-
 import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES } from '@mokuhub/mokutab-shared';
 import { isAgentOwnedTab } from '../../agent-tab-registry';
+import { TAKEN_BY_PERSON_CODE, takenByPersonToolResult } from '../../held-tabs';
 import {
   clearBeforeUnloadAccepted,
   consumeBeforeUnloadAccepted,
   ensureDialogWatch,
+  isTakenByPerson,
+  keepTakenTabForPerson,
   prepareAgentTabForUnload,
 } from './dialog-tracker';
 import { captureFrameOnAction, isAutoCaptureActive } from './gif-recorder';
@@ -49,23 +52,40 @@ function mergeNotes(a?: string, b?: string): string | undefined {
 /** The JSON a navigate reply carries about the page it ended on. */
 function pageFields(page: PageReport | null, fallbackUrl?: string) {
   if (!page) return { url: fallbackUrl };
-  const dialogField = page.beforeunload_accepted
-    ? { dialog: 'beforeunload accepted' as const }
-    : {};
-  if (!page.pending_url) return { url: page.url, title: page.title, ...dialogField, page };
+  // Set only when the navigation went through over a beforeunload prompt.
+  const acceptedField = page.beforeunload_accepted ? { beforeunload_accepted: true as const } : {};
+  if (!page.pending_url) return { url: page.url, title: page.title, ...acceptedField, page };
   // url/title still name the page being left; without this an agent reads the
   // reply as "the navigation did nothing" and navigates again.
   return {
     url: page.url,
     title: page.title,
     pending_url: page.pending_url,
-    ...dialogField,
+    ...acceptedField,
     note:
       'The navigation started, but the server has not answered yet (a slow page, e.g. a PDF ' +
       'being generated), so url and title are still the previous page. Do not navigate again: ' +
       'check the tab again later (get_windows_and_tabs shows its url once it loads).',
     page,
   };
+}
+
+/**
+ * True for an about: URL with a fragment (about:blank#x, also about:blank# and
+ * case or whitespace variants), the navigation that crashes Chromium through
+ * tabs.update. Parsed the way Chrome parses it: the URL parser drops leading
+ * and trailing spaces and control characters and every tab or newline inside,
+ * so "ab\tout:blank#x" is about:blank#x too. Anything that does not parse as a
+ * URL is not about: and is left to the navigate logic.
+ */
+export function isAboutFragmentUrl(url: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(url.trim());
+  } catch {
+    return false;
+  }
+  return parsed.protocol === 'about:' && parsed.href.includes('#');
 }
 
 function buildNavigateUrlPatterns(input: string): string[] {
@@ -259,7 +279,7 @@ class NavigateTool extends BaseBrowserToolExecutor {
       // NavigationRequest::BeginNavigationImpl) when tabs.update navigates an
       // about: document to a fragment URL (e.g. about:blank#...). Refuse it
       // before calling chrome.tabs.update.
-      if (/^about:[^#]*#/i.test(url.trim())) {
+      if (isAboutFragmentUrl(url)) {
         return createErrorResponse(
           'Refusing fragment navigation on an about: URL (triggers a Chromium browser crash via tabs.update). Use a data: or http(s): URL instead.',
         );
@@ -272,6 +292,8 @@ class NavigateTool extends BaseBrowserToolExecutor {
         if (!targetTab.id) {
           return createErrorResponse('No target tab found for history navigation');
         }
+        // Refused before any focus: a tab a person took is not raised for them.
+        if (await isTakenByPerson(targetTab.id)) return takenByPersonToolResult();
 
         // Respect background flag for focus behavior
         await this.ensureFocus(targetTab, {
@@ -543,6 +565,9 @@ class NavigateTool extends BaseBrowserToolExecutor {
       // If all attempts fail, return a generic error
       return createErrorResponse('Failed to open URL: Unknown error occurred');
     } catch (error) {
+      if (error instanceof Error && error.message.includes(TAKEN_BY_PERSON_CODE)) {
+        return takenByPersonToolResult();
+      }
       if (chrome.runtime.lastError) {
         console.error(`Chrome API Error: ${chrome.runtime.lastError.message}`, error);
         return createErrorResponse(`Chrome API Error: ${chrome.runtime.lastError.message}`);
@@ -565,6 +590,40 @@ interface CloseTabsToolParams {
 /**
  * Tool for closing browser tabs
  */
+const KEPT_TAKEN_REASON = 'a person took these tabs from the agent: they stay open and are theirs';
+
+/**
+ * Prepares the tabs a close names. A tab a person took from an agent (Cancel on
+ * the debugging bar, a drag out of the agents window) is not closed: it stays
+ * open and is the person's from now on (handKeptTabsToPerson, after the close).
+ */
+async function prepareTabsForClose(ids: number[]): Promise<{ close: number[]; kept: number[] }> {
+  const kept: number[] = [];
+  const prepared: number[] = [];
+  for (const id of ids) {
+    if (await isTakenByPerson(id)) {
+      kept.push(id);
+      continue;
+    }
+    if (await isAgentOwnedTab(id)) {
+      clearBeforeUnloadAccepted(id);
+      await ensureDialogWatch(id);
+      await prepareAgentTabForUnload(id);
+    }
+    prepared.push(id);
+  }
+  // Look at all of them again right before the close: a person may have taken
+  // one while this or another tab was being prepared.
+  const takenNow = await Promise.all(prepared.map((id) => isTakenByPerson(id)));
+  const close = prepared.filter((_id, i) => !takenNow[i]);
+  kept.push(...prepared.filter((_id, i) => takenNow[i]));
+  return { close, kept };
+}
+
+async function handKeptTabsToPerson(ids: number[]): Promise<void> {
+  for (const id of ids) await keepTakenTabForPerson(id);
+}
+
 class CloseTabsTool extends BaseBrowserToolExecutor {
   name = TOOL_NAMES.BROWSER.CLOSE_TABS;
 
@@ -630,17 +689,14 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
           return createErrorResponse('Found tabs but could not get their IDs');
         }
 
-        for (const id of tabIdsToClose) {
-          if (await isAgentOwnedTab(id)) {
-            clearBeforeUnloadAccepted(id);
-            await ensureDialogWatch(id);
-            await prepareAgentTabForUnload(id);
-          }
+        const { close, kept } = await prepareTabsForClose(tabIdsToClose);
+        try {
+          if (close.length > 0) await chrome.tabs.remove(close);
+        } finally {
+          await handKeptTabsToPerson(kept);
         }
 
-        await chrome.tabs.remove(tabIdsToClose);
-
-        const beforeUnloadAccepted = tabIdsToClose.some((id) => consumeBeforeUnloadAccepted(id));
+        const beforeUnloadAccepted = close.some((id) => consumeBeforeUnloadAccepted(id));
 
         return {
           content: [
@@ -648,10 +704,11 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
               type: 'text',
               text: JSON.stringify({
                 success: true,
-                message: `Closed ${tabIdsToClose.length} tabs with URL: ${url}`,
-                closedCount: tabIdsToClose.length,
-                closedTabIds: tabIdsToClose,
-                ...(beforeUnloadAccepted ? { dialog: 'beforeunload accepted' } : {}),
+                message: `Closed ${close.length} tabs with URL: ${url}`,
+                closedCount: close.length,
+                closedTabIds: close,
+                ...(kept.length > 0 ? { keptTabIds: kept, kept_reason: KEPT_TAKEN_REASON } : {}),
+                ...(beforeUnloadAccepted ? { beforeunload_accepted: true } : {}),
               }),
             },
           ],
@@ -696,17 +753,14 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
           };
         }
 
-        for (const id of validTabIds) {
-          if (await isAgentOwnedTab(id)) {
-            clearBeforeUnloadAccepted(id);
-            await ensureDialogWatch(id);
-            await prepareAgentTabForUnload(id);
-          }
+        const { close, kept } = await prepareTabsForClose(validTabIds);
+        try {
+          if (close.length > 0) await chrome.tabs.remove(close);
+        } finally {
+          await handKeptTabsToPerson(kept);
         }
 
-        await chrome.tabs.remove(validTabIds);
-
-        const beforeUnloadAccepted = validTabIds.some((id) => consumeBeforeUnloadAccepted(id));
+        const beforeUnloadAccepted = close.some((id) => consumeBeforeUnloadAccepted(id));
 
         return {
           content: [
@@ -714,11 +768,12 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
               type: 'text',
               text: JSON.stringify({
                 success: true,
-                message: `Closed ${validTabIds.length} tabs`,
-                closedCount: validTabIds.length,
-                closedTabIds: validTabIds,
+                message: `Closed ${close.length} tabs`,
+                closedCount: close.length,
+                closedTabIds: close,
                 invalidTabIds: tabIds.filter((id) => !validTabIds.includes(id)),
-                ...(beforeUnloadAccepted ? { dialog: 'beforeunload accepted' } : {}),
+                ...(kept.length > 0 ? { keptTabIds: kept, kept_reason: KEPT_TAKEN_REASON } : {}),
+                ...(beforeUnloadAccepted ? { beforeunload_accepted: true } : {}),
               }),
             },
           ],

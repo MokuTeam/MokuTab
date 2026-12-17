@@ -80,6 +80,8 @@ sequenceDiagram
 
 **Leases.** `bridgeLeases` (`src/mcp/tab-leases.ts`) is one table for the bridge process; each router marks the leases it takes with its own session key. The router refuses a call whose tab another session leased, and adds `leasedTabs` (the profile's leased tab ids) to every `CALL_TOOL` message so the extension's `findWorkatoTab` leaves them out when a call names no tab.
 
+**Agent-owned tabs.** The extension's `agent-tab-registry.ts` counts a tab as agent-owned when a lease or a run opened it, and any tab inside the adopted shared agents window (the minimized window with the `MokuTab Agents` placeholder) counts too; a tab a lease handed back to the person (`agent_tab_release`) stops counting until it closes, and one held in the viewer stops counting only while the hold lasts (its registry entry stays, so the agent's next navigate or close arms the guard again).
+
 ## Tab resolution
 
 `findWorkatoTab()` in [`workato/tab-dispatch.ts`](../app/chrome-extension/entrypoints/background/modules/workato/tools/workato/tab-dispatch.ts) is the single gatekeeper. It resolves, in order:

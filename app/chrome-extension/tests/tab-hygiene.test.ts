@@ -70,6 +70,23 @@ describe('tab hygiene extension setting', () => {
     expect(await readTabIdleCloseMinutes(mem.storage)).toBeNull();
   });
 
+  test("pushCurrent resolves the bridge's answer, and nothing when the push failed", async () => {
+    const mem = memoryStorage({ [STORAGE_KEYS.TAB_IDLE_CLOSE_MINUTES]: 45 });
+    const push = vi.fn().mockResolvedValue({ idle_close_minutes: 45, bridge_run_id: 'run-1' });
+    const sync = createTabHygieneSync({
+      storage: mem.storage,
+      sessionStorage: memoryStorage().storage,
+      onStorageChanged: mem.onStorageChanged,
+      push,
+    });
+    await expect(sync.pushCurrent()).resolves.toEqual({
+      idle_close_minutes: 45,
+      bridge_run_id: 'run-1',
+    });
+    push.mockRejectedValueOnce(new Error('not connected to the bridge'));
+    await expect(sync.pushCurrent()).resolves.toBeUndefined();
+  });
+
   test('pushes current setting and browser_run_id on connect and pushes updates on storage change', async () => {
     const mem = memoryStorage({ [STORAGE_KEYS.TAB_IDLE_CLOSE_MINUTES]: 45 });
     const sessionMem = memoryStorage();

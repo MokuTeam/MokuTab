@@ -21,7 +21,11 @@ import {
   withLeaseToolSchemas,
 } from './tab-leases';
 import {
+  BRIDGE_RUN_ID,
+  RELEASE_NOTICE_TIMEOUT_MS,
   USER_VISIT_SLOP_MS,
+  pendingReleasesFor,
+  releaseTabToPerson,
   getProfileIdleMinutes,
   hasActiveSweepTimer,
   installTabHygieneSync,
@@ -56,6 +60,13 @@ function mockExtension(tabIdFor: Record<string, number> = { centium: 77, persona
       }
       return { status: 'success', data: { content: [{ type: 'text', text: 'ok' }] } };
     });
+}
+
+/** AGENT_TAB_RELEASE notices sent, with their timeout. */
+function releaseNotices(sendRequest: any) {
+  return sendRequest.mock.calls
+    .filter((c: any[]) => c[2] === NativeMessageType.AGENT_TAB_RELEASE)
+    .map((c: any[]) => ({ profile: c[0], tabId: c[1].tabId, timeoutMs: c[3] }));
 }
 
 function toolCalls(sendRequest: any) {
@@ -336,6 +347,89 @@ describe('tab leases', () => {
     );
     expect(releasedB.tab_closed).toBe(true);
     expect(closes()).toHaveLength(1);
+  });
+
+  test('a lease released with keep_tab:true hands its tab to the person before the call answers', async () => {
+    const sendRequest = mockExtension();
+    const router = createToolRouter();
+    const lease = parse(await router.handleToolCall('chrome_lease_tab', { profile: 'centium' }));
+
+    const released = parse(
+      await router.handleToolCall('chrome_release_tab', { lease: lease.lease, keep_tab: true }),
+    );
+
+    expect(released).toMatchObject({ released: lease.lease, tabId: 77, tab_closed: false });
+    expect(releaseNotices(sendRequest)).toEqual([
+      { profile: 'centium', tabId: 77, timeoutMs: RELEASE_NOTICE_TIMEOUT_MS },
+    ]);
+    expect(
+      sendRequest.mock.calls.filter((c: any[]) => c[2] === NativeMessageType.AGENT_TAB_CLOSE),
+    ).toHaveLength(0);
+  });
+
+  test('a release that closes the tab, or an adopted tab, is handled the same way', async () => {
+    jest.spyOn(profileRegistry, 'getConnectedProfiles').mockReturnValue(['personal', 'centium']);
+    jest.spyOn(profileRegistry, 'getActiveProfile').mockReturnValue('personal');
+    const sendRequest = jest
+      .spyOn(profileRegistry, 'sendRequest')
+      .mockImplementation(async (_profile: string, payload: any, type?: string) => {
+        if (payload?.name === 'get_windows_and_tabs') {
+          const windows = [{ windowId: 9, tabs: [{ tabId: 55 }] }];
+          return {
+            status: 'success',
+            data: { content: [{ type: 'text', text: JSON.stringify({ windows }) }] },
+          };
+        }
+        if (type === NativeMessageType.AGENT_TAB_OPEN) {
+          return { status: 'success', data: { tabId: 88, windowId: 5 } };
+        }
+        if (type === NativeMessageType.AGENT_TAB_RELEASE) {
+          return { status: 'success', data: { released: true, gone: false, disarmed_frames: 1 } };
+        }
+        return { status: 'success', data: {} };
+      });
+    const router = createToolRouter();
+
+    // Closed: no notice, the close takes the tab away.
+    const own = parse(await router.handleToolCall('chrome_lease_tab', {}));
+    await router.handleToolCall('chrome_release_tab', { lease: own.lease });
+    expect(releaseNotices(sendRequest)).toEqual([]);
+
+    // Adopted: kept open by default, so handed back.
+    const adopted = parse(await router.handleToolCall('chrome_lease_tab', { adopt_tab_id: 55 }));
+    await router.handleToolCall('chrome_release_tab', { lease: adopted.lease });
+    expect(releaseNotices(sendRequest)).toEqual([
+      { profile: 'personal', tabId: 55, timeoutMs: RELEASE_NOTICE_TIMEOUT_MS },
+    ]);
+  });
+
+  test.each([
+    ['answers "unknown request type"', 'unknown'],
+    ['never answers', 'timeout'],
+  ])('an older extension that %s does not break chrome_release_tab', async (_why, mode) => {
+    const sendRequest = mockExtension();
+    const base = sendRequest.getMockImplementation()!;
+    sendRequest.mockImplementation(async (profile: string, payload: any, type?: string) => {
+      if (type === NativeMessageType.AGENT_TAB_RELEASE) {
+        if (mode === 'timeout') throw new Error('Request timed out after 3000ms');
+        return { status: 'error', error: `unknown request type ${type}` };
+      }
+      return base(profile, payload, type);
+    });
+    const router = createToolRouter();
+    const lease = parse(await router.handleToolCall('chrome_lease_tab', { profile: 'personal' }));
+
+    const result = await router.handleToolCall('chrome_release_tab', {
+      lease: lease.lease,
+      keep_tab: true,
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(parse(result)).toMatchObject({ released: lease.lease, tab_closed: false });
+    expect(releaseNotices(sendRequest)).toHaveLength(1);
+    // The lease is gone either way.
+    const listed = parse(await router.handleToolCall('chrome_list_profiles', {}));
+    expect(listed.leases ?? []).toEqual([]);
   });
 
   test('chrome_close_tabs never closes a tab leased in this session', async () => {
@@ -750,6 +844,7 @@ describe('tab hygiene', () => {
     expect(bridgeLeases.get(workLease.lease)).toBeDefined();
     expect(bridgeTrackedTabs.has('work', 201)).toBe(true);
     expect(closedTargets(sendRequest)).toHaveLength(2);
+    expect(releaseNotices(sendRequest)).toEqual([]);
 
     // When session closes under Off, grace forgets entries without closing tabs so other sessions are unblocked.
     router.close();
@@ -758,6 +853,10 @@ describe('tab hygiene', () => {
     expect(bridgeLeases.get(workLease.lease)).toBeUndefined();
     expect(bridgeTrackedTabs.has('work', 201)).toBe(false);
     expect(hasActiveSweepTimer()).toBe(false);
+    // The forgotten lease's tab stays open, so it goes back to the person.
+    expect(releaseNotices(sendRequest)).toEqual([
+      { profile: 'work', tabId: workLease.tabId, timeoutMs: RELEASE_NOTICE_TIMEOUT_MS },
+    ]);
 
     const nextSession = createToolRouter();
     const unblocked = await nextSession.handleToolCall('chrome_read_page', {
@@ -961,6 +1060,91 @@ describe('tab hygiene', () => {
     expect(hasActiveSweepTimer()).toBe(false);
   });
 
+  test('a lease the sweep ends with its tab open goes back to the person; a closed one does not', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    const start = 3_700_000;
+    jest.setSystemTime(start);
+    setProfileIdleMinutes('work', 5);
+    const sendRequest = mockHygieneExtension({
+      tabInfo: (_profile, tabId) => ({
+        exists: true,
+        tabId,
+        active: false,
+        window_focused: false,
+        // 100: the user visited it after the agent's last use.
+        ...(tabId === 100 ? { last_accessed: start + USER_VISIT_SLOP_MS + 1 } : {}),
+      }),
+    });
+    const router = createToolRouter();
+    const visited = parse(await router.handleToolCall('chrome_lease_tab', { profile: 'work' }));
+    const idle = parse(await router.handleToolCall('chrome_lease_tab', { profile: 'work' }));
+    const adopted = parse(
+      await router.handleToolCall('chrome_lease_tab', { profile: 'work', adopt_tab_id: 201 }),
+    );
+    expect([visited.tabId, idle.tabId, adopted.tabId]).toEqual([100, 101, 201]);
+
+    await jest.advanceTimersByTimeAsync(5 * 60_000 + 1_000);
+
+    expect(closedTargets(sendRequest)).toEqual([{ profile: 'work', tabId: 101 }]);
+    const notices = releaseNotices(sendRequest)
+      .map((n: any) => n.tabId)
+      .sort();
+    expect(notices).toEqual([100, 201]);
+  });
+
+  test('a lease the sweep could not close because its page kept the tab open goes back to the person', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    jest.setSystemTime(3_750_000);
+    setProfileIdleMinutes('work', 5);
+    const sendRequest = mockHygieneExtension();
+    const base = sendRequest.getMockImplementation()!;
+    sendRequest.mockImplementation(async (profile: string, payload: any, type?: string) =>
+      type === NativeMessageType.AGENT_TAB_CLOSE
+        ? { status: 'success', data: { closed: true, gone: false } }
+        : base(profile, payload, type),
+    );
+    const router = createToolRouter();
+    const lease = parse(await router.handleToolCall('chrome_lease_tab', { profile: 'work' }));
+    expect(lease.tabId).toBe(100);
+
+    await jest.advanceTimersByTimeAsync(5 * 60_000 + 1_000);
+
+    expect(releaseNotices(sendRequest).map((n: any) => n.tabId)).toEqual([100]);
+    expect(bridgeLeases.size).toBe(0);
+  });
+
+  test('a tracked tab the sweep forgets because the user visited it goes back to the person', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    const start = 3_800_000;
+    jest.setSystemTime(start);
+    setProfileIdleMinutes('work', 5);
+    const sendRequest = mockHygieneExtension({
+      tabInfo: (_profile, tabId) => ({
+        exists: true,
+        tabId,
+        active: false,
+        window_focused: false,
+        last_accessed: start + USER_VISIT_SLOP_MS + 1,
+      }),
+      navigateResult: () => ({
+        opened_tab_ids: [201],
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({ success: true, tabId: 201, windowId: 1, opened_new_tab: true }),
+          },
+        ],
+      }),
+    });
+    const router = createToolRouter();
+    await router.handleToolCall('chrome_navigate', { profile: 'work', url: 'https://1.example' });
+
+    await jest.advanceTimersByTimeAsync(5 * 60_000 + 1_000);
+
+    expect(closedTargets(sendRequest)).toEqual([]);
+    expect(releaseNotices(sendRequest).map((n: any) => n.tabId)).toEqual([201]);
+  });
+
   test('adopt_tab_id moves a tracked tab out of tracking and never auto-closes it', async () => {
     jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
     jest.setSystemTime(4_000_000);
@@ -1111,6 +1295,216 @@ describe('tab hygiene', () => {
       { profile: 'work', tabId: 105 },
       { profile: 'work', tabId: 205 },
     ]);
+  });
+
+  test('a release that closes its tab over a "Leave site?" prompt says so', async () => {
+    const sendRequest = mockExtension();
+    const base = sendRequest.getMockImplementation()!;
+    sendRequest.mockImplementation(async (profile: string, payload: any, type?: string) =>
+      type === NativeMessageType.AGENT_TAB_CLOSE
+        ? { status: 'success', data: { closed: true, gone: true, beforeunload_accepted: true } }
+        : base(profile, payload, type),
+    );
+    const router = createToolRouter();
+    const lease = parse(await router.handleToolCall('chrome_lease_tab', { profile: 'centium' }));
+
+    const released = parse(
+      await router.handleToolCall('chrome_release_tab', { lease: lease.lease }),
+    );
+    expect(released).toMatchObject({ tab_closed: true, beforeunload_accepted: true });
+  });
+
+  test('a release of a tab a person took leaves it open, says so and hands it over', async () => {
+    const sendRequest = mockExtension();
+    const base = sendRequest.getMockImplementation()!;
+    sendRequest.mockImplementation(async (profile: string, payload: any, type?: string) =>
+      type === NativeMessageType.AGENT_TAB_CLOSE
+        ? { status: 'success', data: { closed: false, gone: false, skipped: 'kept' } }
+        : base(profile, payload, type),
+    );
+    const router = createToolRouter();
+    const lease = parse(await router.handleToolCall('chrome_lease_tab', { profile: 'centium' }));
+
+    const released = parse(
+      await router.handleToolCall('chrome_release_tab', { lease: lease.lease }),
+    );
+    expect(released).toMatchObject({ tab_closed: false });
+    expect(released.close_error).toMatch(/a person took this tab/);
+    expect(releaseNotices(sendRequest)).toEqual([
+      { profile: 'centium', tabId: 77, timeoutMs: RELEASE_NOTICE_TIMEOUT_MS },
+    ]);
+  });
+
+  test('a release whose page keeps its tab open hands the tab to the person', async () => {
+    const sendRequest = mockExtension();
+    const base = sendRequest.getMockImplementation()!;
+    sendRequest.mockImplementation(async (profile: string, payload: any, type?: string) =>
+      type === NativeMessageType.AGENT_TAB_CLOSE
+        ? { status: 'success', data: { closed: true, gone: false } }
+        : base(profile, payload, type),
+    );
+    const router = createToolRouter();
+    const lease = parse(await router.handleToolCall('chrome_lease_tab', { profile: 'centium' }));
+
+    const released = parse(
+      await router.handleToolCall('chrome_release_tab', { lease: lease.lease }),
+    );
+    expect(released).toMatchObject({ tab_closed: false });
+    expect(released.close_error).toMatch(/still open/);
+    expect(releaseNotices(sendRequest)).toEqual([
+      { profile: 'centium', tabId: 77, timeoutMs: RELEASE_NOTICE_TIMEOUT_MS },
+    ]);
+  });
+
+  test('a release whose close fails hands the tab that stayed open to the person', async () => {
+    const sendRequest = mockExtension();
+    const base = sendRequest.getMockImplementation()!;
+    sendRequest.mockImplementation(async (profile: string, payload: any, type?: string) =>
+      type === NativeMessageType.AGENT_TAB_CLOSE
+        ? { status: 'error', error: 'the extension refused' }
+        : base(profile, payload, type),
+    );
+    const router = createToolRouter();
+    const lease = parse(await router.handleToolCall('chrome_lease_tab', { profile: 'centium' }));
+
+    const released = parse(
+      await router.handleToolCall('chrome_release_tab', { lease: lease.lease }),
+    );
+    expect(released).toMatchObject({ tab_closed: false, close_error: 'the extension refused' });
+    expect(releaseNotices(sendRequest)).toEqual([
+      { profile: 'centium', tabId: 77, timeoutMs: RELEASE_NOTICE_TIMEOUT_MS },
+    ]);
+  });
+
+  describe('a profile that is away when its tab is handed back', () => {
+    class HygieneSocket extends EventEmitter {
+      sent: any[] = [];
+      send(text: string) {
+        this.sent.push(JSON.parse(text));
+      }
+      close() {
+        this.emit('close');
+      }
+      hygiene(requestId: string, runId: string) {
+        this.emit(
+          'message',
+          Buffer.from(
+            JSON.stringify({
+              type: NativeMessageType.TAB_HYGIENE_SET,
+              requestId,
+              payload: { idle_close_minutes: 30, browser_run_id: runId },
+            }),
+          ),
+        );
+      }
+    }
+    const tick = () => new Promise((r) => setImmediate(r));
+
+    test('the answer to its settings push names this bridge run', async () => {
+      const registry = new ProfileRegistry();
+      installTabHygieneSync({ registry });
+      const socket = new HygieneSocket();
+      registry.register('work', socket);
+      socket.hygiene('r1', 'run-1');
+      await tick();
+      expect(JSON.stringify(socket.sent)).toContain(`"bridge_run_id":"${BRIDGE_RUN_ID}"`);
+    });
+
+    test('gets the release when it reconnects in the same Chrome run, not after a Chrome restart', async () => {
+      const registry = new ProfileRegistry();
+      installTabHygieneSync({ registry });
+      const socket = new HygieneSocket();
+      registry.register('work', socket);
+      socket.hygiene('r1', 'run-1');
+      await tick();
+
+      const connected = jest.spyOn(profileRegistry, 'getConnectedProfiles').mockReturnValue([]);
+      const sendRequest = jest
+        .spyOn(profileRegistry, 'sendRequest')
+        .mockResolvedValue({ status: 'success', data: { released: true } } as any);
+      await expect(releaseTabToPerson('work', 301)).resolves.toBe(false);
+      expect(pendingReleasesFor('work')).toEqual([301]);
+      expect(releaseNotices(sendRequest)).toEqual([]);
+
+      connected.mockReturnValue(['work']);
+      socket.hygiene('r2', 'run-1');
+      await tick();
+      expect(releaseNotices(sendRequest)).toEqual([
+        { profile: 'work', tabId: 301, timeoutMs: RELEASE_NOTICE_TIMEOUT_MS },
+      ]);
+      expect(pendingReleasesFor('work')).toEqual([]);
+
+      // Chrome restarted while the profile was away: that id now names another tab.
+      connected.mockReturnValue([]);
+      await releaseTabToPerson('work', 302);
+      connected.mockReturnValue(['work']);
+      sendRequest.mockClear();
+      socket.hygiene('r3', 'run-2');
+      await tick();
+      expect(releaseNotices(sendRequest)).toEqual([]);
+      expect(pendingReleasesFor('work')).toEqual([]);
+    });
+
+    test('a release cut off by a disconnect mid-call is delivered on the reconnect', async () => {
+      const registry = new ProfileRegistry();
+      installTabHygieneSync({ registry });
+      const socket = new HygieneSocket();
+      registry.register('work', socket);
+      socket.hygiene('r1', 'run-1');
+      await tick();
+
+      const connected = jest
+        .spyOn(profileRegistry, 'getConnectedProfiles')
+        .mockReturnValue(['work']);
+      const sendRequest = jest
+        .spyOn(profileRegistry, 'sendRequest')
+        .mockImplementationOnce(async () => {
+          connected.mockReturnValue([]);
+          throw new Error('Profile "work" disconnected before replying');
+        })
+        .mockResolvedValue({ status: 'success', data: { released: true } } as any);
+      await expect(releaseTabToPerson('work', 303)).resolves.toBe(false);
+      expect(pendingReleasesFor('work')).toEqual([303]);
+
+      connected.mockReturnValue(['work']);
+      socket.hygiene('r2', 'run-1');
+      await tick();
+      expect(releaseNotices(sendRequest).map((n: any) => n.tabId)).toEqual([303, 303]);
+    });
+
+    test('a tab leased again before the reconnect is not handed over', async () => {
+      const registry = new ProfileRegistry();
+      installTabHygieneSync({ registry });
+      const socket = new HygieneSocket();
+      registry.register('work', socket);
+      socket.hygiene('r1', 'run-1');
+      await tick();
+
+      const connected = jest.spyOn(profileRegistry, 'getConnectedProfiles').mockReturnValue([]);
+      const sendRequest = jest
+        .spyOn(profileRegistry, 'sendRequest')
+        .mockResolvedValue({ status: 'success', data: { released: true } } as any);
+      await expect(releaseTabToPerson('work', 304)).resolves.toBe(false);
+      expect(pendingReleasesFor('work')).toEqual([304]);
+
+      // An agent leases the same tab while the profile is away.
+      bridgeLeases.add({
+        lease: 'Lagain',
+        profile: 'work',
+        tabId: 304,
+        windowId: 1,
+        owner: 'S-new',
+        created_at: 1000,
+        last_used: 1000,
+      });
+
+      connected.mockReturnValue(['work']);
+      socket.hygiene('r2', 'run-1');
+      await tick();
+      expect(releaseNotices(sendRequest)).toEqual([]);
+      expect(pendingReleasesFor('work')).toEqual([]);
+      expect(bridgeLeases.get('Lagain')).toBeDefined();
+    });
   });
 
   test('browser_run_id change on TAB_HYGIENE_SET forgets old entries without closing', async () => {

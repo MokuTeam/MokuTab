@@ -131,11 +131,12 @@ export async function getOrCreateBrowserRunId(
 export function createTabHygieneSync(deps: TabHygieneSyncDeps) {
   let active = false;
 
-  const pushPayload = async (payload: TabHygieneSettingPayload): Promise<void> => {
+  const pushPayload = async (payload: TabHygieneSettingPayload): Promise<unknown> => {
     try {
-      await deps.push(payload);
+      return await deps.push(payload);
     } catch {
       // Disconnected or older bridge; the next connect will push again.
+      return undefined;
     }
   };
 
@@ -160,12 +161,13 @@ export function createTabHygieneSync(deps: TabHygieneSyncDeps) {
       active = false;
       deps.onStorageChanged.removeListener(listener);
     },
-    async pushCurrent(): Promise<void> {
+    /** Push on connect; resolves the bridge's answer (undefined when it failed). */
+    async pushCurrent(): Promise<unknown> {
       const minutes = await readTabIdleCloseMinutes(deps.storage);
       const runId = deps.sessionStorage
         ? await getOrCreateBrowserRunId(deps.sessionStorage)
         : undefined;
-      await pushPayload({
+      return pushPayload({
         idle_close_minutes: minutes,
         ...(runId ? { browser_run_id: runId } : {}),
       });
