@@ -3,26 +3,70 @@
  * function windows) so extension subsystems can distinguish them from the
  * human owner's own tabs without circular imports.
  *
- * Persisted in chrome.storage.session so ownership survives service-worker
- * restarts, and never includes tabs currently held by a person via the viewer.
+ * Persisted in chrome.storage.local (per profile) so ownership survives
+ * extension reloads (chrome.storage.session is cleared on reload), and cleared
+ * on chrome.runtime.onStartup so IDs from a previous browser run are never
+ * trusted. Never includes tabs currently held by a person via the viewer.
  */
 
 import { isHeldTab } from './held-tabs';
 
-const AGENT_WINDOW_KEY = 'agentWindowId';
-const AGENT_TAB_IDS_KEY = 'agentTabIds';
+export const AGENT_WINDOW_KEY = 'agentWindowId';
+export const AGENT_TAB_IDS_KEY = 'agentTabIds';
+export const AGENT_WINDOW_PLACEHOLDER_URL = 'about:blank#mokutab-agents';
+
+export function isAgentPlaceholderUrl(url: unknown): boolean {
+  return typeof url === 'string' && url.startsWith(AGENT_WINDOW_PLACEHOLDER_URL);
+}
+
+/**
+ * True when `win` is a live normal Chrome window carrying our shared agents
+ * window placeholder tab. Prevents adopting a recycled window ID from a
+ * previous browser run.
+ */
+export function isMarkedAgentsWindow(win: chrome.windows.Window | null | undefined): boolean {
+  if (!win || typeof win.id !== 'number') return false;
+  if (win.type !== 'normal') return false;
+  if (!Array.isArray(win.tabs)) return false;
+  return win.tabs.some(
+    (tab) => isAgentPlaceholderUrl(tab?.url) || isAgentPlaceholderUrl(tab?.pendingUrl),
+  );
+}
 
 const agentTabIds = new Set<number>();
 let cachedAgentWindowId: number | null = null;
 let hydrated = false;
 let hydrating: Promise<void> | null = null;
 let listenersRegistered = false;
+const startupResetCallbacks: Array<() => void> = [];
+
+export function onBrowserStartupReset(cb: () => void): void {
+  startupResetCallbacks.push(cb);
+}
 
 function persistAgentTabIds(): void {
   try {
-    void chrome.storage?.session?.set?.({ [AGENT_TAB_IDS_KEY]: [...agentTabIds] });
+    void chrome.storage?.local?.set?.({ [AGENT_TAB_IDS_KEY]: [...agentTabIds] });
   } catch {
-    /* storage.session unavailable in tests */
+    /* storage.local unavailable in tests */
+  }
+}
+
+export function clearPersistedAgentState(): void {
+  agentTabIds.clear();
+  cachedAgentWindowId = null;
+  hydrated = true;
+  for (const cb of startupResetCallbacks) {
+    try {
+      cb();
+    } catch {
+      /* ignore */
+    }
+  }
+  try {
+    void chrome.storage?.local?.remove?.([AGENT_WINDOW_KEY, AGENT_TAB_IDS_KEY]);
+  } catch {
+    /* storage.local unavailable */
   }
 }
 
@@ -47,15 +91,16 @@ export function unregisterAgentTab(tabId: number): void {
 }
 
 /**
- * Hydrate the in-memory set from chrome.storage.session after a service-worker
- * restart. Safe to call repeatedly; concurrent callers share one read.
+ * Hydrate the in-memory set from chrome.storage.local after a service-worker
+ * restart or extension reload. Safe to call repeatedly; concurrent callers
+ * share one read.
  */
 export async function hydrateAgentTabRegistry(): Promise<void> {
   if (hydrated) return;
   if (!hydrating) {
     hydrating = (async () => {
       try {
-        const stored = await chrome.storage?.session?.get?.([AGENT_TAB_IDS_KEY, AGENT_WINDOW_KEY]);
+        const stored = await chrome.storage?.local?.get?.([AGENT_TAB_IDS_KEY, AGENT_WINDOW_KEY]);
         if (stored) {
           const ids = stored[AGENT_TAB_IDS_KEY];
           if (Array.isArray(ids)) {
@@ -66,11 +111,20 @@ export async function hydrateAgentTabRegistry(): Promise<void> {
             }
           }
           if (cachedAgentWindowId === null && typeof stored[AGENT_WINDOW_KEY] === 'number') {
-            cachedAgentWindowId = stored[AGENT_WINDOW_KEY];
+            try {
+              const win = await chrome.windows?.get?.(stored[AGENT_WINDOW_KEY], {
+                populate: true,
+              });
+              if (isMarkedAgentsWindow(win)) {
+                cachedAgentWindowId = stored[AGENT_WINDOW_KEY];
+              }
+            } catch {
+              /* window gone */
+            }
           }
         }
       } catch {
-        /* storage.session unavailable */
+        /* storage.local unavailable */
       }
       hydrated = true;
     })().finally(() => {
@@ -92,7 +146,7 @@ export function isAgentOwnedTabSync(tabId: number): boolean {
 }
 
 /**
- * Async ownership check: hydrates from session storage if needed and also
+ * Async ownership check: hydrates from local storage if needed and also
  * recognizes any tab living inside the shared agents window.
  */
 export async function isAgentOwnedTab(tabId: number): Promise<boolean> {
@@ -117,6 +171,13 @@ export async function isAgentOwnedTab(tabId: number): Promise<boolean> {
 function registerListeners(): void {
   if (listenersRegistered) return;
   listenersRegistered = true;
+  try {
+    chrome.runtime?.onStartup?.addListener(() => {
+      clearPersistedAgentState();
+    });
+  } catch {
+    /* runtime.onStartup unavailable in tests */
+  }
   try {
     chrome.tabs.onRemoved.addListener((tabId) => {
       unregisterAgentTab(tabId);
