@@ -1288,6 +1288,26 @@ describe('tab hygiene', () => {
     expect(released).toMatchObject({ tab_closed: true, beforeunload_accepted: true });
   });
 
+  test('a release whose close fails hands the tab that stayed open to the person', async () => {
+    const sendRequest = mockExtension();
+    const base = sendRequest.getMockImplementation()!;
+    sendRequest.mockImplementation(async (profile: string, payload: any, type?: string) =>
+      type === NativeMessageType.AGENT_TAB_CLOSE
+        ? { status: 'error', error: 'the extension refused' }
+        : base(profile, payload, type),
+    );
+    const router = createToolRouter();
+    const lease = parse(await router.handleToolCall('chrome_lease_tab', { profile: 'centium' }));
+
+    const released = parse(
+      await router.handleToolCall('chrome_release_tab', { lease: lease.lease }),
+    );
+    expect(released).toMatchObject({ tab_closed: false, close_error: 'the extension refused' });
+    expect(releaseNotices(sendRequest)).toEqual([
+      { profile: 'centium', tabId: 77, timeoutMs: RELEASE_NOTICE_TIMEOUT_MS },
+    ]);
+  });
+
   describe('a profile that is away when its tab is handed back', () => {
     class HygieneSocket extends EventEmitter {
       sent: any[] = [];

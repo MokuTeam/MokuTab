@@ -999,6 +999,8 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
     if (keep) await releaseTabToPerson(lease.profile, lease.tabId);
     const close = keep ? null : await closeLeaseTab(lease);
     const closeError = close?.error ?? null;
+    // A tab that stayed open with no lease left is the person's from now on.
+    if (closeError) await releaseTabToPerson(lease.profile, lease.tabId);
     return leaseResult({
       released: lease.lease,
       tabId: lease.tabId,

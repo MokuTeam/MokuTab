@@ -87,15 +87,52 @@ function persistAgentTabIds(): void {
   void writeAgentTabIds();
 }
 
-/** Write both id lists to chrome.storage.local; resolves once written (never rejects). */
-async function writeAgentTabIds(): Promise<void> {
+/** Write both id lists to chrome.storage.local; resolves whether they were written (never rejects). */
+async function writeAgentTabIds(): Promise<boolean> {
   try {
     await chrome.storage?.local?.set?.({
       [AGENT_TAB_IDS_KEY]: [...agentTabIds],
       [RELEASED_TAB_IDS_KEY]: [...releasedTabIds],
     });
+    return true;
   } catch {
-    /* storage.local unavailable in tests */
+    return false;
+  }
+}
+
+const droppedTabListeners: Array<(tabIds: number[]) => void> = [];
+let undeliveredDroppedTabIds: number[] = [];
+
+/**
+ * Called with the stored agent tab ids a hydrate did not trust (after an
+ * extension reload, update or re-enable, only tabs in the agents window stay
+ * agent tabs): a page in one of them may still carry a live guard from before.
+ * A listener added later gets the ids dropped before it.
+ */
+export function onUntrustedAgentTabsDropped(listener: (tabIds: number[]) => void): void {
+  droppedTabListeners.push(listener);
+  if (undeliveredDroppedTabIds.length === 0) return;
+  const tabIds = undeliveredDroppedTabIds;
+  undeliveredDroppedTabIds = [];
+  try {
+    listener(tabIds);
+  } catch {
+    /* ignore */
+  }
+}
+
+function notifyUntrustedTabsDropped(tabIds: number[]): void {
+  if (tabIds.length === 0) return;
+  if (droppedTabListeners.length === 0) {
+    undeliveredDroppedTabIds.push(...tabIds);
+    return;
+  }
+  for (const listener of droppedTabListeners) {
+    try {
+      listener(tabIds);
+    } catch {
+      /* ignore */
+    }
   }
 }
 
@@ -159,12 +196,12 @@ export function releaseAgentTabOwnership(tabId: number): void {
   persistAgentTabIds();
 }
 
-/** True when the tab was handed to a person and is still open. */
 /** The tabs registered as agent-owned right now (a copy). */
 export function listAgentTabIds(): number[] {
   return [...agentTabIds];
 }
 
+/** True when the tab was handed to a person and is still open. */
 export function isReleasedAgentTab(tabId: number): boolean {
   return releasedTabIds.has(tabId);
 }
@@ -241,15 +278,22 @@ export async function hydrateAgentTabRegistry(): Promise<void> {
           if (trusted(id) && !releasedTabIds.has(id)) agentTabIds.add(id);
         }
         if (cachedAgentWindowId === null && windowId !== null) cachedAgentWindowId = windowId;
+        let written = true;
         if (
           !sameInstance ||
           storedIds.length !== agentTabIds.size ||
           storedReleased.length !== releasedTabIds.size
         ) {
           // The pruned lists land before the marker that makes them trusted.
-          await writeAgentTabIds();
+          written = await writeAgentTabIds();
+          if (stale()) return;
         }
-        writeInstanceMarker();
+        if (written) writeInstanceMarker();
+        notifyUntrustedTabsDropped(
+          storedIds.filter(
+            (id) => !forgottenTabIds.has(id) && !agentTabIds.has(id) && !releasedTabIds.has(id),
+          ),
+        );
       } catch {
         /* storage unavailable */
       }
@@ -343,6 +387,7 @@ void hydrateAgentTabRegistry();
 
 /** Test seam: forget the in-memory state as an extension reload would. */
 export function __resetAgentTabRegistryForTest(): void {
+  undeliveredDroppedTabIds = [];
   agentTabIds.clear();
   releasedTabIds.clear();
   forgottenTabIds.clear();

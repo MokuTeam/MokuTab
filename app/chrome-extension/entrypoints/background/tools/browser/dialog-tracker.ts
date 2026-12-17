@@ -22,6 +22,7 @@ import {
   isAgentOwnedTab,
   isAgentOwnedTabSync,
   isReleasedAgentTab,
+  onUntrustedAgentTabsDropped,
 } from '../../agent-tab-registry';
 import { isHeldTab, onHoldStart } from '../../held-tabs';
 
@@ -239,6 +240,14 @@ interface GuardScript {
   cancelled: boolean;
 }
 const guardScripts = new Map<number, GuardScript>();
+
+/**
+ * Agent tabs a person took without the viewer (Cancel on Chrome's debugging
+ * bar, a drag out of the agents window). Until the agent's next explicit
+ * navigate or close, their prompts are the person's: never auto-accepted, and
+ * no guard is armed in them.
+ */
+const takenByPerson = new Set<number>();
 let listenersRegistered = false;
 
 const PING_TIMEOUT_MS = 400;
@@ -274,7 +283,7 @@ export function handleDebuggerEvent(
   if (method === 'Page.javascriptDialogOpening') {
     const type = String(params?.type ?? 'alert');
     const message = String(params?.message ?? '');
-    if (type === 'beforeunload' && isAgentOwnedTabSync(tabId)) {
+    if (type === 'beforeunload' && isAgentOwnedTabSync(tabId) && !takenByPerson.has(tabId)) {
       recordBeforeUnloadAccepted(tabId);
       cdpSessionManager
         .sendCommand(tabId, 'Page.handleJavaScriptDialog', { accept: true })
@@ -295,6 +304,7 @@ export function handleDebuggerEvent(
 /** chrome.tabs.onRemoved handler: forget dialog state and cancel idle watch timer. */
 export function handleTabRemoved(tabId: number): void {
   dialogs.delete(tabId);
+  takenByPerson.delete(tabId);
   forgetGuardScript(tabId);
   cancelWatchTimer(tabId);
   watching.delete(tabId);
@@ -474,7 +484,7 @@ export async function ensureDialogWatch(tabId: number): Promise<void> {
         .catch(() => undefined),
       delay(WATCH_ENABLE_TIMEOUT_MS),
     ]);
-    if (await isAgentOwnedTab(tabId)) {
+    if (!takenByPerson.has(tabId) && (await isAgentOwnedTab(tabId))) {
       await armBeforeUnloadGuardOnAttachedTab(tabId);
     }
   } catch {
@@ -638,15 +648,46 @@ onHoldStart((tabId) => {
 });
 
 /**
+ * A person took an agent tab without the viewer: its page gets its own prompts
+ * back and a "Leave site?" dialog there is theirs to answer. The tab stays the
+ * agent's; its next explicit navigate or close takes it back and arms the
+ * guard again. Resolves the number of frames where something was restored.
+ */
+export function handAgentTabToPersonForNow(tabId: number): Promise<number> {
+  takenByPerson.add(tabId);
+  return disarmBeforeUnloadGuard(tabId, { releaseWatch: true });
+}
+
+/** Whether any debugger is attached to the tab (true when that cannot be told). */
+async function debuggerAttachedTo(tabId: number): Promise<boolean> {
+  try {
+    const targets = await chrome.debugger.getTargets();
+    return targets.some((target) => target.tabId === tabId && target.attached);
+  } catch {
+    return true;
+  }
+}
+
+// An extension reload or update keeps only the agents window's tabs as agent
+// tabs: a page in any other tab it had may still carry a live guard.
+onUntrustedAgentTabsDropped((tabIds) => {
+  for (const tabId of tabIds) void disarmBeforeUnloadGuard(tabId);
+});
+
+/**
  * Disarm the guard in a frame that just committed, when the tab is a person's
- * (held, or released by the agents). A no-op where there is no guard. Never throws.
+ * (held, taken, or released by the agents) and a debugger session that may
+ * still hold a guard script is attached. A no-op where there is no guard.
+ * Never throws.
  */
 async function disarmCommittedFrameOfPersonTab(tabId: number, frameId: number): Promise<void> {
   try {
-    if (!isHeldTab(tabId)) {
+    if (!isHeldTab(tabId) && !takenByPerson.has(tabId)) {
       await hydrateAgentTabRegistry();
       if (!isReleasedAgentTab(tabId)) return;
     }
+    // Only a debugger session can have left a guard script behind.
+    if (!(await debuggerAttachedTo(tabId))) return;
     const exec = chrome.scripting?.executeScript;
     if (typeof exec !== 'function') return;
     await Promise.race([
@@ -684,6 +725,10 @@ try {
  */
 export async function prepareAgentTabForUnload(tabId: number): Promise<boolean> {
   if (!(await isAgentOwnedTab(tabId))) return false;
+  // The agent's explicit navigate or close takes back a tab a person took.
+  if (takenByPerson.delete(tabId)) {
+    await armBeforeUnloadGuardOnAttachedTab(tabId).catch(() => undefined);
+  }
   try {
     const exec = chrome.scripting?.executeScript;
     if (typeof exec !== 'function') return false;
@@ -716,9 +761,10 @@ try {
       cancelWatchTimer(source.tabId);
       watching.delete(source.tabId);
       forgetGuardScript(source.tabId);
-      // The person pressed Cancel on Chrome's debugging bar: the page gets its
-      // own prompts back (the agent's next navigate or close arms it again).
-      if (reason === 'canceled_by_user') void disarmBeforeUnloadGuard(source.tabId);
+      // The person pressed Cancel on Chrome's debugging bar (it stops every
+      // session of this extension): the pages get their own prompts back until
+      // each agent's next navigate or close.
+      if (reason === 'canceled_by_user') void handAgentTabToPersonForNow(source.tabId);
     }
   });
 } catch {
@@ -728,6 +774,7 @@ try {
 /** Test seam. */
 export async function __resetBeforeUnloadStateForTest(): Promise<void> {
   beforeUnloadAccepted.clear();
+  takenByPerson.clear();
   for (const script of guardScripts.values()) script.cancelled = true;
   guardScripts.clear();
   for (const timer of watchTimers.values()) clearTimeout(timer);

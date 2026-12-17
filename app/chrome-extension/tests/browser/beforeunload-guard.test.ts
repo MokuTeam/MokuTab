@@ -328,15 +328,30 @@ describe('dialog-tracker beforeunload handling (agent tabs vs owner tabs)', () =
     func: disarmBeforeUnloadGuardInPage,
   });
 
-  it('Cancel on the debugging bar gives the page its own prompts back', async () => {
+  it('Cancel on the debugging bar gives the page its own prompts back until the agent acts again', async () => {
     const tabId = 481;
     registerAgentTab(tabId);
-    const { exec } = guardedTabMocks('guard-12', 100);
+    const { send, exec } = guardedTabMocks('guard-12', 100);
     await ensureDialogWatch(tabId);
     exec.mockClear();
 
     for (const listener of debuggerDetachListeners) listener({ tabId }, 'canceled_by_user');
     await vi.waitFor(() => expect(exec).toHaveBeenCalledWith(disarmCall(tabId)));
+
+    // The person's "Leave site?" is theirs: not accepted, and no agent read arms the guard.
+    send.mockClear();
+    handleDebuggerEvent({ tabId }, 'Page.javascriptDialogOpening', { type: 'beforeunload' });
+    expect(send).not.toHaveBeenCalledWith(tabId, 'Page.handleJavaScriptDialog', expect.anything());
+    clearDialog(tabId);
+    await ensureDialogWatch(tabId);
+    expect(send).not.toHaveBeenCalledWith(...addScriptCall(tabId));
+
+    // The agent's next explicit navigate or close takes the tab back.
+    await prepareAgentTabForUnload(tabId);
+    expect(send).toHaveBeenCalledWith(...addScriptCall(tabId));
+    send.mockClear();
+    handleDebuggerEvent({ tabId }, 'Page.javascriptDialogOpening', { type: 'beforeunload' });
+    expect(send).toHaveBeenCalledWith(tabId, 'Page.handleJavaScriptDialog', { accept: true });
 
     // Detached for another reason (the tab closed, DevTools took over): nothing to give back.
     exec.mockClear();
@@ -372,6 +387,19 @@ describe('dialog-tracker beforeunload handling (agent tabs vs owner tabs)', () =
     exec.mockClear();
     commit(484, 0);
     await vi.waitFor(() => expect(exec).toHaveBeenCalledWith(frameDisarm(484, 0)));
+
+    // No debugger on the tab: no guard script can be left, nothing to run.
+    exec.mockClear();
+    const savedGetTargets = chromeAny.debugger.getTargets;
+    chromeAny.debugger.getTargets = vi.fn(async () => [{ tabId: 483, attached: false }]);
+    try {
+      commit(483, 0);
+      await vi.waitFor(() => expect(chromeAny.debugger.getTargets).toHaveBeenCalled());
+      await new Promise((r) => setTimeout(r, 0));
+      expect(exec).not.toHaveBeenCalled();
+    } finally {
+      chromeAny.debugger.getTargets = savedGetTargets;
+    }
   });
 
   it('a released tab is unregistered, loses its guard script and live guard, and prompts again', async () => {

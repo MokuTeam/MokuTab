@@ -37,6 +37,7 @@ import {
   clearBeforeUnloadAccepted,
   consumeBeforeUnloadAccepted,
   disarmBeforeUnloadGuard,
+  handAgentTabToPersonForNow,
   ensureDialogWatch,
   prepareAgentTabForUnload,
 } from './tools/browser/dialog-tracker';
@@ -280,10 +281,14 @@ function watchAgentsWindowTabs(): void {
     // own prompts back. It stays registered, so the agent's next navigate or
     // close arms the guard again.
     chrome.tabs.onDetached.addListener((tabId, info) => {
-      if (info?.oldWindowId !== agentWindowId) return;
-      if (movingOutOfAgentsWindow.has(tabId)) movingOutOfAgentsWindow.delete(tabId);
-      else void disarmBeforeUnloadGuard(tabId);
-      void closeAgentsWindowIfEmpty();
+      void (async () => {
+        // A worker woken by this event may not know its agents window yet.
+        const windowId = agentWindowId ?? (await rememberedAgentWindow());
+        if (windowId === null || info?.oldWindowId !== windowId) return;
+        if (movingOutOfAgentsWindow.has(tabId)) movingOutOfAgentsWindow.delete(tabId);
+        else void handAgentTabToPersonForNow(tabId);
+        void closeAgentsWindowIfEmpty();
+      })();
     });
   } catch {
     /* tabs API unavailable in tests */
@@ -994,19 +999,29 @@ export async function syncBridgeRun(push: () => Promise<unknown>): Promise<numbe
     const runId = typeof reply?.bridge_run_id === 'string' ? reply.bridge_run_id : '';
     if (!runId) return [];
     const stored = await chrome.storage?.session?.get?.(BRIDGE_RUN_KEY);
-    await chrome.storage?.session?.set?.({ [BRIDGE_RUN_KEY]: runId });
     const previous = stored?.[BRIDGE_RUN_KEY];
-    if (typeof previous !== 'string' || previous === runId) return [];
-    const windowId = await rememberedAgentWindow();
-    const handedBack: number[] = [];
-    for (const tabId of registeredBefore) {
-      const tab = await getTabOrNull(tabId);
-      if (!tab || (windowId !== null && tab.windowId === windowId)) continue;
-      if (isAgentPlaceholderUrl(tab.url) || isAgentPlaceholderUrl(tab.pendingUrl)) continue;
-      await handTabToPerson(tabId);
-      handedBack.push(tabId);
+    const remember = () => chrome.storage?.session?.set?.({ [BRIDGE_RUN_KEY]: runId });
+    if (typeof previous !== 'string' || previous === runId) {
+      await remember();
+      return [];
     }
-    return handedBack;
+    const windowId = await rememberedAgentWindow();
+    const handedBack = await Promise.all(
+      registeredBefore.map(async (tabId) => {
+        const tab = await getTabOrNull(tabId);
+        if (!tab || (windowId !== null && tab.windowId === windowId)) return null;
+        if (isAgentPlaceholderUrl(tab.url) || isAgentPlaceholderUrl(tab.pendingUrl)) return null;
+        await handTabToPerson(tabId);
+        return tabId;
+      }),
+    );
+    // Remembered only now, so a worker that dies halfway does it again on the next connect.
+    await remember();
+    const ids = handedBack.filter((id): id is number => id !== null);
+    if (ids.length > 0) {
+      console.info(`[agent-tabs] the bridge restarted: ${ids.length} agent tab(s) handed back`);
+    }
+    return ids;
   } catch {
     return [];
   }

@@ -124,6 +124,29 @@ const agentsWindow = (id: number, tabIds: number[]) => ({
 });
 
 describe('agent tab registry persistence', () => {
+  it('after an extension reload, stored agent tabs outside the agents window are named for disarming', async () => {
+    const env = await loadRegistry({
+      local: { [AGENT_TAB_IDS_KEY]: [57, 58], [AGENT_WINDOW_KEY]: 300 },
+      windows: { 300: agentsWindow(300, [58]) },
+    });
+    await env.registry.hydrateAgentTabRegistry();
+    const dropped: number[][] = [];
+    env.registry.onUntrustedAgentTabsDropped((ids) => dropped.push(ids));
+    expect(dropped).toEqual([[57]]);
+    expect(env.registry.isAgentOwnedTabSync(58)).toBe(true);
+  });
+
+  it('a service-worker restart drops nothing', async () => {
+    const env = await loadRegistry({
+      local: { [AGENT_TAB_IDS_KEY]: [57, 58] },
+      session: { [REGISTRY_INSTANCE_KEY]: true },
+    });
+    await env.registry.hydrateAgentTabRegistry();
+    const dropped: number[][] = [];
+    env.registry.onUntrustedAgentTabsDropped((ids) => dropped.push(ids));
+    expect(dropped).toEqual([]);
+  });
+
   it('the pruned lists are stored before the marker that makes them trusted', async () => {
     const env = await loadRegistry({
       holdLocalSet: true,

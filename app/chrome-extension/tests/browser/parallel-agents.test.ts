@@ -439,6 +439,23 @@ describe('agent tabs', () => {
       await vi.waitFor(() => expect(chrome.tabs.remove).toHaveBeenCalledWith([901]));
     });
 
+    it('a close that hangs does not hold up the next open', async () => {
+      const a = await openAgentTab({ url: 'https://a.example/' });
+      (chrome.tabs as any).remove = vi.fn(() => new Promise(() => undefined));
+      vi.useFakeTimers();
+      try {
+        removeTab(a.tabId); // only the placeholder is left: the close never finishes
+        await vi.advanceTimersByTimeAsync(0);
+        expect(chrome.tabs.remove).toHaveBeenCalledWith([901]);
+
+        const opening = openAgentTab({ url: 'https://b.example/' });
+        await vi.advanceTimersByTimeAsync(5_000);
+        await expect(opening).resolves.toMatchObject({ windowId: 900 });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it('never closes a window whose tabs it could not read', async () => {
       const a = await openAgentTab({ url: 'https://a.example/' });
       (chrome.windows.get as any).mockImplementation(async () => ({ id: 900, type: 'normal' }));
@@ -530,6 +547,13 @@ describe('agent tabs', () => {
     it('a bridge that restarted gets the person back every agent tab outside the agents window', async () => {
       await openAgentTab({ url: 'https://in-window.example/' });
       registerAgentTab(77);
+      registerAgentTab(79); // closed meanwhile
+      const get = chrome.tabs.get as any;
+      const answer = get.getMockImplementation();
+      get.mockImplementation(async (id: number) => {
+        if (id === 79) throw new Error('No tab with id: 79');
+        return answer(id);
+      });
 
       // First connect in this browser run, then a reconnect to the same bridge.
       await expect(syncBridgeRun(bridgeAnswers('run-1'))).resolves.toEqual([]);
