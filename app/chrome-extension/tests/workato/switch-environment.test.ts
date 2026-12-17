@@ -16,6 +16,7 @@ let currentTeam = { id: 2345678, name: 'Allowed Corp' };
 let currentEnv = { id: 2345679, name: 'Development', type: 'dev' };
 const teams = [
   { id: 2345678, name: 'Allowed Corp' },
+  { id: 2345680, name: 'Other Corp' },
   { id: 1234567, name: 'Blocked Corp' },
 ];
 const environments = [
@@ -47,7 +48,8 @@ beforeEach(() => {
 
   tabsUpdate = vi.fn(async (tabId: number, props: { url?: string }) => {
     const url = props.url ?? 'https://app.workato.com/';
-    if (url.includes('team_id=1234567')) currentTeam = teams[1];
+    if (url.includes('team_id=1234567')) currentTeam = teams[2];
+    if (url.includes('team_id=2345680')) currentTeam = teams[1];
     if (url.includes('environment_id=1234568')) currentEnv = environments[1];
     for (const fn of [...updatedListeners]) {
       fn(tabId, { status: 'loading' }, { id: tabId, url } as chrome.tabs.Tab);
@@ -124,5 +126,39 @@ describe('workato_switch_environment _switch_deny', () => {
     expect((tabsUpdate.mock.calls[0][1] as { url: string }).url).toContain(
       '/users/switch_environment?environment_id=1234568',
     );
+  });
+
+  it('refuses return_to targeting /users/switch_* endpoints', async () => {
+    for (const returnTo of [
+      '/users/switch_team?team_id=1234567&team_name=Blocked',
+      '/users/switch_environment?environment_id=1234568',
+      '/foo/../users/switch_team?team_id=1234567',
+    ]) {
+      const res = await workatoSwitchEnvironmentTool.execute({
+        environment: 'prod',
+        return_to: returnTo,
+      });
+      expect(res.isError).toBe(true);
+      expect((res.content[0] as { text: string }).text).toContain('/users/switch_*');
+    }
+    expect(tabsUpdate).not.toHaveBeenCalled();
+  });
+
+  it('notes that the workspace switch already happened when an allowed workspace precedes a denied environment name', async () => {
+    const res = await workatoSwitchEnvironmentTool.execute({
+      workspace: 'Other Corp',
+      environment: 'prod',
+      _switch_deny: { profile: 'work', ids: [1234568] },
+    } as any);
+
+    expect(tabsUpdate).toHaveBeenCalledTimes(1);
+    expect((tabsUpdate.mock.calls[0][1] as { url: string }).url).toContain(
+      '/users/switch_team?team_id=2345680',
+    );
+    expect(res.isError).toBe(true);
+    const text = (res.content[0] as { text: string }).text;
+    expect(text).toMatch(/^SwitchDenied:/);
+    expect(text).toContain('Production (1234568)');
+    expect(text).toContain('The workspace switch already happened.');
   });
 });

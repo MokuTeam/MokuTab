@@ -20,6 +20,7 @@ export const SWITCH_ENVIRONMENT_TOOL = TOOL_NAMES.WORKATO.SWITCH_ENVIRONMENT;
 export const SWITCH_DENY_ARG = '_switch_deny';
 
 const reportedMalformed = new Set<string>();
+const lastGoodDenyMap = new Map<string, Record<string, unknown>>();
 const isRecord = (v: unknown): v is Record<string, any> =>
   !!v && typeof v === 'object' && !Array.isArray(v);
 
@@ -37,30 +38,44 @@ export function readSwitchDenyList(
   log: (message: string) => void = console.error,
 ): number[] {
   if (!profile) return [];
-  const warn = (note: string): number[] => {
+  const warn = (note: string) => {
     const key = `${file}: ${note}`;
     if (!reportedMalformed.has(key)) {
       reportedMalformed.add(key);
       log(`[workato] ${key}`);
     }
-    return [];
   };
-  let parsed: unknown;
+  let denyMap = lastGoodDenyMap.get(file);
   try {
     const raw = fs.readFileSync(file, 'utf8');
-    parsed = JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw);
+    const parsed = JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw);
+    if (!isRecord(parsed)) {
+      warn('config must be a JSON object');
+    } else if (parsed.workato_switch_deny === undefined) {
+      lastGoodDenyMap.delete(file);
+      return [];
+    } else if (!isRecord(parsed.workato_switch_deny)) {
+      lastGoodDenyMap.delete(file);
+      warn('workato_switch_deny must be a JSON object');
+      return [];
+    } else {
+      denyMap = parsed.workato_switch_deny;
+      lastGoodDenyMap.set(file, denyMap);
+    }
   } catch (err: any) {
-    return err?.code !== 'ENOENT'
-      ? warn(`could not load config (${err?.code || err?.message})`)
-      : [];
+    if (err?.code === 'ENOENT') {
+      lastGoodDenyMap.delete(file);
+      return [];
+    }
+    warn(`could not load config (${err?.code || err?.message})`);
   }
-  if (!isRecord(parsed)) return warn('config must be a JSON object');
-  const denyMap = parsed.workato_switch_deny;
-  if (denyMap === undefined) return [];
-  if (!isRecord(denyMap)) return warn('workato_switch_deny must be a JSON object');
+  if (!denyMap || !Object.prototype.hasOwnProperty.call(denyMap, profile)) return [];
   const entry = denyMap[profile];
   if (entry === undefined) return [];
-  if (!Array.isArray(entry)) return warn(`workato_switch_deny.${profile} must be an array`);
+  if (!Array.isArray(entry)) {
+    warn(`workato_switch_deny.${profile} must be an array`);
+    return [];
+  }
   const ids = new Set<number>();
   for (const item of entry) {
     const id = parseNumericId(item);

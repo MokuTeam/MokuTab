@@ -286,6 +286,44 @@ describe('workato_switch_deny', () => {
     expect(logs).toHaveLength(1);
   });
 
+  test('keeps the last good deny list when config.json becomes unreadable or invalid JSON', async () => {
+    const file = path.join(tmpDir, 'config.json');
+    const sendRequest = mockProfiles(['work'], 'work');
+    const router = switchRouter();
+
+    writeConfig({ workato_switch_deny: { work: [1234567] } });
+    const first = await router.handleToolCall('workato_switch_environment', { workspace: 1234567 });
+    expect(first.isError).toBe(true);
+
+    writeConfig('{bad json');
+    const afterBadJson = await router.handleToolCall('workato_switch_environment', {
+      workspace: 1234567,
+    });
+    expect(afterBadJson.isError).toBe(true);
+    expect(JSON.parse((afterBadJson.content[0] as any).text).error.code).toBe('SwitchDenied');
+    expect(sendRequest).not.toHaveBeenCalled();
+
+    fs.chmodSync(file, 0o000);
+    try {
+      const afterUnreadable = await router.handleToolCall('workato_switch_environment', {
+        workspace: 1234567,
+      });
+      expect(afterUnreadable.isError).toBe(true);
+      expect(JSON.parse((afterUnreadable.content[0] as any).text).error.code).toBe('SwitchDenied');
+      expect(sendRequest).not.toHaveBeenCalled();
+    } finally {
+      fs.chmodSync(file, 0o644);
+    }
+
+    writeConfig({ modules: { workato: true } });
+    const cleared = await router.handleToolCall('workato_switch_environment', {
+      workspace: 1234567,
+      environment: 'prod',
+    });
+    expect(cleared.isError).not.toBe(true);
+    expect(sendRequest).toHaveBeenCalledTimes(1);
+  });
+
   test('an extension SwitchDenied refusal folds cleanly and leaves the session pin untouched', async () => {
     writeConfig({ workato_switch_deny: { work: [1234567] } });
     jest.spyOn(profileRegistry, 'getConnectedProfiles').mockReturnValue(['work']);
@@ -294,18 +332,22 @@ describe('workato_switch_deny', () => {
       if (payload?.name === 'workato_session_context') {
         return sessionContextReply(payload.args.tabId) as any;
       }
-      return {
-        status: 'success',
-        data: {
-          content: [
-            {
-              type: 'text',
-              text: 'SwitchDenied: Switching profile "work" to workspace Blocked Corp (1234567) is blocked by workato_switch_deny in the bridge config.json.',
-            },
-          ],
-          isError: true,
-        },
-      } as any;
+      const deny = payload?.args?._switch_deny;
+      if (deny?.profile === 'work' && Array.isArray(deny.ids) && deny.ids.includes(1234567)) {
+        return {
+          status: 'success',
+          data: {
+            content: [
+              {
+                type: 'text',
+                text: 'SwitchDenied: Switching profile "work" to workspace Blocked Corp (1234567) is blocked by workato_switch_deny in the bridge config.json.',
+              },
+            ],
+            isError: true,
+          },
+        } as any;
+      }
+      return switchReply('Production', 8070980) as any;
     });
     const router = switchRouter();
     await router.handleToolCall('chrome_switch_profile', { profile: 'work', tabId: 42 });
