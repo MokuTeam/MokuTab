@@ -243,7 +243,10 @@ describe('agent tab registry persistence', () => {
   });
 
   it("a released tab stays the person's across a service-worker restart, agents window or not", async () => {
-    const env = await loadRegistry({ session: { [REGISTRY_INSTANCE_KEY]: true } });
+    const env = await loadRegistry({
+      session: { [REGISTRY_INSTANCE_KEY]: true },
+      tabWindows: { 58: 100 },
+    });
     env.registry.registerAgentTab(58);
     env.registry.releaseAgentTabOwnership(58);
     await new Promise((r) => setTimeout(r, 0));
@@ -258,6 +261,31 @@ describe('agent tab registry persistence', () => {
     expect(restarted.registry.isReleasedAgentTab(58)).toBe(true);
     expect(restarted.registry.isAgentOwnedTabSync(58)).toBe(false);
     expect(await restarted.registry.isAgentOwnedTab(58)).toBe(false);
+  });
+
+  it('a tab that closed is not kept as released; a released tab is never registered again', async () => {
+    const env = await loadRegistry({
+      session: { [REGISTRY_INSTANCE_KEY]: true },
+      tabWindows: { 62: 100 },
+    });
+    env.registry.registerAgentTab(61);
+    env.registry.releaseAgentTabOwnership(61); // 61 is not open any more
+    env.registry.releaseAgentTabOwnership(62);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(env.registry.isReleasedAgentTab(61)).toBe(false);
+    expect(env.registry.isReleasedAgentTab(62)).toBe(true);
+    env.registry.registerAgentTab(62);
+    expect(env.registry.isAgentOwnedTabSync(62)).toBe(false);
+  });
+
+  it('once hydrated, the registry keeps no forgotten ids', async () => {
+    const env = await loadRegistry({ session: { [REGISTRY_INSTANCE_KEY]: true } });
+    await env.registry.hydrateAgentTabRegistry();
+    env.registry.registerAgentTab(63);
+    env.registry.unregisterAgentTab(63);
+    env.registry.releaseAgentTabOwnership(64);
+    env.tabRemoved(65);
+    expect(env.registry.__forgottenTabCountForTest()).toBe(0);
   });
 
   it('a tab released or closed while the hydrate read was in flight does not come back', async () => {

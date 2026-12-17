@@ -121,6 +121,11 @@ export function onUntrustedAgentTabsDropped(listener: (tabIds: number[]) => void
   }
 }
 
+/** Test seam: how many forgotten ids the registry still keeps. */
+export function __forgottenTabCountForTest(): number {
+  return forgottenTabIds.size;
+}
+
 /** Test seam: report ids as a hydrate that did not trust them would. */
 export function __notifyUntrustedTabsDroppedForTest(tabIds: number[]): void {
   notifyUntrustedTabsDropped(tabIds);
@@ -176,7 +181,8 @@ export function getCachedAgentWindowId(): number | null {
 
 export function registerAgentTab(tabId: number): void {
   if (!isTabId(tabId)) return;
-  if (agentTabIds.has(tabId)) return;
+  // A tab handed to a person stays theirs until it closes.
+  if (agentTabIds.has(tabId) || releasedTabIds.has(tabId)) return;
   forgottenTabIds.delete(tabId);
   agentTabIds.add(tabId);
   persistAgentTabIds();
@@ -184,7 +190,7 @@ export function registerAgentTab(tabId: number): void {
 
 export function unregisterAgentTab(tabId: number): void {
   if (!isTabId(tabId)) return;
-  forgottenTabIds.add(tabId);
+  if (!hydrated) forgottenTabIds.add(tabId);
   if (!agentTabIds.delete(tabId)) return;
   persistAgentTabIds();
 }
@@ -195,10 +201,16 @@ export function unregisterAgentTab(tabId: number): void {
  */
 export function releaseAgentTabOwnership(tabId: number): void {
   if (!isTabId(tabId)) return;
-  forgottenTabIds.add(tabId);
+  if (!hydrated) forgottenTabIds.add(tabId);
   agentTabIds.delete(tabId);
   releasedTabIds.add(tabId);
   persistAgentTabIds();
+  // A tab that closed before or while it was handed over leaves the list.
+  try {
+    void chrome.tabs?.get?.(tabId)?.catch?.(() => forgetClosedTab(tabId));
+  } catch {
+    /* tabs API unavailable */
+  }
 }
 
 /** The tabs registered as agent-owned right now (a copy). */
@@ -213,7 +225,7 @@ export function isReleasedAgentTab(tabId: number): boolean {
 
 function forgetClosedTab(tabId: number): void {
   if (!isTabId(tabId)) return;
-  forgottenTabIds.add(tabId);
+  if (!hydrated) forgottenTabIds.add(tabId);
   const wasAgent = agentTabIds.delete(tabId);
   const wasReleased = releasedTabIds.delete(tabId);
   if (wasAgent || wasReleased) persistAgentTabIds();
@@ -302,7 +314,11 @@ export async function hydrateAgentTabRegistry(): Promise<void> {
       } catch {
         /* storage unavailable */
       }
-      if (!stale()) hydrated = true;
+      if (!stale()) {
+        hydrated = true;
+        // Only a hydrate in flight needs to know what was forgotten meanwhile.
+        forgottenTabIds.clear();
+      }
     })().finally(() => {
       hydrating = null;
     });

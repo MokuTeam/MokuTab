@@ -36,6 +36,11 @@ const CHROME_EXTENSION_KEY = process.env.CHROME_EXTENSION_KEY ?? DEFAULT_EXTENSI
  * package.json without the flag fails, so a release can never ship a version
  * someone left in their shell.
  */
+/** 1 to 4 dot-separated numbers of at most 4 digits each, no leading zeros. */
+export function isChromeManifestVersion(value: string): boolean {
+  return /^(0|[1-9]\d{0,3})(\.(0|[1-9]\d{0,3})){0,3}$/.test(value);
+}
+
 function manifestVersionOverride(): string | undefined {
   const value = ENV_EXTENSION_VERSION;
   if (!value) return undefined;
@@ -49,7 +54,7 @@ function manifestVersionOverride(): string | undefined {
         'It is for test builds only: set MOKUTAB_TEST_BUILD=1 as well, or unset it.',
     );
   }
-  if (!/^\d{1,5}(\.\d{1,5}){0,3}$/.test(value)) {
+  if (!isChromeManifestVersion(value)) {
     throw new Error(
       `CHROME_EXTENSION_VERSION=${value} is not a Chrome manifest version (1 to 4 numbers).`,
     );
