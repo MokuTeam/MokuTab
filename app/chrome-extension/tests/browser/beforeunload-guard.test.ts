@@ -461,6 +461,64 @@ describe('dialog-tracker beforeunload handling (agent tabs vs owner tabs)', () =
     }
   });
 
+  it('CloseTabsTool leaves a tab a person took open, hands it over and says so', async () => {
+    registerAgentTab(740);
+    registerAgentTab(741);
+    guardedTabMocks('guard-16', 100);
+    await handAgentTabToPersonForNow(740);
+    chromeAny.tabs.get = vi.fn(async (id: number) => ({ id, windowId: 100 }));
+    chromeAny.tabs.remove = vi.fn(async () => undefined);
+    try {
+      const res = await closeTabsTool.execute({ tabIds: [740, 741] });
+      const parsed = JSON.parse((res.content[0] as any).text);
+      expect(parsed).toMatchObject({ success: true, closedTabIds: [741], keptTabIds: [740] });
+      expect(parsed.kept_reason).toMatch(/a person took/);
+      expect(chromeAny.tabs.remove).toHaveBeenCalledWith([741]);
+      expect(isReleasedAgentTab(740)).toBe(true);
+    } finally {
+      handleTabRemoved(740);
+      handleTabRemoved(741);
+    }
+  });
+
+  it('a person who takes the tab while a close is being prepared keeps it', async () => {
+    registerAgentTab(742);
+    registerAgentTab(743);
+    guardedTabMocks('guard-17', 100);
+    chromeAny.tabs.get = vi.fn(async (id: number) => ({ id, windowId: 100 }));
+    chromeAny.tabs.remove = vi.fn(async () => undefined);
+    // Cancel on the debugging bar lands while the page is being readied for the close.
+    const takeDuringPrepare = (tabId: number) => {
+      let taken = false;
+      chromeAny.scripting = {
+        executeScript: vi.fn(async () => {
+          if (!taken) {
+            taken = true;
+            await handAgentTabToPersonForNow(tabId);
+          }
+          return [{ result: true }];
+        }),
+      };
+    };
+    try {
+      takeDuringPrepare(742);
+      const res = await closeTabsTool.execute({ tabIds: [742] });
+      expect(JSON.parse((res.content[0] as any).text)).toMatchObject({ keptTabIds: [742] });
+      takeDuringPrepare(743);
+      await expect(closeAgentTab(743)).resolves.toEqual({
+        closed: false,
+        gone: false,
+        skipped: 'kept',
+      });
+      expect(chromeAny.tabs.remove).not.toHaveBeenCalled();
+      expect(isReleasedAgentTab(742)).toBe(true);
+      expect(isReleasedAgentTab(743)).toBe(true);
+    } finally {
+      handleTabRemoved(742);
+      handleTabRemoved(743);
+    }
+  });
+
   it('each new document of a released or held tab is disarmed; an agent tab keeps its guard', async () => {
     const exec = vi.fn(async () => [{ result: false }]);
     chromeAny.scripting = { executeScript: exec };

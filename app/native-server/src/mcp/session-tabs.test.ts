@@ -343,7 +343,11 @@ describe('chrome_session_tabs', () => {
     expect(closedTabs(sendRequest)).toEqual([]);
   });
   for (const [why, owned, reason] of [
-    ['pinned or on the keep list', 'kept', 'pinned or on the keep list: left open, lease released'],
+    [
+      'pinned, on the keep list or taken by a person',
+      'kept',
+      'pinned, on the keep list or taken by a person: left open, lease released',
+    ],
     ['active in a focused window', 'active_focused', 'in use'],
     ['kept alive by a leave-page prompt', 'prompt', 'still open'],
   ] as const) {

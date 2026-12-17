@@ -39,6 +39,7 @@ import {
   disarmBeforeUnloadGuard,
   handAgentTabToPersonForNow,
   isTakenByPerson,
+  keepTakenTabForPerson,
   ensureDialogWatch,
   prepareAgentTabForUnload,
 } from './tools/browser/dialog-tracker';
@@ -340,7 +341,14 @@ function watchAgentsWindowTabs(): void {
     // A drag ends with the tab attached to its new window: Chrome lets the
     // extension edit tabs again, so a placeholder it refused to close can go.
     chrome.tabs.onAttached.addListener(() => {
-      if (agentWindowId !== null) void closeAgentsWindowIfEmpty();
+      void (async () => {
+        // A worker woken by this event may not know its agents window yet.
+        if (agentWindowId === null) {
+          if ((await storedAgentWindowId()) === null) return;
+          await rememberedAgentWindow();
+        }
+        void closeAgentsWindowIfEmpty();
+      })();
     });
   } catch {
     /* tabs API unavailable in tests */
@@ -998,6 +1006,8 @@ export async function closeAgentTab(
     await ensureDialogWatch(tabId);
     await prepareAgentTabForUnload(tabId);
   }
+  // A person may have taken it while the close was being prepared.
+  if (await keepTakenTabForPerson(tabId)) return { closed: false, gone: false, skipped: 'kept' };
   let closed: boolean;
   try {
     await chrome.tabs.remove(tabId);

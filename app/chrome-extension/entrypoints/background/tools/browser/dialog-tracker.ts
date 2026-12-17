@@ -24,6 +24,7 @@ import {
   getCachedAgentWindowId,
   isReleasedAgentTab,
   onUntrustedAgentTabsDropped,
+  releaseAgentTabOwnership,
 } from '../../agent-tab-registry';
 import { isHeldTab, onHoldStart } from '../../held-tabs';
 
@@ -717,6 +718,18 @@ async function takeFromAgentOnCancel(tabId: number): Promise<void> {
 }
 
 /**
+ * A close of the agent's reached a tab a person took: the tab stays open and is
+ * the person's from now on (unregistered, its guard disarmed). True when the
+ * tab was taken, so the caller must not close it.
+ */
+export async function keepTakenTabForPerson(tabId: number): Promise<boolean> {
+  if (!(await isTakenByPerson(tabId))) return false;
+  releaseAgentTabOwnership(tabId);
+  await disarmBeforeUnloadGuard(tabId, { releaseWatch: true });
+  return true;
+}
+
+/**
  * An explicit agent navigation that skips the unload preparation (settle off)
  * takes back a tab a person took: the watch and the guard are on again before
  * it leaves the page.
@@ -796,8 +809,9 @@ try {
  */
 export async function prepareAgentTabForUnload(tabId: number): Promise<boolean> {
   if (!(await isAgentOwnedTab(tabId))) return false;
-  // The agent's explicit navigate takes back a tab a person took (a close never
-  // reaches here for one: closeAgentTab leaves it open).
+  // The agent's explicit navigate takes back a tab a person took. Its closes
+  // (closeAgentTab, chrome_close_tabs) leave such a tab open instead and look
+  // again after this, so a close that gets here took nothing back for good.
   await takenTabsLoaded;
   if (takenByPerson.delete(tabId)) {
     persistTakenTabs();

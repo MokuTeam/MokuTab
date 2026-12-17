@@ -7,6 +7,7 @@ import {
   clearBeforeUnloadAccepted,
   consumeBeforeUnloadAccepted,
   ensureDialogWatch,
+  keepTakenTabForPerson,
   prepareAgentTabForUnload,
 } from './dialog-tracker';
 import { captureFrameOnAction, isAutoCaptureActive } from './gif-recorder';
@@ -582,6 +583,36 @@ interface CloseTabsToolParams {
 /**
  * Tool for closing browser tabs
  */
+const KEPT_TAKEN_REASON = 'a person took these tabs from the agent: they stay open and are theirs';
+
+/**
+ * Prepares the tabs a close names. A tab a person took from an agent (Cancel on
+ * the debugging bar, a drag out of the agents window) is not closed: it stays
+ * open and is the person's from now on.
+ */
+async function prepareTabsForClose(ids: number[]): Promise<{ close: number[]; kept: number[] }> {
+  const close: number[] = [];
+  const kept: number[] = [];
+  for (const id of ids) {
+    if (await keepTakenTabForPerson(id)) {
+      kept.push(id);
+      continue;
+    }
+    if (await isAgentOwnedTab(id)) {
+      clearBeforeUnloadAccepted(id);
+      await ensureDialogWatch(id);
+      await prepareAgentTabForUnload(id);
+    }
+    // A person may have taken it while the close was being prepared.
+    if (await keepTakenTabForPerson(id)) {
+      kept.push(id);
+      continue;
+    }
+    close.push(id);
+  }
+  return { close, kept };
+}
+
 class CloseTabsTool extends BaseBrowserToolExecutor {
   name = TOOL_NAMES.BROWSER.CLOSE_TABS;
 
@@ -647,17 +678,10 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
           return createErrorResponse('Found tabs but could not get their IDs');
         }
 
-        for (const id of tabIdsToClose) {
-          if (await isAgentOwnedTab(id)) {
-            clearBeforeUnloadAccepted(id);
-            await ensureDialogWatch(id);
-            await prepareAgentTabForUnload(id);
-          }
-        }
+        const { close, kept } = await prepareTabsForClose(tabIdsToClose);
+        if (close.length > 0) await chrome.tabs.remove(close);
 
-        await chrome.tabs.remove(tabIdsToClose);
-
-        const beforeUnloadAccepted = tabIdsToClose.some((id) => consumeBeforeUnloadAccepted(id));
+        const beforeUnloadAccepted = close.some((id) => consumeBeforeUnloadAccepted(id));
 
         return {
           content: [
@@ -665,9 +689,10 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
               type: 'text',
               text: JSON.stringify({
                 success: true,
-                message: `Closed ${tabIdsToClose.length} tabs with URL: ${url}`,
-                closedCount: tabIdsToClose.length,
-                closedTabIds: tabIdsToClose,
+                message: `Closed ${close.length} tabs with URL: ${url}`,
+                closedCount: close.length,
+                closedTabIds: close,
+                ...(kept.length > 0 ? { keptTabIds: kept, kept_reason: KEPT_TAKEN_REASON } : {}),
                 ...(beforeUnloadAccepted ? { beforeunload_accepted: true } : {}),
               }),
             },
@@ -713,17 +738,10 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
           };
         }
 
-        for (const id of validTabIds) {
-          if (await isAgentOwnedTab(id)) {
-            clearBeforeUnloadAccepted(id);
-            await ensureDialogWatch(id);
-            await prepareAgentTabForUnload(id);
-          }
-        }
+        const { close, kept } = await prepareTabsForClose(validTabIds);
+        if (close.length > 0) await chrome.tabs.remove(close);
 
-        await chrome.tabs.remove(validTabIds);
-
-        const beforeUnloadAccepted = validTabIds.some((id) => consumeBeforeUnloadAccepted(id));
+        const beforeUnloadAccepted = close.some((id) => consumeBeforeUnloadAccepted(id));
 
         return {
           content: [
@@ -731,10 +749,11 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
               type: 'text',
               text: JSON.stringify({
                 success: true,
-                message: `Closed ${validTabIds.length} tabs`,
-                closedCount: validTabIds.length,
-                closedTabIds: validTabIds,
+                message: `Closed ${close.length} tabs`,
+                closedCount: close.length,
+                closedTabIds: close,
                 invalidTabIds: tabIds.filter((id) => !validTabIds.includes(id)),
+                ...(kept.length > 0 ? { keptTabIds: kept, kept_reason: KEPT_TAKEN_REASON } : {}),
                 ...(beforeUnloadAccepted ? { beforeunload_accepted: true } : {}),
               }),
             },

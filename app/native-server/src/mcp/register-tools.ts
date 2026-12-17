@@ -763,7 +763,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       if (data?.skipped === 'kept') {
         return {
           status: 'kept',
-          reason: 'pinned or on the keep list: left open, lease released',
+          reason: 'pinned, on the keep list or taken by a person: left open, lease released',
           release: true,
         };
       }
