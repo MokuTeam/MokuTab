@@ -701,9 +701,14 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
   };
   let closed = false;
 
-  const closeLeaseTab = async (lease: TabLease): Promise<string | null> => {
+  const closeLeaseTab = async (
+    lease: TabLease,
+  ): Promise<{ error: string | null; beforeunloadAccepted: boolean }> => {
     if (viewerStreamManager.isHeld(lease.profile, lease.tabId)) {
-      return 'a person has control of this tab; retry later';
+      return {
+        error: 'a person has control of this tab; retry later',
+        beforeunloadAccepted: false,
+      };
     }
     try {
       const reply = await profileRegistry.sendRequest(
@@ -712,9 +717,12 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
         NativeMessageType.AGENT_TAB_CLOSE,
         15000,
       );
-      return reply?.status === 'success' ? null : reply?.error || 'the extension refused';
+      if (reply?.status !== 'success') {
+        return { error: reply?.error || 'the extension refused', beforeunloadAccepted: false };
+      }
+      return { error: null, beforeunloadAccepted: reply?.data?.beforeunload_accepted === true };
     } catch (err: any) {
-      return err?.message || String(err);
+      return { error: err?.message || String(err), beforeunloadAccepted: false };
     }
   };
 
@@ -989,12 +997,15 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
     // A kept tab is the person's from now on: the extension disarms its
     // beforeunload guard before this call answers (an older one just declines).
     if (keep) await releaseTabToPerson(lease.profile, lease.tabId);
-    const closeError = keep ? null : await closeLeaseTab(lease);
+    const close = keep ? null : await closeLeaseTab(lease);
+    const closeError = close?.error ?? null;
     return leaseResult({
       released: lease.lease,
       tabId: lease.tabId,
       tab_closed: !keep && closeError === null,
       ...(closeError ? { close_error: closeError } : {}),
+      // The close went through over a "Leave site?" prompt: unsaved input was dropped.
+      ...(close?.beforeunloadAccepted ? { beforeunload_accepted: true } : {}),
     });
   };
 

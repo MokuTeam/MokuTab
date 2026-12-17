@@ -84,13 +84,16 @@ function tabIdsOf(value: unknown): number[] {
 }
 
 function persistAgentTabIds(): void {
+  void writeAgentTabIds();
+}
+
+/** Write both id lists to chrome.storage.local; resolves once written (never rejects). */
+async function writeAgentTabIds(): Promise<void> {
   try {
-    void chrome.storage?.local
-      ?.set?.({
-        [AGENT_TAB_IDS_KEY]: [...agentTabIds],
-        [RELEASED_TAB_IDS_KEY]: [...releasedTabIds],
-      })
-      ?.catch?.(() => undefined);
+    await chrome.storage?.local?.set?.({
+      [AGENT_TAB_IDS_KEY]: [...agentTabIds],
+      [RELEASED_TAB_IDS_KEY]: [...releasedTabIds],
+    });
   } catch {
     /* storage.local unavailable in tests */
   }
@@ -157,6 +160,11 @@ export function releaseAgentTabOwnership(tabId: number): void {
 }
 
 /** True when the tab was handed to a person and is still open. */
+/** The tabs registered as agent-owned right now (a copy). */
+export function listAgentTabIds(): number[] {
+  return [...agentTabIds];
+}
+
 export function isReleasedAgentTab(tabId: number): boolean {
   return releasedTabIds.has(tabId);
 }
@@ -238,7 +246,8 @@ export async function hydrateAgentTabRegistry(): Promise<void> {
           storedIds.length !== agentTabIds.size ||
           storedReleased.length !== releasedTabIds.size
         ) {
-          persistAgentTabIds();
+          // The pruned lists land before the marker that makes them trusted.
+          await writeAgentTabIds();
         }
         writeInstanceMarker();
       } catch {

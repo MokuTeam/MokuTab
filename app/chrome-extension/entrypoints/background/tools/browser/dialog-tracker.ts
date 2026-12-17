@@ -17,8 +17,13 @@
  */
 
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
-import { isAgentOwnedTab, isAgentOwnedTabSync } from '../../agent-tab-registry';
-import { onHoldStart } from '../../held-tabs';
+import {
+  hydrateAgentTabRegistry,
+  isAgentOwnedTab,
+  isAgentOwnedTabSync,
+  isReleasedAgentTab,
+} from '../../agent-tab-registry';
+import { isHeldTab, onHoldStart } from '../../held-tabs';
 
 export interface TrackedDialog {
   type: string;
@@ -430,7 +435,12 @@ async function armBeforeUnloadGuardOnAttachedTab(tabId: number): Promise<void> {
   const added = cdpSessionManager
     .sendCommand<{
       identifier?: unknown;
-    }>(tabId, 'Page.addScriptToEvaluateOnNewDocument', { source: BEFOREUNLOAD_GUARD_SCRIPT }, { timeoutMs: WATCH_ENABLE_TIMEOUT_MS })
+    }>(
+      tabId,
+      'Page.addScriptToEvaluateOnNewDocument',
+      { source: BEFOREUNLOAD_GUARD_SCRIPT },
+      { timeoutMs: WATCH_ENABLE_TIMEOUT_MS },
+    )
     .then(
       (reply) => {
         const identifier = typeof reply?.identifier === 'string' ? reply.identifier : null;
@@ -628,6 +638,46 @@ onHoldStart((tabId) => {
 });
 
 /**
+ * Disarm the guard in a frame that just committed, when the tab is a person's
+ * (held, or released by the agents). A no-op where there is no guard. Never throws.
+ */
+async function disarmCommittedFrameOfPersonTab(tabId: number, frameId: number): Promise<void> {
+  try {
+    if (!isHeldTab(tabId)) {
+      await hydrateAgentTabRegistry();
+      if (!isReleasedAgentTab(tabId)) return;
+    }
+    const exec = chrome.scripting?.executeScript;
+    if (typeof exec !== 'function') return;
+    await Promise.race([
+      exec({
+        target: { tabId, frameIds: [frameId] },
+        world: 'MAIN',
+        func: disarmBeforeUnloadGuardInPage,
+      }).catch(() => []),
+      delay(DISARM_TIMEOUT_MS),
+    ]);
+  } catch {
+    /* scripting unavailable */
+  }
+}
+
+// A guard script whose identifier this worker no longer knows (it restarted,
+// or an add timed out after Chrome applied it) would arm every new document of
+// a tab a person has: each new document of such a tab is disarmed.
+try {
+  chrome.webNavigation.onCommitted.addListener((details) => {
+    if (typeof details?.tabId !== 'number' || details.tabId < 0) return;
+    void disarmCommittedFrameOfPersonTab(
+      details.tabId,
+      typeof details.frameId === 'number' ? details.frameId : 0,
+    );
+  });
+} catch {
+  /* webNavigation unavailable in tests */
+}
+
+/**
  * Prepare an agent-owned tab before an explicit navigation or close: probes and
  * clears any beforeunload handlers in all frames (never touches owner tabs) and
  * records whether unsaved input would have triggered a prompt. Never throws.
@@ -661,11 +711,14 @@ export function isDialogWatched(tabId: number): boolean {
 }
 
 try {
-  chrome.debugger.onDetach.addListener((source) => {
+  chrome.debugger.onDetach.addListener((source, reason) => {
     if (typeof source.tabId === 'number') {
       cancelWatchTimer(source.tabId);
       watching.delete(source.tabId);
       forgetGuardScript(source.tabId);
+      // The person pressed Cancel on Chrome's debugging bar: the page gets its
+      // own prompts back (the agent's next navigate or close arms it again).
+      if (reason === 'canceled_by_user') void disarmBeforeUnloadGuard(source.tabId);
     }
   });
 } catch {

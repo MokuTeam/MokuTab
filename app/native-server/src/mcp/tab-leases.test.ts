@@ -21,8 +21,11 @@ import {
   withLeaseToolSchemas,
 } from './tab-leases';
 import {
+  BRIDGE_RUN_ID,
   RELEASE_NOTICE_TIMEOUT_MS,
   USER_VISIT_SLOP_MS,
+  pendingReleasesFor,
+  releaseTabToPerson,
   getProfileIdleMinutes,
   hasActiveSweepTimer,
   installTabHygieneSync,
@@ -1266,6 +1269,120 @@ describe('tab hygiene', () => {
       { profile: 'work', tabId: 105 },
       { profile: 'work', tabId: 205 },
     ]);
+  });
+
+  test('a release that closes its tab over a "Leave site?" prompt says so', async () => {
+    const sendRequest = mockExtension();
+    const base = sendRequest.getMockImplementation()!;
+    sendRequest.mockImplementation(async (profile: string, payload: any, type?: string) =>
+      type === NativeMessageType.AGENT_TAB_CLOSE
+        ? { status: 'success', data: { closed: true, gone: true, beforeunload_accepted: true } }
+        : base(profile, payload, type),
+    );
+    const router = createToolRouter();
+    const lease = parse(await router.handleToolCall('chrome_lease_tab', { profile: 'centium' }));
+
+    const released = parse(
+      await router.handleToolCall('chrome_release_tab', { lease: lease.lease }),
+    );
+    expect(released).toMatchObject({ tab_closed: true, beforeunload_accepted: true });
+  });
+
+  describe('a profile that is away when its tab is handed back', () => {
+    class HygieneSocket extends EventEmitter {
+      sent: any[] = [];
+      send(text: string) {
+        this.sent.push(JSON.parse(text));
+      }
+      close() {
+        this.emit('close');
+      }
+      hygiene(requestId: string, runId: string) {
+        this.emit(
+          'message',
+          Buffer.from(
+            JSON.stringify({
+              type: NativeMessageType.TAB_HYGIENE_SET,
+              requestId,
+              payload: { idle_close_minutes: 30, browser_run_id: runId },
+            }),
+          ),
+        );
+      }
+    }
+    const tick = () => new Promise((r) => setImmediate(r));
+
+    test('the answer to its settings push names this bridge run', async () => {
+      const registry = new ProfileRegistry();
+      installTabHygieneSync({ registry });
+      const socket = new HygieneSocket();
+      registry.register('work', socket);
+      socket.hygiene('r1', 'run-1');
+      await tick();
+      expect(JSON.stringify(socket.sent)).toContain(`"bridge_run_id":"${BRIDGE_RUN_ID}"`);
+    });
+
+    test('gets the release when it reconnects in the same Chrome run, not after a Chrome restart', async () => {
+      const registry = new ProfileRegistry();
+      installTabHygieneSync({ registry });
+      const socket = new HygieneSocket();
+      registry.register('work', socket);
+      socket.hygiene('r1', 'run-1');
+      await tick();
+
+      const connected = jest.spyOn(profileRegistry, 'getConnectedProfiles').mockReturnValue([]);
+      const sendRequest = jest
+        .spyOn(profileRegistry, 'sendRequest')
+        .mockResolvedValue({ status: 'success', data: { released: true } } as any);
+      await expect(releaseTabToPerson('work', 301)).resolves.toBe(false);
+      expect(pendingReleasesFor('work')).toEqual([301]);
+      expect(releaseNotices(sendRequest)).toEqual([]);
+
+      connected.mockReturnValue(['work']);
+      socket.hygiene('r2', 'run-1');
+      await tick();
+      expect(releaseNotices(sendRequest)).toEqual([
+        { profile: 'work', tabId: 301, timeoutMs: RELEASE_NOTICE_TIMEOUT_MS },
+      ]);
+      expect(pendingReleasesFor('work')).toEqual([]);
+
+      // Chrome restarted while the profile was away: that id now names another tab.
+      connected.mockReturnValue([]);
+      await releaseTabToPerson('work', 302);
+      connected.mockReturnValue(['work']);
+      sendRequest.mockClear();
+      socket.hygiene('r3', 'run-2');
+      await tick();
+      expect(releaseNotices(sendRequest)).toEqual([]);
+      expect(pendingReleasesFor('work')).toEqual([]);
+    });
+
+    test('a release cut off by a disconnect mid-call is delivered on the reconnect', async () => {
+      const registry = new ProfileRegistry();
+      installTabHygieneSync({ registry });
+      const socket = new HygieneSocket();
+      registry.register('work', socket);
+      socket.hygiene('r1', 'run-1');
+      await tick();
+
+      const connected = jest
+        .spyOn(profileRegistry, 'getConnectedProfiles')
+        .mockReturnValue(['work']);
+      const sendRequest = jest
+        .spyOn(profileRegistry, 'sendRequest')
+        .mockImplementationOnce(async () => {
+          connected.mockReturnValue([]);
+          throw new Error('Profile "work" disconnected before replying');
+        })
+        .mockResolvedValue({ status: 'success', data: { released: true } } as any);
+      await expect(releaseTabToPerson('work', 303)).resolves.toBe(false);
+      expect(pendingReleasesFor('work')).toEqual([303]);
+
+      connected.mockReturnValue(['work']);
+      socket.hygiene('r2', 'run-1');
+      await tick();
+      expect(releaseNotices(sendRequest).map((n: any) => n.tabId)).toEqual([303, 303]);
+    });
   });
 
   test('browser_run_id change on TAB_HYGIENE_SET forgets old entries without closing', async () => {

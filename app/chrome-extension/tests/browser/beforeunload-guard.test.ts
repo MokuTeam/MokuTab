@@ -42,6 +42,13 @@ import { cdpSessionManager } from '@/utils/cdp-session-manager';
 
 const chromeAny = globalThis.chrome as any;
 
+// Listeners the modules registered on load (clearMocks empties mock.calls before each test).
+const debuggerDetachListeners: Array<(source: { tabId?: number }, reason: string) => void> =
+  chromeAny.debugger.onDetach.addListener.mock.calls.map((call: any[]) => call[0]);
+const committedListeners: Array<
+  (details: { tabId: number; frameId: number; url: string }) => void
+> = chromeAny.webNavigation.onCommitted.addListener.mock.calls.map((call: any[]) => call[0]);
+
 // The page's own methods before any guard (an own property of window under
 // vitest's jsdom, inherited from EventTarget.prototype in Chrome).
 const pageAdd = window.addEventListener;
@@ -319,6 +326,52 @@ describe('dialog-tracker beforeunload handling (agent tabs vs owner tabs)', () =
     target: { tabId, allFrames: true },
     world: 'MAIN',
     func: disarmBeforeUnloadGuardInPage,
+  });
+
+  it('Cancel on the debugging bar gives the page its own prompts back', async () => {
+    const tabId = 481;
+    registerAgentTab(tabId);
+    const { exec } = guardedTabMocks('guard-12', 100);
+    await ensureDialogWatch(tabId);
+    exec.mockClear();
+
+    for (const listener of debuggerDetachListeners) listener({ tabId }, 'canceled_by_user');
+    await vi.waitFor(() => expect(exec).toHaveBeenCalledWith(disarmCall(tabId)));
+
+    // Detached for another reason (the tab closed, DevTools took over): nothing to give back.
+    exec.mockClear();
+    for (const listener of debuggerDetachListeners) listener({ tabId: 482 }, 'target_closed');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(exec).not.toHaveBeenCalled();
+  });
+
+  it('each new document of a released or held tab is disarmed; an agent tab keeps its guard', async () => {
+    const exec = vi.fn(async () => [{ result: false }]);
+    chromeAny.scripting = { executeScript: exec };
+    chromeAny.tabs.get = vi.fn(async (id: number) => ({ id, windowId: 100 }));
+    const commit = (tabId: number, frameId: number) =>
+      committedListeners.forEach((l) => l({ tabId, frameId, url: 'https://draft.example/' }));
+    const frameDisarm = (tabId: number, frameId: number) => ({
+      target: { tabId, frameIds: [frameId] },
+      world: 'MAIN',
+      func: disarmBeforeUnloadGuardInPage,
+    });
+
+    registerAgentTab(483);
+    commit(483, 0);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(exec).not.toHaveBeenCalled();
+
+    await releaseAgentTab({ tabId: 483 });
+    exec.mockClear();
+    commit(483, 3);
+    await vi.waitFor(() => expect(exec).toHaveBeenCalledWith(frameDisarm(483, 3)));
+
+    markTabHeld(484, true);
+    await vi.waitFor(() => expect(exec).toHaveBeenCalledWith(disarmCall(484)));
+    exec.mockClear();
+    commit(484, 0);
+    await vi.waitFor(() => expect(exec).toHaveBeenCalledWith(frameDisarm(484, 0)));
   });
 
   it('a released tab is unregistered, loses its guard script and live guard, and prompts again', async () => {
@@ -829,6 +882,25 @@ describe('end-to-end navigation and close reporting without focusing agents wind
     chromeAny.scripting = { executeScript: vi.fn(async () => [{ result: true }]) };
 
     await expect(closeAgentTab(tabId)).resolves.toEqual({ closed: true, gone: true });
+    expect(cdpSessionManager.attach).not.toHaveBeenCalled();
+    expect(cdpSessionManager.sendCommand).not.toHaveBeenCalled();
+    expect(chromeAny.scripting.executeScript).not.toHaveBeenCalled();
+  });
+
+  it('navigating a tab that is not agent-owned arms no debugger and touches no page', async () => {
+    const tabId = 716;
+    chromeAny.tabs.get = vi.fn(async () => ({
+      id: tabId,
+      windowId: 100,
+      url: 'https://person.example/',
+      status: 'complete',
+    }));
+    chromeAny.tabs.update = vi.fn(async () => ({ id: tabId, windowId: 100 }));
+    chromeAny.scripting = { executeScript: vi.fn(async () => [{ result: true }]) };
+
+    const result = await navigateAgentTab({ tabId, url: 'https://example.com/', timeout_ms: 50 });
+    expect(result.beforeunload_accepted).toBeUndefined();
+    expect(chromeAny.tabs.update).toHaveBeenCalled();
     expect(cdpSessionManager.attach).not.toHaveBeenCalled();
     expect(cdpSessionManager.sendCommand).not.toHaveBeenCalled();
     expect(chromeAny.scripting.executeScript).not.toHaveBeenCalled();

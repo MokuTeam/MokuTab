@@ -35,6 +35,8 @@ interface Setup {
   session?: Record<string, unknown>;
   /** Hold storage.local.get until the test answers it. */
   holdLocalGet?: boolean;
+  /** Hold storage.local.set until the test answers it. */
+  holdLocalSet?: boolean;
   windows?: Record<number, unknown>;
   tabWindows?: Record<number, number>;
 }
@@ -46,6 +48,7 @@ async function loadRegistry(setup: Setup = {}) {
   const startup: Array<() => void> = [];
   const removed: Array<(tabId: number) => void> = [];
   let answerLocalGet: ((v: Record<string, unknown>) => void) | undefined;
+  let answerLocalSet: (() => void) | undefined;
   const pick = (store: Record<string, unknown>, keys: unknown) => {
     const list =
       typeof keys === 'string' ? [keys] : Array.isArray(keys) ? keys : Object.keys(store);
@@ -64,8 +67,13 @@ async function loadRegistry(setup: Setup = {}) {
             })
           : Promise.resolve(pick(local, keys)),
       ),
-      set: vi.fn(async (obj: Record<string, unknown>) => {
+      set: vi.fn((obj: Record<string, unknown>) => {
         Object.assign(local, obj);
+        return setup.holdLocalSet
+          ? new Promise<void>((resolve) => {
+              answerLocalSet = resolve;
+            })
+          : Promise.resolve();
       }),
       remove: vi.fn(async (keys: string | string[]) => {
         for (const k of Array.isArray(keys) ? keys : [keys]) delete local[k];
@@ -104,6 +112,7 @@ async function loadRegistry(setup: Setup = {}) {
     browserStartup: () => startup.forEach((cb) => cb()),
     tabRemoved: (tabId: number) => removed.forEach((cb) => cb(tabId)),
     answerLocalGet: (value: Record<string, unknown>) => answerLocalGet?.(value),
+    answerLocalSet: () => answerLocalSet?.(),
   };
 }
 
@@ -115,6 +124,23 @@ const agentsWindow = (id: number, tabIds: number[]) => ({
 });
 
 describe('agent tab registry persistence', () => {
+  it('the pruned lists are stored before the marker that makes them trusted', async () => {
+    const env = await loadRegistry({
+      holdLocalSet: true,
+      local: { [AGENT_TAB_IDS_KEY]: [57, 58], [AGENT_WINDOW_KEY]: 300 },
+      windows: { 300: agentsWindow(300, [58]) },
+    });
+    const hydrating = env.registry.hydrateAgentTabRegistry();
+    await vi.waitFor(() => expect(chromeAny.storage.local.set).toHaveBeenCalled());
+    // A worker killed here leaves no marker over the previous run's ids.
+    expect(chromeAny.storage.session.set).not.toHaveBeenCalled();
+
+    env.answerLocalSet();
+    await hydrating;
+    await vi.waitFor(() => expect(env.session[REGISTRY_INSTANCE_KEY]).toBe(true));
+    expect(env.local[AGENT_TAB_IDS_KEY]).toEqual([58]);
+  });
+
   it("a storage read the browser startup clear overtook is dropped (recycled ids stay the person's)", async () => {
     const env = await loadRegistry({
       holdLocalGet: true,

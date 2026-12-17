@@ -21,9 +21,11 @@ import { cdpSessionManager } from '@/utils/cdp-session-manager';
 import {
   AGENT_WINDOW_KEY,
   AGENT_WINDOW_PLACEHOLDER_URL,
+  hydrateAgentTabRegistry,
   isAgentOwnedTab,
   isAgentPlaceholderUrl,
   isMarkedAgentsWindow,
+  listAgentTabIds,
   onBrowserStartupReset,
   registerAgentTab,
   releaseAgentTabOwnership,
@@ -163,11 +165,28 @@ let agentWindowUsers = 0;
 /** One lookup-or-create at a time, so parallel first opens share one window. */
 let agentsWindowPending: Promise<number> | null = null;
 let agentsWindowClosing: Promise<void> | null = null;
+/** A tab left the agents window while a check was reading it: check again. */
+let agentsWindowRecheck = false;
+/** Tabs this extension is moving out of the agents window (promoteToOwnWindow). */
+const movingOutOfAgentsWindow = new Set<number>();
+
+/** Bound on each windows API wait around the agents window, so a stuck call blocks nothing. */
+const AGENTS_WINDOW_CALL_TIMEOUT_MS = 5_000;
+
+function settleWithin<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<T>((resolve) => {
+    timer = setTimeout(() => resolve(fallback), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
 
 function ensureAgentsWindow(): Promise<number> {
   if (!agentsWindowPending) {
     agentsWindowPending = (async () => {
-      if (agentsWindowClosing) await agentsWindowClosing;
+      if (agentsWindowClosing) {
+        await settleWithin(agentsWindowClosing, AGENTS_WINDOW_CALL_TIMEOUT_MS, undefined);
+      }
       return (await rememberedAgentWindow()) ?? (await openMinimizedAgentsWindow());
     })().finally(() => {
       agentsWindowPending = null;
@@ -179,10 +198,15 @@ function ensureAgentsWindow(): Promise<number> {
 /**
  * Close the shared agents window once only its placeholder is left, so it
  * never outlives its last agent tab (and closing every visible window still
- * quits Chrome). Never while an open is using it. Never throws.
+ * quits Chrome). Never while an open is using it. A removal that lands while a
+ * check is reading the window makes that check run again. Never throws.
  */
 async function closeAgentsWindowIfEmpty(): Promise<void> {
-  if (agentsWindowClosing || agentsWindowPending || agentWindowUsers > 0) return;
+  if (agentsWindowClosing) {
+    agentsWindowRecheck = true;
+    return;
+  }
+  if (agentsWindowPending || agentWindowUsers > 0) return;
   const windowId = agentWindowId;
   if (windowId === null) return;
   let done!: () => void;
@@ -190,27 +214,54 @@ async function closeAgentsWindowIfEmpty(): Promise<void> {
     done = resolve;
   });
   try {
-    let win: chrome.windows.Window | undefined;
-    try {
-      win = await chrome.windows.get(windowId, { populate: true });
-    } catch {
-      return; // Already gone.
-    }
-    // An open that started meanwhile waits on agentsWindowClosing and uses the window.
-    if (agentWindowUsers > 0 || agentWindowId !== windowId) return;
-    const tabs = Array.isArray(win?.tabs) ? win.tabs : [];
-    const onlyPlaceholder = tabs.every(
-      (tab) => isAgentPlaceholderUrl(tab?.url) || isAgentPlaceholderUrl(tab?.pendingUrl),
-    );
-    if (!onlyPlaceholder) return;
-    await clearStoredAgentWindow();
-    await chrome.windows.remove(windowId).catch(() => undefined);
+    let settled = false;
+    do {
+      agentsWindowRecheck = false;
+      settled = await closeAgentsWindowOnce(windowId);
+    } while (!settled && agentsWindowRecheck);
   } catch {
     /* windows API unavailable */
   } finally {
+    agentsWindowRecheck = false;
     agentsWindowClosing = null;
     done();
   }
+}
+
+/**
+ * One look at the agents window. True when nothing is left to check (closed,
+ * gone, in use again); false when it still held other tabs or its tabs could
+ * not be read, which never closes it.
+ */
+async function closeAgentsWindowOnce(windowId: number): Promise<boolean> {
+  if (agentWindowUsers > 0 || agentWindowId !== windowId) return true;
+  let win: chrome.windows.Window | undefined;
+  try {
+    win = await settleWithin(
+      chrome.windows.get(windowId, { populate: true }),
+      AGENTS_WINDOW_CALL_TIMEOUT_MS,
+      undefined,
+    );
+  } catch {
+    return true; // Already gone.
+  }
+  // An open that started meanwhile waits on agentsWindowClosing and uses the window.
+  if (agentWindowUsers > 0 || agentWindowId !== windowId) return true;
+  if (!win || !Array.isArray(win.tabs)) return false;
+  const placeholderIds: number[] = [];
+  for (const tab of win.tabs) {
+    if (!isAgentPlaceholderUrl(tab?.url) && !isAgentPlaceholderUrl(tab?.pendingUrl)) return false;
+    if (typeof tab?.id === 'number') placeholderIds.push(tab.id);
+  }
+  await clearStoredAgentWindow();
+  // Close the placeholder, not the window: Chrome closes a window with its last
+  // tab, and a tab that arrived after the read is not taken along.
+  if (placeholderIds.length > 0) {
+    await chrome.tabs.remove(placeholderIds).catch(() => undefined);
+  } else {
+    await chrome.windows.remove(windowId).catch(() => undefined);
+  }
+  return true;
 }
 
 function watchAgentsWindowTabs(): void {
@@ -224,9 +275,15 @@ function watchAgentsWindowTabs(): void {
     /* tabs API unavailable in tests */
   }
   try {
-    // A capture moves a tab out to a window of its own (promoteToOwnWindow).
-    chrome.tabs.onDetached.addListener((_tabId, info) => {
-      if (info?.oldWindowId === agentWindowId) void closeAgentsWindowIfEmpty();
+    // A capture moves a tab out to a window of its own (promoteToOwnWindow). A
+    // tab that leaves any other way was taken by a person: its page gets its
+    // own prompts back. It stays registered, so the agent's next navigate or
+    // close arms the guard again.
+    chrome.tabs.onDetached.addListener((tabId, info) => {
+      if (info?.oldWindowId !== agentWindowId) return;
+      if (movingOutOfAgentsWindow.has(tabId)) movingOutOfAgentsWindow.delete(tabId);
+      else void disarmBeforeUnloadGuard(tabId);
+      void closeAgentsWindowIfEmpty();
     });
   } catch {
     /* tabs API unavailable in tests */
@@ -240,11 +297,8 @@ export function __resetAgentWindowForTest(): void {
   agentWindowUsers = 0;
   agentsWindowPending = null;
   agentsWindowClosing = null;
-}
-
-/** Test seam: run the empty-window check the tab listeners run. */
-export function __closeAgentsWindowIfEmptyForTest(): Promise<void> {
-  return closeAgentsWindowIfEmpty();
+  agentsWindowRecheck = false;
+  movingOutOfAgentsWindow.clear();
 }
 
 watchAgentsWindowTabs();
@@ -315,7 +369,14 @@ export async function promoteToOwnWindow(tabId: number): Promise<number | null> 
     return null;
   }
   if (tab.windowId !== windowId) return null;
-  const win = await chrome.windows.create({ tabId, focused: false });
+  movingOutOfAgentsWindow.add(tabId);
+  let win: chrome.windows.Window | undefined;
+  try {
+    win = await chrome.windows.create({ tabId, focused: false });
+  } finally {
+    // The detach event normally clears the mark; this covers one that never comes.
+    setTimeout(() => movingOutOfAgentsWindow.delete(tabId), 2_000);
+  }
   if (!win || typeof win.id !== 'number') {
     throw new Error('Chrome did not return the window the tab was moved to.');
   }
@@ -584,8 +645,11 @@ export async function navigateAgentTab(args: {
     return describeTab(tabId, await getTabOrNull(tabId));
   }
   clearBeforeUnloadAccepted(tabId);
-  await ensureDialogWatch(tabId);
-  await prepareAgentTabForUnload(tabId);
+  // A tab a person has (an adopted one) gets no debugger and keeps its prompts.
+  if (await isAgentOwnedTab(tabId)) {
+    await ensureDialogWatch(tabId);
+    await prepareAgentTabForUnload(tabId);
+  }
   let info: AgentTabInfo;
   try {
     info = await waitTabComplete(tabId, waitMs(args?.timeout_ms, 60_000), () =>
@@ -908,6 +972,44 @@ export async function releaseAgentTab(args: {
   }
   const disarmed = await handTabToPerson(tabId);
   return { released: true, gone: false, disarmed_frames: disarmed };
+}
+
+/** chrome.storage.session key: the run id of the bridge this browser run last spoke to. */
+const BRIDGE_RUN_KEY = 'agentBridgeRunId';
+
+/**
+ * Run on every bridge connect. `push` sends the profile's tab settings and
+ * resolves the bridge's answer, which carries the bridge's run id. A bridge that
+ * restarted (a self-update, a crash) lost every lease, so no agent drives the
+ * tabs it had: each agent tab outside the agents window that was registered
+ * before this connect goes back to the person, as on a release. A reconnect to
+ * the same bridge, a first connect in this browser run and an older bridge (no
+ * run id) change nothing. Never throws; resolves the tab ids handed back.
+ */
+export async function syncBridgeRun(push: () => Promise<unknown>): Promise<number[]> {
+  try {
+    await hydrateAgentTabRegistry();
+    const registeredBefore = listAgentTabIds();
+    const reply = (await push()) as { bridge_run_id?: unknown } | undefined;
+    const runId = typeof reply?.bridge_run_id === 'string' ? reply.bridge_run_id : '';
+    if (!runId) return [];
+    const stored = await chrome.storage?.session?.get?.(BRIDGE_RUN_KEY);
+    await chrome.storage?.session?.set?.({ [BRIDGE_RUN_KEY]: runId });
+    const previous = stored?.[BRIDGE_RUN_KEY];
+    if (typeof previous !== 'string' || previous === runId) return [];
+    const windowId = await rememberedAgentWindow();
+    const handedBack: number[] = [];
+    for (const tabId of registeredBefore) {
+      const tab = await getTabOrNull(tabId);
+      if (!tab || (windowId !== null && tab.windowId === windowId)) continue;
+      if (isAgentPlaceholderUrl(tab.url) || isAgentPlaceholderUrl(tab.pendingUrl)) continue;
+      await handTabToPerson(tabId);
+      handedBack.push(tabId);
+    }
+    return handedBack;
+  } catch {
+    return [];
+  }
 }
 
 // ---------------------------------------------------------------------------

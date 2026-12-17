@@ -20,6 +20,7 @@ import {
   openAgentTab,
   pasteAgentTab,
   releaseAgentTab,
+  syncBridgeRun,
 } from './agent-tabs';
 import { runWatchProbe } from './watch-probe';
 import { applyBridgeModulesState, clearModuleStates, moduleExplicitlyOn } from './extension-module';
@@ -494,7 +495,8 @@ async function connectWebSocket(port: number): Promise<boolean> {
       };
       void saveServerStatus(currentServerStatus);
       broadcastServerStatusChange(currentServerStatus);
-      void tabHygieneSync.pushCurrent();
+      // A bridge that restarted holds none of the old leases: their tabs go back to the person.
+      void syncBridgeRun(() => tabHygieneSync.pushCurrent());
 
       resolve(true);
     };

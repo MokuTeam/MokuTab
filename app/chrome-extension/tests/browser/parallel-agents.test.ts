@@ -1,4 +1,4 @@
-import { describe, expect, it, vi, beforeEach } from 'vitest';
+import { afterEach, describe, expect, it, vi, beforeEach } from 'vitest';
 import {
   busyTabs,
   runExclusiveForTab,
@@ -17,12 +17,15 @@ import {
   navigateAgentTab,
   openAgentTab,
   promoteToOwnWindow,
+  syncBridgeRun,
 } from '@/entrypoints/background/agent-tabs';
 import {
   __resetAgentTabRegistryForTest,
   AGENT_WINDOW_KEY,
   AGENT_WINDOW_PLACEHOLDER_URL,
   clearPersistedAgentState,
+  isAgentOwnedTabSync,
+  registerAgentTab,
 } from '@/entrypoints/background/agent-tab-registry';
 
 // The tab listeners the modules registered on load (vitest clears mock calls
@@ -33,6 +36,14 @@ const tabRemovedListeners: Array<(tabId: number, info: unknown) => void> = (
 
 function fireTabRemoved(tabId: number, info: { windowId: number; isWindowClosing: boolean }) {
   for (const listener of tabRemovedListeners) listener(tabId, info);
+}
+
+const tabDetachedListeners: Array<(tabId: number, info: unknown) => void> = (
+  chrome.tabs.onDetached.addListener as any
+).mock.calls.map((call: any[]) => call[0]);
+
+function fireTabDetached(tabId: number, info: { oldWindowId: number; oldPosition: number }) {
+  for (const listener of tabDetachedListeners) listener(tabId, info);
 }
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -340,6 +351,7 @@ describe('agent tabs', () => {
       (chrome.windows.get as any).mockImplementation(async () => win());
       (chrome.windows.create as any).mockImplementation(async () => win());
       (chrome.windows as any).remove = vi.fn().mockResolvedValue(undefined);
+      (chrome.tabs as any).remove = vi.fn().mockResolvedValue(undefined);
       let nextTab = 920;
       (chrome.tabs.create as any) = vi.fn(async ({ windowId }: { windowId: number }) => {
         const tab = { id: nextTab++, windowId };
@@ -362,7 +374,9 @@ describe('agent tabs', () => {
       expect((chrome.windows as any).remove).not.toHaveBeenCalled();
 
       removeTab(b.tabId);
-      await vi.waitFor(() => expect((chrome.windows as any).remove).toHaveBeenCalledWith(900));
+      // Its placeholder goes, and Chrome closes the window with its last tab.
+      await vi.waitFor(() => expect(chrome.tabs.remove).toHaveBeenCalledWith([901]));
+      expect((chrome.windows as any).remove).not.toHaveBeenCalled();
       expect(chrome.storage.local.remove).toHaveBeenCalledWith(AGENT_WINDOW_KEY);
 
       // The next agent tab gets a new minimized window.
@@ -402,6 +416,148 @@ describe('agent tabs', () => {
       fireTabRemoved(a.tabId, { windowId: 900, isWindowClosing: true });
       await flush();
       expect((chrome.windows as any).remove).not.toHaveBeenCalled();
+      expect(chrome.tabs.remove).not.toHaveBeenCalled();
+    });
+
+    it('tabs that close while a check reads the window still close it', async () => {
+      const a = await openAgentTab({ url: 'https://a.example/' });
+      const b = await openAgentTab({ url: 'https://b.example/' });
+      const get = chrome.windows.get as any;
+      const read = get.getMockImplementation();
+      const gate = deferred();
+      get.mockImplementationOnce(async (...args: unknown[]) => {
+        const snapshot = await read(...args);
+        await gate.promise;
+        return snapshot;
+      });
+
+      removeTab(a.tabId); // the check reads the window while b is still in it
+      await flush();
+      removeTab(b.tabId); // b goes before that read answers
+      gate.resolve();
+
+      await vi.waitFor(() => expect(chrome.tabs.remove).toHaveBeenCalledWith([901]));
+    });
+
+    it('never closes a window whose tabs it could not read', async () => {
+      const a = await openAgentTab({ url: 'https://a.example/' });
+      (chrome.windows.get as any).mockImplementation(async () => ({ id: 900, type: 'normal' }));
+      removeTab(a.tabId);
+      await flush();
+      await flush();
+      expect(chrome.tabs.remove).not.toHaveBeenCalled();
+      expect((chrome.windows as any).remove).not.toHaveBeenCalled();
+    });
+
+    it('a tab a person drags out of the agents window gets its prompts back; a capture moving it does not', async () => {
+      const exec = vi.fn(async () => []);
+      const savedScripting = (chrome as any).scripting;
+      (chrome as any).scripting = { executeScript: exec };
+      try {
+        const a = await openAgentTab({ url: 'https://a.example/' });
+        const b = await openAgentTab({ url: 'https://b.example/' });
+        (chrome.tabs.get as any) = vi.fn(async (id: number) => ({ id, windowId: 900 }));
+        (chrome.windows.create as any).mockImplementationOnce(
+          async ({ tabId }: { tabId: number }) => {
+            windowTabs = windowTabs.filter((t) => t.id !== tabId);
+            fireTabDetached(tabId, { oldWindowId: 900, oldPosition: 2 });
+            return { id: 960, type: 'normal' };
+          },
+        );
+        await expect(promoteToOwnWindow(b.tabId)).resolves.toBe(960);
+        await flush();
+        expect(exec).not.toHaveBeenCalled();
+
+        windowTabs = windowTabs.filter((t) => t.id !== a.tabId);
+        fireTabDetached(a.tabId, { oldWindowId: 900, oldPosition: 1 });
+        await vi.waitFor(() =>
+          expect(exec).toHaveBeenCalledWith(
+            expect.objectContaining({ target: { tabId: a.tabId, allFrames: true }, world: 'MAIN' }),
+          ),
+        );
+        // Still the agent's: its next navigate or close arms the guard again.
+        expect(isAgentOwnedTabSync(a.tabId)).toBe(true);
+      } finally {
+        (chrome as any).scripting = savedScripting;
+      }
+    });
+  });
+
+  describe('bridge restart', () => {
+    let session: Record<string, unknown>;
+    let exec: ReturnType<typeof vi.fn>;
+    let savedScripting: unknown;
+
+    beforeEach(() => {
+      const win = () => ({
+        id: 900,
+        type: 'normal',
+        state: 'minimized',
+        tabs: [{ id: 901, url: AGENT_WINDOW_PLACEHOLDER_URL }],
+      });
+      (chrome.windows.get as any).mockImplementation(async () => win());
+      (chrome.windows.create as any).mockImplementation(async () => win());
+      (chrome.tabs.create as any) = vi.fn(async ({ windowId }: { windowId: number }) => ({
+        id: 920,
+        windowId,
+      }));
+      // The placeholder and 920 sit in the agents window; every other tab in a window of its own.
+      (chrome.tabs.get as any) = vi.fn(async (id: number) => ({
+        id,
+        windowId: id === 901 || id === 920 ? 900 : 5,
+      }));
+      session = {};
+      (chrome as any).storage.session = {
+        get: vi.fn(async (key: string) => (key in session ? { [key]: session[key] } : {})),
+        set: vi.fn(async (items: Record<string, unknown>) => {
+          Object.assign(session, items);
+        }),
+      };
+      exec = vi.fn(async () => []);
+      savedScripting = (chrome as any).scripting;
+      (chrome as any).scripting = { executeScript: exec };
+    });
+
+    afterEach(() => {
+      (chrome as any).scripting = savedScripting;
+    });
+
+    const bridgeAnswers = (run: string) => async () => ({
+      idle_close_minutes: 30,
+      bridge_run_id: run,
+    });
+
+    it('a bridge that restarted gets the person back every agent tab outside the agents window', async () => {
+      await openAgentTab({ url: 'https://in-window.example/' });
+      registerAgentTab(77);
+
+      // First connect in this browser run, then a reconnect to the same bridge.
+      await expect(syncBridgeRun(bridgeAnswers('run-1'))).resolves.toEqual([]);
+      await expect(syncBridgeRun(bridgeAnswers('run-1'))).resolves.toEqual([]);
+      expect(exec).not.toHaveBeenCalled();
+      expect(isAgentOwnedTabSync(77)).toBe(true);
+
+      // A new bridge: a tab registered while it answers is already its own.
+      const restarted = async () => {
+        registerAgentTab(78);
+        return bridgeAnswers('run-2')();
+      };
+      await expect(syncBridgeRun(restarted)).resolves.toEqual([77]);
+      expect(isAgentOwnedTabSync(77)).toBe(false);
+      expect(exec).toHaveBeenCalledWith(
+        expect.objectContaining({ target: { tabId: 77, allFrames: true }, world: 'MAIN' }),
+      );
+      expect(isAgentOwnedTabSync(78)).toBe(true);
+      expect(isAgentOwnedTabSync(920)).toBe(true);
+    });
+
+    it('an older bridge (no run id) or a failed push changes nothing', async () => {
+      registerAgentTab(77);
+      session.agentBridgeRunId = 'run-1';
+      await expect(syncBridgeRun(async () => ({ idle_close_minutes: 30 }))).resolves.toEqual([]);
+      await expect(syncBridgeRun(async () => undefined)).resolves.toEqual([]);
+      expect(isAgentOwnedTabSync(77)).toBe(true);
+      expect(exec).not.toHaveBeenCalled();
     });
   });
 
