@@ -13,7 +13,15 @@ import { isHeldTab } from './held-tabs';
 
 export const AGENT_WINDOW_KEY = 'agentWindowId';
 export const AGENT_TAB_IDS_KEY = 'agentTabIds';
-export const AGENT_WINDOW_PLACEHOLDER_URL = 'about:blank#mokutab-agents';
+/**
+ * Marker URL for the shared agents window's placeholder tab.
+ * Uses a data: URL rather than about:blank#<hash> (which triggers a Chromium
+ * browser-process SIGTRAP CHECK in NavigationRequest::BeginNavigationImpl on
+ * chrome.tabs.update) and rather than a chrome-extension:// URL (which Chrome
+ * closes on chrome.runtime.reload).
+ */
+export const AGENT_WINDOW_PLACEHOLDER_URL =
+  'data:text/html;charset=utf-8,%3Ctitle%3EMokuTab%20Agents%3C%2Ftitle%3E';
 
 export function isAgentPlaceholderUrl(url: unknown): boolean {
   return typeof url === 'string' && url.startsWith(AGENT_WINDOW_PLACEHOLDER_URL);

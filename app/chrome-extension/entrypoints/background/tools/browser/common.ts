@@ -255,6 +255,16 @@ class NavigateTool extends BaseBrowserToolExecutor {
         return createErrorResponse('URL parameter is required when refresh is not true');
       }
 
+      // Chromium hits a browser-process CHECK (SIGTRAP in
+      // NavigationRequest::BeginNavigationImpl) when tabs.update navigates an
+      // about: document to a fragment URL (e.g. about:blank#...). Refuse it
+      // before calling chrome.tabs.update.
+      if (/^about:[^#]*#/i.test(url.trim())) {
+        return createErrorResponse(
+          'Refusing fragment navigation on an about: URL (triggers a Chromium browser crash via tabs.update). Use a data: or http(s): URL instead.',
+        );
+      }
+
       // Handle history navigation: url="back" or url="forward"
       if (url === 'back' || url === 'forward') {
         const explicitTab = await this.tryGetTab(tabId);

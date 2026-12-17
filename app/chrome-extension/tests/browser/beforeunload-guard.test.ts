@@ -25,7 +25,7 @@ import {
   openDialog,
   runWithSettle,
 } from '@/entrypoints/background/tools/browser/settle';
-import { closeTabsTool } from '@/entrypoints/background/tools/browser/common';
+import { closeTabsTool, navigateTool } from '@/entrypoints/background/tools/browser/common';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
 
 const chromeAny = globalThis.chrome as any;
@@ -379,5 +379,16 @@ describe('end-to-end navigation and close reporting without focusing agents wind
     expect(parsed.success).toBe(true);
     expect(parsed.dialog).toBe('beforeunload accepted');
     expect(chromeAny.windows.update).not.toHaveBeenCalled();
+  });
+
+  it('NavigateTool refuses about: fragment URLs without calling chrome.tabs.update', async () => {
+    chromeAny.tabs.update = vi.fn();
+    const res = await navigateTool.execute({
+      tabId: 730,
+      url: 'about:blank#mokutab-agents',
+    });
+    expect(res.isError).toBe(true);
+    expect((res.content[0] as any).text).toMatch(/about: URL/i);
+    expect(chromeAny.tabs.update).not.toHaveBeenCalled();
   });
 });
