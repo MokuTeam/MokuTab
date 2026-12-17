@@ -23,6 +23,7 @@ import {
   syncBridgeRun,
 } from './agent-tabs';
 import { runWatchProbe } from './watch-probe';
+import { setBridgeHandsTabsBack } from './tools/browser/dialog-tracker';
 import { applyBridgeModulesState, clearModuleStates, moduleExplicitlyOn } from './extension-module';
 import { answerModuleBridgeRequest, findModuleBridgeRequest } from './module-bridge-requests';
 import { EXTENSION_MODULES } from './modules';
@@ -675,6 +676,8 @@ async function connectWebSocket(port: number): Promise<boolean> {
       isWsConnecting = false;
       bridgeRequests.rejectAll('the bridge connection closed');
       void viewerCapture.stopAll();
+      // Until the next bridge says it hands tabs back, no guard is armed.
+      setBridgeHandsTabsBack(false);
 
       // If we didn't initiate a manual disconnect, handle reconnection
       if (!manualDisconnect && autoConnectEnabled) {

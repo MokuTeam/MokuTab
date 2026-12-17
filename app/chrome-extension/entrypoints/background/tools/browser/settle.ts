@@ -26,10 +26,11 @@ import {
   ensureDialogWatch,
   getDialog,
   pingTab,
+  isTakenByPerson,
   prepareAgentTabForUnload,
   probeDialog,
-  takeBackTakenTab,
 } from './dialog-tracker';
+import { takenByPersonErrorPayload } from '../../held-tabs';
 
 export interface PageReport {
   url: string;
@@ -494,8 +495,11 @@ export async function runWithSettle<T>(
   action: () => Promise<T>,
   options: SettleOptions = {},
 ): Promise<{ result: T; page: PageReport | null }> {
+  // A tab a person took is theirs: the agent's navigation there is refused.
+  if (options.expectNavigation && (await isTakenByPerson(tabId))) {
+    throw new Error(JSON.stringify(takenByPersonErrorPayload()));
+  }
   if (options.settle === false) {
-    if (options.expectNavigation) await takeBackTakenTab(tabId);
     return { result: await action(), page: null };
   }
 
@@ -509,7 +513,7 @@ export async function runWithSettle<T>(
   clearBeforeUnloadAccepted(tabId);
   await ensureDialogWatch(tabId);
   if (options.expectNavigation) {
-    await prepareAgentTabForUnload(tabId, { takeBack: true });
+    await prepareAgentTabForUnload(tabId);
   }
   const focusEmulated = options.expectNavigation ? false : await enableFocusEmulation(before);
   const watch = watchTab(tabId);

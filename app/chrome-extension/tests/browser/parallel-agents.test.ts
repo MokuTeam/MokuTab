@@ -19,7 +19,10 @@ import {
   promoteToOwnWindow,
   syncBridgeRun,
 } from '@/entrypoints/background/agent-tabs';
-import { isTakenByPerson } from '@/entrypoints/background/tools/browser/dialog-tracker';
+import {
+  clearTakenMark,
+  isTakenByPerson,
+} from '@/entrypoints/background/tools/browser/dialog-tracker';
 import {
   __resetAgentTabRegistryForTest,
   AGENT_WINDOW_KEY,
@@ -419,6 +422,16 @@ describe('agent tabs', () => {
       expect((chrome.windows as any).remove).not.toHaveBeenCalled();
     });
 
+    it('never closes the window itself when it reads no tab in it', async () => {
+      const a = await openAgentTab({ url: 'https://a.example/' });
+      windowTabs = [];
+      fireTabRemoved(a.tabId, { windowId: 900, isWindowClosing: false });
+      await flush();
+      await flush();
+      expect((chrome.windows as any).remove).not.toHaveBeenCalled();
+      expect(chrome.tabs.remove).not.toHaveBeenCalled();
+    });
+
     it('a window closing with all its tabs needs no extra close', async () => {
       const a = await openAgentTab({ url: 'https://a.example/' });
       windowTabs = [];
@@ -522,6 +535,7 @@ describe('agent tabs', () => {
       try {
         const a = await openAgentTab({ url: 'https://a.example/' });
         const b = await openAgentTab({ url: 'https://b.example/' });
+        await openAgentTab({ url: 'https://c.example/' }); // keeps the agents window open
         (chrome.tabs.get as any) = vi.fn(async (id: number) => ({ id, windowId: 900 }));
         (chrome.windows.create as any).mockImplementationOnce(
           async ({ tabId }: { tabId: number }) => {
@@ -541,12 +555,62 @@ describe('agent tabs', () => {
             expect.objectContaining({ target: { tabId: a.tabId, allFrames: true }, world: 'MAIN' }),
           ),
         );
-        // Still the agent's, but taken: the person's dialogs are theirs until the
-        // agent's next navigate arms the guard again.
+        // Still the agent's, but taken: the person's dialogs are theirs.
         expect(isAgentOwnedTabSync(a.tabId)).toBe(true);
         expect(await isTakenByPerson(a.tabId)).toBe(true);
+
+        // Dragged back into the agents window, it is the agent's again.
+        fireTabAttached(a.tabId, { newWindowId: 900, newPosition: 1 });
+        await vi.waitFor(async () => expect(await isTakenByPerson(a.tabId)).toBe(false));
       } finally {
         (chrome as any).scripting = savedScripting;
+      }
+    });
+
+    it('a worker woken by a drag still finds its agents window: prompts back, placeholder closed', async () => {
+      const exec = vi.fn(async () => []);
+      const savedScripting = (chrome as any).scripting;
+      (chrome as any).scripting = { executeScript: exec };
+      const localGet = chrome.storage.local.get as any;
+      const savedLocalGet = localGet.getMockImplementation();
+      let taken = -1;
+      try {
+        const a = await openAgentTab({ url: 'https://a.example/' });
+        taken = a.tabId;
+        (chrome.tabs.get as any) = vi.fn(async (id: number) => ({ id, windowId: 900 }));
+        // The worker restarts: nothing in memory, only the stored window id.
+        __resetAgentWindowForTest();
+        localGet.mockImplementation(async () => ({ [AGENT_WINDOW_KEY]: 900 }));
+        let refuse = true;
+        (chrome.tabs as any).remove = vi.fn(async (ids: unknown) => {
+          if (Array.isArray(ids) && refuse) {
+            throw new Error('Tabs cannot be edited right now (user may be dragging a tab).');
+          }
+        });
+        windowTabs = windowTabs.filter((t) => t.id !== a.tabId);
+        fireTabDetached(a.tabId, { oldWindowId: 900, oldPosition: 1 });
+        await vi.waitFor(() =>
+          expect(exec).toHaveBeenCalledWith(
+            expect.objectContaining({ target: { tabId: a.tabId, allFrames: true }, world: 'MAIN' }),
+          ),
+        );
+        expect(await isTakenByPerson(a.tabId)).toBe(true);
+        await vi.waitFor(() => expect(chrome.tabs.remove).toHaveBeenCalledWith([901]));
+        await new Promise((r) => setTimeout(r, 20));
+
+        // The drag ends in a worker that restarted again: the placeholder goes now.
+        __resetAgentWindowForTest();
+        refuse = false;
+        (chrome.tabs.remove as any).mockClear();
+        fireTabAttached(a.tabId, { newWindowId: 960, newPosition: 0 });
+        await vi.waitFor(() => expect(chrome.tabs.remove).toHaveBeenCalledWith([901]), {
+          timeout: 300,
+        });
+      } finally {
+        (chrome as any).scripting = savedScripting;
+        if (savedLocalGet) localGet.mockImplementation(savedLocalGet);
+        else localGet.mockReset();
+        await clearTakenMark(taken);
       }
     });
   });

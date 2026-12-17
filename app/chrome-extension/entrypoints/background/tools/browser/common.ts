@@ -3,6 +3,7 @@ import { readTabIdleCloseMinutes, type TabIdleCloseMinutes } from '@/common/tab-
 import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES } from '@mokuhub/mokutab-shared';
 import { isAgentOwnedTab } from '../../agent-tab-registry';
+import { TAKEN_BY_PERSON_CODE, takenByPersonToolResult } from '../../held-tabs';
 import {
   clearBeforeUnloadAccepted,
   consumeBeforeUnloadAccepted,
@@ -562,6 +563,9 @@ class NavigateTool extends BaseBrowserToolExecutor {
       // If all attempts fail, return a generic error
       return createErrorResponse('Failed to open URL: Unknown error occurred');
     } catch (error) {
+      if (error instanceof Error && error.message.includes(TAKEN_BY_PERSON_CODE)) {
+        return takenByPersonToolResult();
+      }
       if (chrome.runtime.lastError) {
         console.error(`Chrome API Error: ${chrome.runtime.lastError.message}`, error);
         return createErrorResponse(`Chrome API Error: ${chrome.runtime.lastError.message}`);

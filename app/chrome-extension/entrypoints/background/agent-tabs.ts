@@ -32,9 +32,10 @@ import {
   setAgentWindowId,
   unregisterAgentTab,
 } from './agent-tab-registry';
-import { heldByPersonErrorPayload, isHeldTab } from './held-tabs';
+import { heldByPersonErrorPayload, isHeldTab, takenByPersonErrorPayload } from './held-tabs';
 import {
   clearBeforeUnloadAccepted,
+  clearTakenMark,
   consumeBeforeUnloadAccepted,
   disarmBeforeUnloadGuard,
   handAgentTabToPersonForNow,
@@ -42,6 +43,7 @@ import {
   keepTakenTabForPerson,
   ensureDialogWatch,
   prepareAgentTabForUnload,
+  setBridgeHandsTabsBack,
 } from './tools/browser/dialog-tracker';
 
 const DEFAULT_URL = 'about:blank';
@@ -270,12 +272,12 @@ async function closeAgentsWindowOnce(windowId: number): Promise<boolean> {
     if (!isAgentPlaceholderUrl(tab?.url) && !isAgentPlaceholderUrl(tab?.pendingUrl)) return false;
     if (typeof tab?.id === 'number') placeholderIds.push(tab.id);
   }
+  // No placeholder to close (a window read mid-change): never close the window itself.
+  if (placeholderIds.length === 0) return false;
   await clearStoredAgentWindow();
   // Close the placeholder, not the window: Chrome closes a window with its last
   // tab, and a tab that arrived after the read is not taken along.
-  const removed = await (
-    placeholderIds.length > 0 ? chrome.tabs.remove(placeholderIds) : chrome.windows.remove(windowId)
-  ).then(
+  const removed = await chrome.tabs.remove(placeholderIds).then(
     () => true,
     () => false,
   );
@@ -340,12 +342,16 @@ function watchAgentsWindowTabs(): void {
     });
     // A drag ends with the tab attached to its new window: Chrome lets the
     // extension edit tabs again, so a placeholder it refused to close can go.
-    chrome.tabs.onAttached.addListener(() => {
+    chrome.tabs.onAttached.addListener((tabId, info) => {
       void (async () => {
         // A worker woken by this event may not know its agents window yet.
         if (agentWindowId === null) {
           if ((await storedAgentWindowId()) === null) return;
           await rememberedAgentWindow();
+        }
+        // A taken tab put back into the agents window is the agent's again.
+        if (agentWindowId !== null && info?.newWindowId === agentWindowId) {
+          await clearTakenMark(tabId);
         }
         void closeAgentsWindowIfEmpty();
       })();
@@ -701,6 +707,10 @@ export async function navigateAgentTab(args: {
   if (isHeldTab(tabId)) {
     throw new Error(JSON.stringify(heldByPersonErrorPayload()));
   }
+  // A tab a person took is theirs: the agent opens a new one instead.
+  if (await isTakenByPerson(tabId)) {
+    throw new Error(JSON.stringify(takenByPersonErrorPayload()));
+  }
   if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) {
     throw new Error('url must be an http(s) URL.');
   }
@@ -717,7 +727,7 @@ export async function navigateAgentTab(args: {
   // A tab a person has (an adopted one) gets no debugger and keeps its prompts.
   if (await isAgentOwnedTab(tabId)) {
     await ensureDialogWatch(tabId);
-    await prepareAgentTabForUnload(tabId, { takeBack: true });
+    await prepareAgentTabForUnload(tabId);
   }
   let info: AgentTabInfo;
   try {
@@ -1085,6 +1095,8 @@ async function syncBridgeRunOnce(push: () => Promise<unknown>): Promise<number[]
     const registeredBefore = listAgentTabIds();
     const reply = (await push()) as { bridge_run_id?: unknown } | undefined;
     const runId = typeof reply?.bridge_run_id === 'string' ? reply.bridge_run_id : '';
+    // Only a bridge that hands tabs back (it sends a run id) gets the guard.
+    setBridgeHandsTabsBack(runId !== '');
     if (!runId) return [];
     const stored = await chrome.storage?.session?.get?.(BRIDGE_RUN_KEY);
     const previous = stored?.[BRIDGE_RUN_KEY];

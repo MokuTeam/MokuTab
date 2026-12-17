@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
   __notifyUntrustedTabsDroppedForTest,
   __resetAgentTabRegistryForTest,
@@ -16,6 +16,7 @@ import {
   navigateAgentTab,
   openAgentTab,
   releaseAgentTab,
+  syncBridgeRun,
 } from '@/entrypoints/background/agent-tabs';
 import {
   __resetBeforeUnloadStateForTest,
@@ -31,6 +32,7 @@ import {
   isDialogWatched,
   isTakenByPerson,
   prepareAgentTabForUnload,
+  setBridgeHandsTabsBack,
 } from '@/entrypoints/background/tools/browser/dialog-tracker';
 import {
   assertNoOpenDialog,
@@ -238,6 +240,28 @@ describe('BEFOREUNLOAD_GUARD_SCRIPT (in-page behavior)', () => {
     expect(disarmBeforeUnloadGuardInPage()).toBe(false);
   });
 
+  it('a page that goes into the back/forward cache drops its guard; a plain pagehide does not', () => {
+    (0, eval)(BEFOREUNLOAD_GUARD_SCRIPT);
+    const calls = { n: 0 };
+    window.addEventListener(
+      'beforeunload',
+      promptingListener(() => true, calls),
+    );
+    const pagehide = (persisted: boolean) => {
+      const ev = new Event('pagehide');
+      Object.defineProperty(ev, 'persisted', { value: persisted });
+      window.dispatchEvent(ev);
+    };
+    pagehide(false);
+    expect(fireBeforeUnload().defaultPrevented).toBe(false);
+    expect(calls.n).toBe(0);
+    pagehide(true);
+    // Back from the cache, the page prompts as if the guard had never been there.
+    expect(fireBeforeUnload().defaultPrevented).toBe(true);
+    expect(calls.n).toBe(1);
+    expect((window as any).__mokutabCheckAndClearBeforeUnload()).toBeNull();
+  });
+
   it('a once listener kept aside fires once after the disarm', () => {
     (0, eval)(BEFOREUNLOAD_GUARD_SCRIPT);
     const calls = { n: 0 };
@@ -283,6 +307,7 @@ describe('dialog-tracker beforeunload handling (agent tabs vs owner tabs)', () =
     __resetAgentTabRegistryForTest();
     await __resetBeforeUnloadStateForTest();
     vi.restoreAllMocks();
+    setBridgeHandsTabsBack(true);
     originalScripting = chromeAny.scripting;
     originalTabsGet = chromeAny.tabs.get;
   });
@@ -333,7 +358,7 @@ describe('dialog-tracker beforeunload handling (agent tabs vs owner tabs)', () =
     func: disarmBeforeUnloadGuardInPage,
   });
 
-  it('Cancel on the debugging bar gives the page its own prompts back until the agent acts again', async () => {
+  it("Cancel on the debugging bar gives the page its own prompts back; the agent's navigate there is refused", async () => {
     const tabId = 481;
     registerAgentTab(tabId);
     setAgentWindowId(950);
@@ -352,13 +377,16 @@ describe('dialog-tracker beforeunload handling (agent tabs vs owner tabs)', () =
     await ensureDialogWatch(tabId);
     expect(send).not.toHaveBeenCalledWith(...addScriptCall(tabId));
 
-    // The agent's next explicit navigate takes the tab back.
-    await prepareAgentTabForUnload(tabId, { takeBack: true });
-    expect(send).toHaveBeenCalledWith(...addScriptCall(tabId));
-    send.mockClear();
-    handleDebuggerEvent({ tabId }, 'Page.javascriptDialogOpening', { type: 'beforeunload' });
-    expect(send).toHaveBeenCalledWith(tabId, 'Page.handleJavaScriptDialog', { accept: true });
-    expect(await isTakenByPerson(tabId)).toBe(false);
+    // The agent's navigate there is refused and arms nothing; the tab stays the person's.
+    const action = vi.fn(async () => 'ok');
+    await expect(
+      runWithSettle(tabId, action, { expectNavigation: true, settleTimeoutMs: 50 }),
+    ).rejects.toThrow('taken_by_person');
+    expect(action).not.toHaveBeenCalled();
+    expect(await prepareAgentTabForUnload(tabId)).toBe(false);
+    expect(send).not.toHaveBeenCalledWith(...addScriptCall(tabId));
+    expect(await isTakenByPerson(tabId)).toBe(true);
+    handleTabRemoved(tabId);
   });
 
   it('Cancel leaves the guard of tabs in the minimized agents window; a closed taken tab is forgotten', async () => {
@@ -367,6 +395,11 @@ describe('dialog-tracker beforeunload handling (agent tabs vs owner tabs)', () =
     setAgentWindowId(950);
     const { exec } = guardedTabMocks('guard-13', 950);
     chromeAny.tabs.get = vi.fn(async (id: number) => ({ id, windowId: id === 485 ? 950 : 100 }));
+    const savedWindows = chromeAny.windows;
+    chromeAny.windows = { get: vi.fn(async (id: number) => ({ id, state: 'minimized' })) };
+    onTestFinished(() => {
+      chromeAny.windows = savedWindows;
+    });
     for (const listener of debuggerDetachListeners) {
       listener({ tabId: 485 }, 'canceled_by_user');
       listener({ tabId: 486 }, 'canceled_by_user');
@@ -385,6 +418,21 @@ describe('dialog-tracker beforeunload handling (agent tabs vs owner tabs)', () =
     await new Promise((r) => setTimeout(r, 0));
     expect(exec).not.toHaveBeenCalled();
     expect(await isTakenByPerson(482)).toBe(false);
+  });
+
+  it('Cancel gives the prompts back in the agents window once a person restored it', async () => {
+    registerAgentTab(484);
+    setAgentWindowId(950);
+    const { exec } = guardedTabMocks('guard-21', 950);
+    const savedWindows = chromeAny.windows;
+    chromeAny.windows = { get: vi.fn(async (id: number) => ({ id, state: 'normal' })) };
+    onTestFinished(() => {
+      chromeAny.windows = savedWindows;
+    });
+    for (const listener of debuggerDetachListeners) listener({ tabId: 484 }, 'canceled_by_user');
+    await vi.waitFor(() => expect(exec).toHaveBeenCalledWith(disarmCall(484)));
+    expect(await isTakenByPerson(484)).toBe(true);
+    handleTabRemoved(484);
   });
 
   it('Cancel reaches a worker that has not read its registry yet', async () => {
@@ -417,7 +465,7 @@ describe('dialog-tracker beforeunload handling (agent tabs vs owner tabs)', () =
     await vi.waitFor(() => expect(exec).toHaveBeenCalledWith(disarmCall(487)));
   });
 
-  it('navigateAgentTab takes back a taken tab and arms it first', async () => {
+  it('navigateAgentTab refuses a taken tab: taken_by_person, nothing armed, the page left alone', async () => {
     const tabId = 493;
     registerAgentTab(tabId);
     const { send } = guardedTabMocks('guard-20', 100);
@@ -430,37 +478,41 @@ describe('dialog-tracker beforeunload handling (agent tabs vs owner tabs)', () =
     chromeAny.tabs.update = vi.fn(async (id: number) => ({ id, windowId: 100 }));
     await handAgentTabToPersonForNow(tabId);
     send.mockClear();
-    await navigateAgentTab({ tabId, url: 'https://example.com/', timeout_ms: 50 });
-    expect(send).toHaveBeenCalledWith(...addScriptCall(tabId));
-    expect(await isTakenByPerson(tabId)).toBe(false);
+    await expect(
+      navigateAgentTab({ tabId, url: 'https://example.com/', timeout_ms: 50 }),
+    ).rejects.toThrow('taken_by_person');
+    expect(chromeAny.tabs.update).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalledWith(...addScriptCall(tabId));
+    expect(await isTakenByPerson(tabId)).toBe(true);
     handleTabRemoved(tabId);
   });
 
-  it('a settled navigation takes back a taken tab and arms it first', async () => {
+  it('a navigation on a taken tab is refused, settled or not, and NavigateTool says so', async () => {
     const tabId = 492;
     registerAgentTab(tabId);
     const { send } = guardedTabMocks('guard-19', 100);
     await handAgentTabToPersonForNow(tabId);
     send.mockClear();
     const action = vi.fn(async () => 'ok');
-    await runWithSettle(tabId, action, { expectNavigation: true, settleTimeoutMs: 50 });
-    expect(send).toHaveBeenCalledWith(...addScriptCall(tabId));
-    expect(await isTakenByPerson(tabId)).toBe(false);
-    expect(action).toHaveBeenCalled();
-    handleTabRemoved(tabId);
-  });
+    await expect(
+      runWithSettle(tabId, action, { expectNavigation: true, settleTimeoutMs: 50 }),
+    ).rejects.toThrow('taken_by_person');
+    await expect(
+      runWithSettle(tabId, action, { settle: false, expectNavigation: true }),
+    ).rejects.toThrow('taken_by_person');
+    expect(action).not.toHaveBeenCalled();
+    // Input that is not a navigation still runs (the person's prompts stay theirs).
+    await runWithSettle(tabId, action, { settle: false });
+    expect(action).toHaveBeenCalledTimes(1);
 
-  it('a navigation with settle off takes back a taken tab and arms it first', async () => {
-    const tabId = 488;
-    registerAgentTab(tabId);
-    const { send } = guardedTabMocks('guard-14', 100);
-    await handAgentTabToPersonForNow(tabId);
-    send.mockClear();
-    const action = vi.fn(async () => 'ok');
-    await runWithSettle(tabId, action, { settle: false, expectNavigation: true });
-    expect(send).toHaveBeenCalledWith(...addScriptCall(tabId));
-    expect(await isTakenByPerson(tabId)).toBe(false);
-    expect(action).toHaveBeenCalled();
+    chromeAny.tabs.update = vi.fn();
+    const res = await navigateTool.execute({ tabId, url: 'https://example.com/' });
+    expect(res.isError).toBe(true);
+    expect(JSON.parse((res.content[0] as any).text).error.code).toBe('taken_by_person');
+    expect(chromeAny.tabs.update).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalledWith(...addScriptCall(tabId));
+    expect(await isTakenByPerson(tabId)).toBe(true);
+    handleTabRemoved(tabId);
   });
 
   it('tab hygiene never closes a tab a person took: it becomes theirs', async () => {
@@ -635,6 +687,70 @@ describe('dialog-tracker beforeunload handling (agent tabs vs owner tabs)', () =
     } finally {
       chromeAny.debugger.getTargets = savedGetTargets;
     }
+  });
+
+  it('a release in a worker that lost its session handle ends our session on the tab', async () => {
+    registerAgentTab(494);
+    registerAgentTab(495);
+    const { exec, detach } = guardedTabMocks('guard-22', 100);
+    vi.spyOn(cdpSessionManager, 'isAttached').mockReturnValue(false);
+    const savedTargets = chromeAny.debugger.getTargets;
+    const savedDetach = chromeAny.debugger.detach;
+    chromeAny.debugger.getTargets = vi.fn(async () => [{ tabId: 494, attached: true }]);
+    chromeAny.debugger.detach = vi.fn(async () => undefined);
+    try {
+      await releaseAgentTab({ tabId: 494 });
+      expect(chromeAny.debugger.detach).toHaveBeenCalledWith({ tabId: 494 });
+      expect(detach).not.toHaveBeenCalled();
+      expect(exec).toHaveBeenCalledWith(disarmCall(494));
+      // No session on the tab: nothing to end.
+      await releaseAgentTab({ tabId: 495 });
+      expect(chromeAny.debugger.detach).toHaveBeenCalledTimes(1);
+    } finally {
+      chromeAny.debugger.getTargets = savedTargets;
+      chromeAny.debugger.detach = savedDetach;
+    }
+  });
+
+  it('a take that lands while the watch checks ownership arms no guard', async () => {
+    const tabId = 496;
+    setAgentWindowId(950);
+    const { send } = guardedTabMocks('guard-23', 950);
+    // Not registered, in the agents window: ownership waits for tabs.get, held here.
+    const answers: Array<(tab: unknown) => void> = [];
+    chromeAny.tabs.get = vi.fn(() => new Promise((resolve) => answers.push(resolve)));
+    const watch = ensureDialogWatch(tabId);
+    await vi.waitFor(() => expect(answers.length).toBeGreaterThan(0));
+    await handAgentTabToPersonForNow(tabId);
+    for (const answer of answers.splice(0)) answer({ id: tabId, windowId: 950 });
+    await watch;
+    expect(send).not.toHaveBeenCalledWith(...addScriptCall(tabId));
+    handleTabRemoved(tabId);
+  });
+
+  it('with a bridge that hands no tabs back, no guard is armed and no prompt is accepted', async () => {
+    const tabId = 497;
+    registerAgentTab(tabId);
+    const { send } = guardedTabMocks('guard-24', 100);
+    setBridgeHandsTabsBack(false);
+    await ensureDialogWatch(tabId);
+    handleDebuggerEvent({ tabId }, 'Page.javascriptDialogOpening', { type: 'beforeunload' });
+    expect(send).not.toHaveBeenCalledWith(...addScriptCall(tabId));
+    expect(send).not.toHaveBeenCalledWith(tabId, 'Page.handleJavaScriptDialog', expect.anything());
+    clearDialog(tabId);
+
+    // A bridge that answers the settings push with a run id hands tabs back.
+    await syncBridgeRun(async () => ({ idle_close_minutes: null, bridge_run_id: 'run-a' }));
+    await ensureDialogWatch(tabId);
+    expect(send).toHaveBeenCalledWith(...addScriptCall(tabId));
+
+    // An older bridge (no run id) turns it off again.
+    await syncBridgeRun(async () => ({ idle_close_minutes: null }));
+    send.mockClear();
+    handleDebuggerEvent({ tabId }, 'Page.javascriptDialogOpening', { type: 'beforeunload' });
+    expect(send).not.toHaveBeenCalledWith(tabId, 'Page.handleJavaScriptDialog', expect.anything());
+    clearDialog(tabId);
+    handleTabRemoved(tabId);
   });
 
   it('a released tab is unregistered, loses its guard script and live guard, and prompts again', async () => {
@@ -909,6 +1025,7 @@ describe('end-to-end navigation and close reporting without focusing agents wind
     __resetAgentTabRegistryForTest();
     await __resetBeforeUnloadStateForTest();
     vi.restoreAllMocks();
+    setBridgeHandsTabsBack(true);
     originalScripting = chromeAny.scripting;
     originalWindows = chromeAny.windows;
     chromeAny.windows = {

@@ -75,6 +75,21 @@ export function heldByPersonErrorPayload(): { error: { code: string; message: st
   };
 }
 
+export const TAKEN_BY_PERSON_CODE = 'taken_by_person';
+export const TAKEN_BY_PERSON_MESSAGE =
+  "a person took this tab (Cancel on Chrome's debugging bar or a drag out of the agents window); open a new tab";
+
+export function takenByPersonErrorPayload(): { error: { code: string; message: string } } {
+  return { error: { code: TAKEN_BY_PERSON_CODE, message: TAKEN_BY_PERSON_MESSAGE } };
+}
+
+export function takenByPersonToolResult(): ToolResult {
+  return {
+    content: [{ type: 'text', text: JSON.stringify(takenByPersonErrorPayload()) }],
+    isError: true,
+  };
+}
+
 export function heldByPersonToolResult(): ToolResult {
   return {
     content: [
