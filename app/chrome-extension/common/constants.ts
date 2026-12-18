@@ -191,4 +191,6 @@ export const STORAGE_KEYS = {
   TAB_KEEP_PATTERNS: 'tabKeepPatterns',
   /** Random id held in chrome.storage.session, cleared on browser restart. */
   BROWSER_RUN_ID: 'browserRunId',
+  /** True once the welcome page has opened in this profile. */
+  WELCOME_SHOWN: 'welcomeShown',
 } as const;
