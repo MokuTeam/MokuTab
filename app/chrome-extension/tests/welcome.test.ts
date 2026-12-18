@@ -1,7 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { STORAGE_KEYS } from '@/common/constants';
-import { markWelcomeShown, openWelcomeOnce } from '@/entrypoints/background/welcome';
+import {
+  markWelcomeShown,
+  openWelcomeOnce,
+  welcomeOnInstalled,
+} from '@/entrypoints/background/welcome';
 
 describe('welcome page', () => {
   let store: Record<string, unknown>;
@@ -46,10 +50,25 @@ describe('welcome page', () => {
     expect(tabs.create).not.toHaveBeenCalled();
   });
 
+  it('opens on install only, and an update keeps later installs from opening it', async () => {
+    await welcomeOnInstalled('chrome_update');
+    expect(tabs.create).not.toHaveBeenCalled();
+    await welcomeOnInstalled('update');
+    await welcomeOnInstalled('install');
+    expect(tabs.create).not.toHaveBeenCalled();
+    store = {};
+    await welcomeOnInstalled('install');
+    await welcomeOnInstalled('install');
+    expect(tabs.create).toHaveBeenCalledTimes(1);
+  });
+
   it('skips the page when storage cannot be read', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     local.get.mockRejectedValueOnce(new Error('storage unavailable'));
     expect(await openWelcomeOnce()).toBe(false);
     expect(tabs.create).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
   });
 
   it('does not throw when the flag cannot be written on update', async () => {

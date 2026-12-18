@@ -18,7 +18,8 @@ export async function openWelcomeOnce(): Promise<boolean> {
     await chrome.storage.local.set({ [STORAGE_KEYS.WELCOME_SHOWN]: true });
     await chrome.tabs.create({ url: chrome.runtime.getURL('/welcome.html') });
     return true;
-  } catch {
+  } catch (error) {
+    console.warn('[MokuTab] welcome page skipped:', error);
     return false;
   }
 }
@@ -30,4 +31,10 @@ export async function markWelcomeShown(): Promise<void> {
   } catch {
     // Best effort: at worst the page opens once more.
   }
+}
+
+/** The welcome part of runtime.onInstalled: the page on install, the flag on update. */
+export async function welcomeOnInstalled(reason: string): Promise<void> {
+  if (reason === 'install') await openWelcomeOnce();
+  else if (reason === 'update') await markWelcomeShown();
 }
