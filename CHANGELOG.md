@@ -6,6 +6,10 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) co
 
 ## Unreleased
 
+### Added
+
+- **Local NetSuite team share policy and `mokutab-bridge ns-share`** ([#67](https://github.com/MokuTeam/MokuTab/issues/67)). Off by default: only a Chrome profile and account opted in together are shareable, a deny always wins, transparent mode opts in nothing, and a config that cannot be understood shares nothing. The policy is stored and shown only: publishing to and importing from teammates are not implemented yet.
+
 ### Fixed
 
 - **The welcome page opens once per profile.** Chrome reports an extension loaded with `--load-extension` as a new install on every browser start, so each start opened another welcome tab and session restore piled them up. A flag in `chrome.storage.local` now decides. A profile that gets the extension as an update never sees the page; one that loads it from the command line sees it once more after the update, then never again.

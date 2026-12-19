@@ -107,6 +107,22 @@ The `netsuite` module (off by default, switched on in the popup) is a client of 
 - `transparent_default`: boolean, defaults to `true`. Sets the default for automatic session sharing when a Chrome profile has not explicitly set its own `nsTransparent` override in the popup.
 - Excluded accounts answer `state: "account_excluded"` (metadata only) from `netsuite_session_*` tools, and excluded profiles answer `state: "profile_excluded"`; transparent events for either are dropped in the bridge.
 
+### Team share policy
+
+Which sessions may be offered to teammates through MokuBoard's Team hub. **Off by default:** nothing is shareable until a Chrome profile and an account are opted in together, and transparent mode alone opts in nothing. This version stores and shows the policy only: the bridge does not yet publish or import anything for teammates ([#67](https://github.com/MokuTeam/MokuTab/issues/67)).
+
+```bash
+mokutab-bridge ns-share                               # show (--json for the raw policy)
+mokutab-bridge ns-share allow 1234567 --profile work  # opt one pair in
+mokutab-bridge ns-share revoke 1234567 --profile work
+mokutab-bridge ns-share deny 7654321                  # never shared; drops its opt-ins
+mokutab-bridge ns-share undeny 7654321                # does not bring opt-ins back
+```
+
+It is kept as `netsuite.team_share` in `config.json`: `{"allow": [{"profile": "work", "account": "1234567"}], "deny_accounts": ["7654321"]}`. A deny in it or in `netsuite.deny_accounts` wins, and `netsuite.allow_accounts` and `netsuite.profiles` bound sharing as well. Accounts match exactly: a sandbox (`1234567_SB1`) is a different account from its production one. A file or section that cannot be understood (invalid JSON, an unknown key, a bad entry) shares nothing.
+
+No MCP tool changes the policy. It is an opt-in, not a boundary against agents of your own OS user, which can run the command or edit the file.
+
 ### Transparent mode
 
 While the module is on, the extension reports what happens on a NetSuite account host by host only (never a cookie value), and the bridge acts. Each Chrome profile has a "Share sessions automatically" toggle in the NetSuite section of the popup (`nsTransparent` in extension storage); when unset, the bridge's `netsuite.transparent_default` decides (default `true`, enforced by the bridge).
