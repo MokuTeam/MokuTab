@@ -22,6 +22,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { configFile } from '../../data-dir';
+import { withConfigLock, writeConfigAtomic } from '../../config-file-io';
 import { normalizeAccountOrHost } from './account';
 
 export interface SharePair {
@@ -121,6 +122,11 @@ function parse(doc: Doc): Omit<SharePolicy, 'problem'> {
   const allow = (listAt(share, 'allow', 'netsuite.team_share.allow') ?? []).map((entry) => {
     const label = 'netsuite.team_share.allow';
     if (!isRecord(entry)) throw new BadConfig(`${label} entries must be {profile, account}`);
+    // An extra key ("enabled": false) must not be read as "still shared".
+    const extra = Object.keys(entry).filter((key) => key !== 'profile' && key !== 'account');
+    if (extra.length > 0) {
+      throw new BadConfig(`${label} entries have an unknown key: ${extra.join(', ')}`);
+    }
     return { profile: profileOf(entry.profile, label), account: accountOf(entry.account, label) };
   });
   const accounts = (parent: Doc, key: string, label: string) =>
@@ -185,6 +191,11 @@ export function shareDecision(
  * throws: rewriting it could drop a deny somebody wrote by hand.
  */
 export function changeSharePolicy(change: ShareChange, file: string = configFile()): SharePolicy {
+  // One writer at a time: a popup toggle must not bring the old section back and lose a deny.
+  return withConfigLock(file, () => applyShareChange(change, file));
+}
+
+function applyShareChange(change: ShareChange, file: string): SharePolicy {
   const doc = readDoc(file);
   const current = parse(doc);
   const account = accountOf(change.account, 'the account argument');
@@ -207,6 +218,9 @@ export function changeSharePolicy(change: ShareChange, file: string = configFile
       }
       allow = [...others, { profile, account }];
     } else {
+      if (others.length === allow.length) {
+        throw new Error(`${account} in profile "${profile}" is not opted in: nothing to revoke`);
+      }
       allow = others;
     }
   } else if (change.action === 'deny') {
@@ -214,19 +228,15 @@ export function changeSharePolicy(change: ShareChange, file: string = configFile
     // Lifting the deny later must not bring an old opt-in back.
     allow = allow.filter((p) => p.account !== account);
   } else {
+    if (!denyAccounts.includes(account)) {
+      throw new Error(`${account} is not in the deny list: nothing to remove`);
+    }
     denyAccounts = denyAccounts.filter((id) => id !== account);
   }
 
   const netsuite = objectAt(doc, 'netsuite', 'netsuite');
   doc.netsuite = { ...netsuite, team_share: { allow, deny_accounts: denyAccounts } };
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  try {
-    fs.writeFileSync(tmp, JSON.stringify(doc, null, 2) + '\n');
-    fs.renameSync(tmp, file);
-  } catch (err) {
-    fs.rmSync(tmp, { force: true });
-    throw err;
-  }
+  writeConfigAtomic(file, JSON.stringify(doc, null, 2) + '\n');
   return { ...current, allow, denyAccounts, problem: null };
 }
