@@ -60,7 +60,8 @@ function build(over: Partial<ShareActionDeps> = {}, entry: any = null) {
       logouts.push(host);
       return { requested: true, cleared: true };
     },
-    tryCopy: async () => 'rejected',
+    tryCopy: async () => (logouts.length ? 'rejected' : 'accepted'),
+    copyCheckVerified: true,
     connectedProfiles: () => ['work'],
     ...over,
   };
@@ -150,12 +151,38 @@ describe('logout', () => {
     expect(logouts).toEqual([HOST]);
   });
 
-  test('a copy the server still accepts or cannot judge stays unknown', async () => {
-    const { actions } = build({ tryCopy: async () => 'unknown' });
+  test('a copy that still works after the logout stays unknown', async () => {
+    const { actions } = build({ tryCopy: async () => 'accepted' });
     expect(await actions.run('work', logoutJob)).toMatchObject({
       logout: 'unknown',
       reason: 'not_recognised',
     });
+  });
+
+  test('without a control (the copy was not accepted before the logout) nothing is confirmed, but the logout still ran', async () => {
+    const { actions, logouts } = build({ tryCopy: async () => 'rejected' });
+    expect(await actions.run('work', logoutJob)).toMatchObject({
+      logout: 'unknown',
+      reason: 'control_failed',
+    });
+    expect(logouts).toEqual([HOST]);
+  });
+
+  test('until the rejection sign is verified against NetSuite, the answer is unknown', async () => {
+    const { actions } = build({ copyCheckVerified: undefined });
+    expect(await actions.run('work', logoutJob)).toMatchObject({
+      logout: 'unknown',
+      reason: 'sign_not_verified',
+    });
+  });
+
+  test('a deny added after the grant does not stop the logout, but still stops whoami', async () => {
+    const { actions, logouts } = build({ policy: () => policy({ denyAccounts: ['1234567'] }) });
+    expect(await actions.run('work', logoutJob)).toMatchObject({ logout: 'confirmed' });
+    expect(logouts).toEqual([HOST]);
+    expect(
+      await actions.run('work', { id: 'w', type: 'whoami', account: '1234567' }),
+    ).toMatchObject({ error: 'policy' });
   });
 
   test('does not log out when the live session is not the one handed out', async () => {
@@ -195,19 +222,15 @@ describe('logout', () => {
     expect(await actions.run('work', { ...logoutJob, fp: undefined })).toMatchObject({
       reason: 'bad_job',
     });
+    expect(await actions.run('work', { ...logoutJob, gen: undefined })).toMatchObject({
+      reason: 'bad_job',
+    });
     expect(logouts).toEqual([]);
   });
 
   test('a logout request that did not go out is failed', async () => {
     const { actions } = build({ logout: async () => ({ requested: false, cleared: false }) });
     expect(await actions.run('work', logoutJob)).toMatchObject({ logout: 'failed' });
-  });
-
-  test('policy refuses before anything is read or sent', async () => {
-    const { actions, logouts, requests } = build({ policy: () => policy({ allow: [] }) });
-    expect(await actions.run('work', logoutJob)).toMatchObject({ error: 'policy' });
-    expect(logouts).toEqual([]);
-    expect(requests).toEqual([]);
   });
 
   test('no answer carries a cookie value', async () => {
@@ -314,50 +337,64 @@ describe('tryCopyAgainstNetSuite', () => {
         status,
         headers: init.location ? { location: init.location } : {},
       })) as unknown as typeof fetch;
+  const verdict = (f: typeof fetch) => tryCopyAgainstNetSuite(HOST, [cookie(SECRET)], f);
 
-  test('a redirect to the login page is a rejection', async () => {
-    expect(
-      await tryCopyAgainstNetSuite(
-        HOST,
-        [cookie(SECRET)],
-        answer(302, { location: '/app/login/login.nl' }),
-      ),
-    ).toBe('rejected');
+  test('a redirect to a login page is a rejection', async () => {
+    expect(await verdict(answer(302, { location: '/app/login/login.nl' }))).toBe('rejected');
+    expect(await verdict(answer(302, { location: '/pages/customerlogin.jsp' }))).toBe('rejected');
   });
 
-  test('a 200 with a login form is a rejection', async () => {
-    const body = '<form action="/app/login/nllogin.nl"><input name="password"></form>';
-    expect(await tryCopyAgainstNetSuite(HOST, [cookie(SECRET)], answer(200, { body }))).toBe(
-      'rejected',
+  test('the role chooser is a live session, never a rejection', async () => {
+    expect(await verdict(answer(302, { location: '/app/login/secure/chooserole.nl' }))).toBe(
+      'accepted',
     );
+    expect(await verdict(answer(302, { location: '/app/center/chooserole.nl' }))).toBe('accepted');
   });
 
-  test('anything not recognised is unknown, including a page that works', async () => {
+  test('a 200 rejects only with a login form that has a password field', async () => {
+    const form =
+      '<form action="/app/login/nllogin.nl"><input type="password" name="password"></form>';
+    expect(await verdict(answer(200, { body: form }))).toBe('rejected');
+    const noPassword = '<form action="/app/login/nllogin.nl"><input name="q"></form>';
+    expect(await verdict(answer(200, { body: noPassword }))).toBe('accepted');
+    // A page that merely has a form with "login" in it is not a login page.
     expect(
-      await tryCopyAgainstNetSuite(
-        HOST,
-        [cookie(SECRET)],
-        answer(200, { body: '<html>Home</html>' }),
+      await verdict(
+        answer(200, { body: '<form class="search-login-help"><input name="q"></form>' }),
       ),
-    ).toBe('unknown');
+    ).toBe('accepted');
+  });
+
+  test('a working page is accepted; anything not recognised is unknown', async () => {
+    expect(await verdict(answer(200, { body: '<html>Home</html>' }))).toBe('accepted');
+    expect(await verdict(answer(200, { body: '   ' }))).toBe('unknown');
+    expect(await verdict(answer(302, { location: '/somewhere' }))).toBe('unknown');
+    expect(await verdict(answer(500))).toBe('unknown');
     expect(
-      await tryCopyAgainstNetSuite(HOST, [cookie(SECRET)], answer(302, { location: '/somewhere' })),
+      await tryCopyAgainstNetSuite(HOST, [], answer(302, { location: '/app/login/login.nl' })),
     ).toBe('unknown');
-    expect(await tryCopyAgainstNetSuite(HOST, [cookie(SECRET)], answer(500))).toBe('unknown');
-    expect(await tryCopyAgainstNetSuite(HOST, [], answer(302, { location: '/app/login/x' }))).toBe(
-      'unknown',
-    );
     const boom = (async () => {
       throw new Error('net');
     }) as unknown as typeof fetch;
-    expect(await tryCopyAgainstNetSuite(HOST, [cookie(SECRET)], boom)).toBe('unknown');
+    expect(await verdict(boom)).toBe('unknown');
+  });
+
+  test('a request that never answers ends after the timeout, as unknown', async () => {
+    let signal: AbortSignal | undefined;
+    const hang = ((_url: string, init: RequestInit) =>
+      new Promise((_resolve, reject) => {
+        signal = init.signal ?? undefined;
+        init.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+      })) as unknown as typeof fetch;
+    expect(await tryCopyAgainstNetSuite(HOST, [cookie(SECRET)], hang, 20)).toBe('unknown');
+    expect(signal?.aborted).toBe(true);
   });
 
   test('sends only the account host cookies, no redirect following, to the fixed page', async () => {
     let seen: { url: string; init: RequestInit } | null = null;
     const spy = (async (url: string, init: RequestInit) => {
       seen = { url, init };
-      return new Response('', { status: 302, headers: { location: '/app/login/x' } });
+      return new Response('', { status: 302, headers: { location: '/app/login/login.nl' } });
     }) as unknown as typeof fetch;
     await tryCopyAgainstNetSuite(
       HOST,

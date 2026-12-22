@@ -229,7 +229,11 @@ export const netsuiteModule: BridgeModule = {
   readOnlyTools: NETSUITE_MODULE.readOnlyTools,
   destructiveTools: NETSUITE_MODULE.destructiveTools,
   owns: (name) => OWNED.has(name),
-  settings: () => ({ transparent_default: nsConfig.read().transparentDefault }),
+  // Pushed whenever an extension connects, so this also starts the sharing poller after a bridge restart.
+  settings: () => {
+    ensureSharePoller();
+    return { transparent_default: nsConfig.read().transparentDefault };
+  },
   // Every tool runs here: the store is reached from this process only.
   handle(name, args, ctx) {
     if (!OWNED.has(name)) return undefined;

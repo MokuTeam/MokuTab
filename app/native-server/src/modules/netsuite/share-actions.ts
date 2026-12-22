@@ -2,8 +2,8 @@
  * Jobs the board gives this bridge for team sharing (design 2.3 step 3 and
  * 2.6): who owns the session of an account in a profile (`whoami`), and a
  * logout that is confirmed only when the server rejects the copy that was
- * handed out. Each job runs only for a profile and account the local policy
- * (`netsuite.team_share`) allows. No answer carries a cookie value: the copy
+ * handed out. `whoami` runs only for a profile and account the local policy
+ * (`netsuite.team_share`) allows; a logout always may run. No answer carries a cookie value: the copy
  * the logout check uses lives in memory for that one call.
  */
 
@@ -14,12 +14,24 @@ import type { NsStoreClient } from './store-client';
 
 /** The page the copy is tried against; the exact address is fixed by the live check (7.1, item 1). */
 export const COPY_CHECK_PATH = '/app/center/card.nl';
-/** A redirect to one of these paths, or a login form in the answer, means the server rejected the copy. */
-const LOGIN_PATH = /\/app\/login\/|\/pages\/customerlogin|loginchallenge|\/next\/app\/login\//i;
-const LOGIN_FORM = /<form[^>]+(?:login|nllogin)|name=["']?(?:password|ns-login-password)/i;
+/**
+ * Whether the rejection sign has been checked against real NetSuite (design 7.1, item 1). Until
+ * then a logout is never reported `confirmed`: the hold stays and the answer is `unknown`.
+ */
+export const COPY_CHECK_VERIFIED = false;
+export const COPY_CHECK_TIMEOUT_MS = 10_000;
+/** The role chooser: the session is alive and only needs a role, so it is never a rejection. */
+const CHOOSER_PATH = /chooserole\.nl/i;
+/** A redirect to a login page of the account, not to the role chooser, rejects the copy. */
+const LOGIN_REDIRECT =
+  /\/app\/login\/(?:login|loginrouter|nllogin|enterpriselogin)|\/pages\/customerlogin|loginchallenge/i;
+/** A login form in a 200 answer: a form that posts to a login page, with a password field. */
+const LOGIN_FORM_ACTION = /<form[^>]+action=["'][^"']*(?:nllogin|login\.nl|loginrouter)/i;
+const PASSWORD_FIELD = /<input[^>]+type=["']?password/i;
 const BODY_LIMIT = 65_536;
 
-export type CopyVerdict = 'rejected' | 'unknown';
+/** accepted: the page works with the copy; rejected: sent to a login; unknown: not told. */
+export type CopyVerdict = 'accepted' | 'rejected' | 'unknown';
 
 export interface ShareActionDeps {
   store: NsStoreClient;
@@ -34,6 +46,8 @@ export interface ShareActionDeps {
   /** Erase a borrowed session (recipient side, share-import.ts); the extension decides what is ours. */
   erase?(profile: string, host: string): Promise<Record<string, unknown>>;
   now?(): number;
+  /** Test seam: whether the rejection sign is verified (COPY_CHECK_VERIFIED). */
+  copyCheckVerified?: boolean;
 }
 
 /** After the board did not answer a poll (an older board has no such route) this profile waits a while. */
@@ -99,11 +113,14 @@ export class ShareActions {
         return { ...base, erased: 'unknown' };
       }
     }
-    const decision = shareDecision(this.deps.policy(), profile, account.account);
-    if (!decision.allowed) return { ...base, error: 'policy', reason: decision.reason };
     try {
-      if (job.type === 'whoami') return { ...base, ...(await this.whoami(profile, account)) };
+      // Ending access is always allowed: a deny added after the grant must not keep a copy alive.
       if (job.type === 'logout') return { ...base, ...(await this.logout(profile, account, job)) };
+      if (job.type === 'whoami') {
+        const decision = shareDecision(this.deps.policy(), profile, account.account);
+        if (!decision.allowed) return { ...base, error: 'policy', reason: decision.reason };
+        return { ...base, ...(await this.whoami(profile, account)) };
+      }
     } catch {
       return job.type === 'logout'
         ? { ...base, logout: 'unknown', reason: 'failed' }
@@ -137,7 +154,9 @@ export class ShareActions {
    */
   async logout(profile: string, account: { account: string; host: string }, job: ShareJob) {
     const unknown = (reason: string) => ({ logout: 'unknown', reason });
-    if (!job.user || !job.fp) return unknown('bad_job');
+    if (!job.user || !job.fp || job.gen === undefined || job.gen === null) {
+      return unknown('bad_job');
+    }
     const local = sessionCookie(await this.deps.readCookies(profile, account.host), account.host);
     if (!local || fingerprint(local.value) !== job.fp) return unknown('session_changed');
     const entry = await this.deps.store.request('GET', '/entry', {
@@ -148,14 +167,16 @@ export class ShareActions {
     const cookies: NsCookie[] = Array.isArray(body?.cookies) ? body.cookies : [];
     const copySession = sessionCookie(cookies, account.host);
     if (!copySession || fingerprint(copySession.value) !== job.fp) return unknown('copy_changed');
-    if (job.gen !== undefined && String(body?.generation ?? '') !== String(job.gen)) {
-      return unknown('generation_changed');
-    }
+    if (String(body?.generation ?? '') !== String(job.gen)) return unknown('generation_changed');
+    // A control first: the copy must be accepted before the logout, or its refusal afterwards means nothing.
+    const before = await this.deps.tryCopy(account.host, cookies);
     const out = await this.deps.logout(profile, account.host);
     if (!out.requested) return { logout: 'failed', reason: 'request_failed' };
-    const verdict = await this.deps.tryCopy(account.host, cookies);
-    if (verdict === 'rejected') return { logout: 'confirmed' };
-    return unknown('not_recognised');
+    const after = await this.deps.tryCopy(account.host, cookies);
+    if (before !== 'accepted') return unknown('control_failed');
+    if (after !== 'rejected') return unknown('not_recognised');
+    if (!(this.deps.copyCheckVerified ?? COPY_CHECK_VERIFIED)) return unknown('sign_not_verified');
+    return { logout: 'confirmed' };
   }
 }
 
@@ -168,26 +189,34 @@ export async function tryCopyAgainstNetSuite(
   host: string,
   cookies: NsCookie[],
   fetchImpl: typeof fetch = fetch,
+  timeoutMs: number = COPY_CHECK_TIMEOUT_MS,
 ): Promise<CopyVerdict> {
   const header = cookies
     .filter((c) => c.domain === host || c.domain === `.${host}`)
     .map((c) => `${c.name}=${c.value}`)
     .join('; ');
   if (!header) return 'unknown';
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetchImpl(`https://${host}${COPY_CHECK_PATH}`, {
       method: 'GET',
       headers: { Cookie: header },
       redirect: 'manual',
+      signal: controller.signal,
     });
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers.get('location') ?? '';
-      return LOGIN_PATH.test(location) ? 'rejected' : 'unknown';
+      if (CHOOSER_PATH.test(location)) return 'accepted';
+      return LOGIN_REDIRECT.test(location) ? 'rejected' : 'unknown';
     }
     if (response.status !== 200) return 'unknown';
     const text = (await response.text()).slice(0, BODY_LIMIT);
-    return LOGIN_FORM.test(text) ? 'rejected' : 'unknown';
+    if (LOGIN_FORM_ACTION.test(text) && PASSWORD_FIELD.test(text)) return 'rejected';
+    return text.trim() === '' ? 'unknown' : 'accepted';
   } catch {
     return 'unknown';
+  } finally {
+    clearTimeout(timer);
   }
 }
