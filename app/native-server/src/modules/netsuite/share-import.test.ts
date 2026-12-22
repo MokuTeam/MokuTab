@@ -530,6 +530,23 @@ describe('a report without a known generation', () => {
   });
 });
 
+describe('only a whole generation from 1 is sent', () => {
+  test.each([[0], [-1], [1.5], [NaN], ['x'], [null]])('%p is left out', async (gen) => {
+    const reports: any[] = [];
+    const { share } = build({
+      store: {
+        request: async (_m: string, route: string, options: any = {}) => {
+          if (route === '/shared/return') reports.push(options.body);
+          return { kind: 'ok', status: 200, body: {} };
+        },
+      } as any,
+      erase: async () => ({ erased: 'yes', grant_id: GRANT, take_ids: [TAKE], gen }) as any,
+    });
+    await share.returnShared('work', '1234567');
+    expect('gen' in reports[0]).toBe(false);
+  });
+});
+
 describe('returnShared', () => {
   test('erases and reports yes with every take id of the lease', async () => {
     const { share, calls } = build();

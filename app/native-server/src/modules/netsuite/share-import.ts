@@ -80,7 +80,7 @@ export function boardClosed(answer: { kind: string; status?: number; code?: stri
 /** The generation goes into a report only when it is known: the board refuses `gen: null` (400). */
 function genOf(gen: unknown): { gen?: number } {
   const n = typeof gen === 'string' && gen.trim() !== '' ? Number(gen) : gen;
-  return typeof n === 'number' && Number.isFinite(n) ? { gen: n } : {};
+  return typeof n === 'number' && Number.isInteger(n) && n >= 1 ? { gen: n } : {};
 }
 
 export class ShareImport {
