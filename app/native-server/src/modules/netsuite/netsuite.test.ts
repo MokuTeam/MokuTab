@@ -139,6 +139,7 @@ describe('store client', () => {
     await client.request('GET', '/list');
     expect(calls.map((c) => c.headers['X-NS-Store-Token'])).toEqual(['first', 'first', 'second']);
     expect(calls[0].headers['X-Board']).toBe('1');
+    expect(calls[0].headers['X-NS-Store-Caps']).toBe('share-policy,whoami,logout-confirm');
     expect(calls[0].headers['X-NS-Store-Client']).toBe('mokutab/9.9.9 laptop/-');
   });
 

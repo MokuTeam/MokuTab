@@ -9,6 +9,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) co
 ### Added
 
 - **Local NetSuite team share policy and `mokutab-bridge ns-share`** ([#67](https://github.com/MokuTeam/MokuTab/issues/67)). Off by default: only a Chrome profile and account opted in together are shareable, a deny always wins, transparent mode opts in nothing, and a config that cannot be understood shares nothing. The policy is stored and shown only: publishing to and importing from teammates are not implemented yet.
+- **Board jobs for team sharing: `whoami` and a logout confirmed against the copy** ([#67](https://github.com/MokuTeam/MokuTab/issues/67)). For an opted-in profile and account the bridge polls the store for jobs, tells the board which user and session fingerprint a profile holds, and logs out through a new typed `ns_logout` request, reporting `confirmed` only when NetSuite rejects the copy handed to a teammate (anything it cannot recognise stays `unknown`). Requests now carry `X-NS-Store-Caps`. The rejection check is provisional until the live check.
 
 ### Fixed
 

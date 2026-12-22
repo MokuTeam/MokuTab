@@ -52,6 +52,8 @@ export enum NativeMessageType {
   NS_COOKIES_WRITE = 'ns_cookies_write',
   NS_TAB_IDENTITY = 'ns_tab_identity',
   NS_SESSION_PROBE = 'ns_session_probe',
+  // Team sharing: log the profile out of one account host (no values in the reply).
+  NS_LOGOUT = 'ns_logout',
   // Extension -> bridge, NetSuite module transparent mode. Each carries only a
   // host (plus a tab id, a target path or a reason), never a cookie value.
   NS_SESSION_CHANGED = 'ns_session_changed',

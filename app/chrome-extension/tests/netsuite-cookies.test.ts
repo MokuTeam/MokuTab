@@ -6,6 +6,8 @@
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import {
   extractProbeIdentity,
+  LOGOUT_URL_PATH,
+  logoutNs,
   forgetOwnCookieActivity,
   nsTabIdentity,
   ownWriteRecent,
@@ -754,5 +756,41 @@ describe('nsTabIdentity', () => {
       query: vi.fn(async () => []),
     };
     expect(await nsTabIdentity({ host: HOST })).toEqual({ identity: null, no_tab: true });
+  });
+});
+
+describe('logoutNs', () => {
+  test('asks the account host to log out and reports no value', async () => {
+    const fetchMock = vi.fn(async () => {
+      jar = jar.filter((c) => c.name !== 'JSESSIONID');
+      return { status: 200, url: `https://${HOST}/app/login/x`, body: null } as any;
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const out = await logoutNs({ host: HOST });
+    expect(out).toEqual({ requested: true, cleared: true });
+    expect(fetchMock.mock.calls[0][0]).toBe(`https://${HOST}${LOGOUT_URL_PATH}`);
+    expect(JSON.stringify(out)).not.toContain('v1');
+    // Its own cookie changes are not taken for a new session.
+    expect(ownWriteRecent(HOST)).toBe(true);
+    vi.unstubAllGlobals();
+  });
+
+  test('says so when the session cookie is still there or the request failed', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new Error('offline');
+      }),
+    );
+    expect(await logoutNs({ host: HOST })).toEqual({ requested: false, cleared: false });
+    vi.unstubAllGlobals();
+  });
+
+  test('refuses anything that is not an account host', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(logoutNs({ host: 'evil.com' })).rejects.toThrow(/not a NetSuite account host/);
+    expect(fetchMock).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
   });
 });

@@ -479,3 +479,43 @@ export async function nsTabIdentity(payload: any): Promise<{
   }
   return { identity: null };
 }
+
+/** The NetSuite logout page; the exact address is confirmed by the live check (design 7.1). */
+export const LOGOUT_URL_PATH = '/app/login/nllogoutnoback.jsp';
+
+export interface NsLogoutResult {
+  /** The logout request was answered by the account host. */
+  requested: boolean;
+  /** No cookie of the account host is left in this profile after it. */
+  cleared: boolean;
+}
+
+/**
+ * ns_logout {host}: ask NetSuite to end this profile's session of the account,
+ * the same request the Log Out link makes. Whether the old cookies are really
+ * dead on the server is the bridge's question (it tries a copy); this only
+ * reports whether the request went out and the local cookies are gone. Nothing
+ * in the reply is a cookie value.
+ */
+export async function logoutNs(payload: any): Promise<NsLogoutResult> {
+  const host = accountHost(payload);
+  // Our own logout is not a session change to publish.
+  probing.set(host, (probing.get(host) ?? 0) + 1);
+  try {
+    let requested = false;
+    try {
+      const response = await fetch(`https://${host}${LOGOUT_URL_PATH}`, PROBE_FETCH_OPTS);
+      requested = response.status > 0 && new URL(response.url).hostname === host;
+      cancelBody(response);
+    } catch {
+      requested = false;
+    }
+    const left = (await chrome.cookies.getAll({ domain: host })).filter((c) => ofHost(c, host));
+    return { requested, cleared: left.every((c) => !/^JSESSIONID$/i.test(c.name)) };
+  } finally {
+    const left = (probing.get(host) ?? 1) - 1;
+    if (left <= 0) probing.delete(host);
+    else probing.set(host, left);
+    quietFor(host, PROBE_QUIET_AFTER_MS);
+  }
+}

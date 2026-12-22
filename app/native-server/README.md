@@ -109,7 +109,7 @@ The `netsuite` module (off by default, switched on in the popup) is a client of 
 
 ### Team share policy
 
-Which sessions may be offered to teammates through MokuBoard's Team hub. **Off by default:** nothing is shareable until a Chrome profile and an account are opted in together, and transparent mode alone opts in nothing. This version stores and shows the policy only: the bridge does not yet publish or import anything for teammates ([#67](https://github.com/MokuTeam/MokuTab/issues/67)).
+Which sessions may be offered to teammates through MokuBoard's Team hub. **Off by default:** nothing is shareable until a Chrome profile and an account are opted in together, and transparent mode alone opts in nothing. The bridge does not yet publish or import anything for teammates ([#67](https://github.com/MokuTeam/MokuTab/issues/67)); it only answers the board's two jobs for opted-in pairs, described below.
 
 ```bash
 mokutab-bridge ns-share                               # show (--json for the raw policy)
@@ -120,6 +120,13 @@ mokutab-bridge ns-share undeny 7654321                # does not bring opt-ins b
 ```
 
 It is kept as `netsuite.team_share` in `config.json`: `{"allow": [{"profile": "work", "account": "1234567"}], "deny_accounts": ["7654321"]}`. A deny in it or in `netsuite.deny_accounts` wins, and `netsuite.allow_accounts` and `netsuite.profiles` bound sharing as well. Accounts match exactly: a sandbox (`1234567_SB1`) is a different account from its production one. A file or section that cannot be understood (invalid JSON, an unknown key, a bad entry) shares nothing.
+
+**Board jobs.** For a profile with an opt-in, the bridge polls the board's store (`GET /shared/actions`, every 5 s, no request for a profile with no opt-in) and answers (`POST /shared/actions/result`) two jobs, only for an opted-in profile and account (anything else answers `policy`):
+
+- `whoami {account}`: the user the profile is logged in as and the fingerprint of its current `JSESSIONID`. An unknown user is left out, which the board treats as a mismatch.
+- `logout {account, user, fp, gen}`: logs the profile out only if its live session is still the one handed out (same fingerprint, same store generation); then tries the copy from the store once with a plain GET (no redirects, no browser tool, no network log). The answer is `confirmed` only when NetSuite sent the copy to the login page; a page that works, or one that is not recognised, is `unknown` and the board keeps its hold. The page and the sign of a rejected copy are provisional until the live check (design 7.1).
+
+The bridge announces what it can do in the `X-NS-Store-Caps` header. No answer carries a cookie value.
 
 No MCP tool changes the policy. It is an opt-in, not a boundary against agents of your own OS user, which can run the command or edit the file.
 
