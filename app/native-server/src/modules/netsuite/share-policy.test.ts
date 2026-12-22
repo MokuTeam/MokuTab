@@ -170,6 +170,23 @@ describe('team share policy', () => {
     expect(fs.existsSync(`${file}.lock`)).toBe(false);
   });
 
+  test('a profile outside MOKUTAB_AGENT_PROFILES cannot be shared or opted in', () => {
+    const before = process.env.MOKUTAB_AGENT_PROFILES;
+    try {
+      process.env.MOKUTAB_AGENT_PROFILES = 'agent';
+      write({ netsuite: { team_share: { allow: opted } } });
+      expect(decide('work', '1234567')).toEqual({ allowed: false, reason: 'profile_excluded' });
+      expect(() =>
+        changeSharePolicy({ action: 'allow', profile: 'work', account: '7654321' }, file),
+      ).toThrow(/profile_excluded/);
+      process.env.MOKUTAB_AGENT_PROFILES = 'work,agent';
+      expect(decide('work', '1234567')).toEqual({ allowed: true });
+    } finally {
+      if (before === undefined) delete process.env.MOKUTAB_AGENT_PROFILES;
+      else process.env.MOKUTAB_AGENT_PROFILES = before;
+    }
+  });
+
   test('a file that cannot be understood is left untouched', () => {
     write('{"netsuite":');
     expect(() => changeSharePolicy({ action: 'deny', account: '1234567' }, file)).toThrow(

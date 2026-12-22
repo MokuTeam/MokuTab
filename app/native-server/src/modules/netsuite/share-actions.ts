@@ -7,6 +7,7 @@
  * the logout check uses lives in memory for that one call.
  */
 
+import { isProfileAllowed } from '../../server/profile-policy';
 import { fingerprint, normalizeAccountOrHost } from './account';
 import { shareDecision, type SharePolicy } from './share-policy';
 import { sessionCookie, type NsCookie, type SessionStateAnswer } from './session-tools';
@@ -39,7 +40,11 @@ export interface ShareActionDeps {
   readCookies(profile: string, host: string): Promise<NsCookie[]>;
   sessionState(profile: string, host: string): Promise<SessionStateAnswer>;
   /** ns_logout to the profile's extension. */
-  logout(profile: string, host: string): Promise<{ requested: boolean; cleared: boolean }>;
+  logout(
+    profile: string,
+    host: string,
+    fp: string,
+  ): Promise<{ requested: boolean; cleared: boolean; changed?: boolean }>;
   /** One GET with the copy to a page that needs a login, no redirects followed. */
   tryCopy(host: string, cookies: NsCookie[]): Promise<CopyVerdict>;
   connectedProfiles(): string[];
@@ -67,10 +72,14 @@ function bodyOf(answer: { kind: string; body?: any }): any {
 }
 
 export class ShareActions {
+  private readonly answered = new Map<string, ShareResult>();
+
   constructor(private readonly deps: ShareActionDeps) {}
 
   /** One poll for one profile: fetch its jobs, run them, post each result. Returns how many ran. */
   async pollOnce(profile: string): Promise<number> {
+    // The bridge's timer is not an agent, but it cannot reach a profile the allowlist excludes.
+    if (!isProfileAllowed(profile)) return 0;
     if (this.deps.policy().allow.every((pair) => pair.profile !== profile)) return 0;
     const answer = await this.deps.store.request('GET', '/shared/actions', {
       query: { profile },
@@ -80,8 +89,19 @@ export class ShareActions {
     let ran = 0;
     for (const job of jobs.slice(0, 8)) {
       if (!job || typeof job.id !== 'string' || typeof job.type !== 'string') continue;
-      const result = await this.run(profile, job);
-      await this.deps.store.request('POST', '/shared/actions/result', { body: result, profile });
+      // A logout whose answer was lost comes again: it is answered with what it found the first
+      // time, not run once more (the session it ended is gone, which would read as "changed").
+      const result = this.answered.get(job.id) ?? (await this.run(profile, job));
+      const posted = await this.deps.store.request('POST', '/shared/actions/result', {
+        body: result,
+        profile,
+      });
+      if (job.type === 'logout' && posted.kind !== 'ok') {
+        this.answered.set(job.id, result);
+        if (this.answered.size > 32) this.answered.delete(this.answered.keys().next().value!);
+      } else {
+        this.answered.delete(job.id);
+      }
       ran += 1;
     }
     return ran;
@@ -148,7 +168,8 @@ export class ShareActions {
     if (String(body?.generation ?? '') !== String(job.gen)) return unknown('generation_changed');
     // A control first: the copy must be accepted before the logout, or its refusal afterwards means nothing.
     const before = await this.deps.tryCopy(account.host, cookies);
-    const out = await this.deps.logout(profile, account.host);
+    const out = await this.deps.logout(profile, account.host, job.fp);
+    if (out.changed) return unknown('session_changed');
     if (!out.requested) return { logout: 'failed', reason: 'request_failed' };
     const after = await this.deps.tryCopy(account.host, cookies);
     if (before !== 'accepted') return unknown('control_failed');

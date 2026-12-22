@@ -34,6 +34,7 @@ const policy = (over: Partial<SharePolicy> = {}): SharePolicy => ({
 function build(over: Partial<ShareActionDeps> = {}, entry: any = null) {
   const requests: Array<{ method: string; route: string; body?: unknown }> = [];
   const logouts: string[] = [];
+  const logoutFps: string[] = [];
   const deps: ShareActionDeps = {
     store: {
       request: async (method: string, route: string, options: any = {}) => {
@@ -55,8 +56,9 @@ function build(over: Partial<ShareActionDeps> = {}, entry: any = null) {
       state: 'alive',
       identity: { user: 'user@example.com', role_id: null },
     }),
-    logout: async (_profile, host) => {
+    logout: async (_profile, host, fp) => {
       logouts.push(host);
+      logoutFps.push(fp);
       return { requested: true, cleared: true };
     },
     tryCopy: async () => (logouts.length ? 'rejected' : 'accepted'),
@@ -64,7 +66,7 @@ function build(over: Partial<ShareActionDeps> = {}, entry: any = null) {
     connectedProfiles: () => ['work'],
     ...over,
   };
-  return { actions: new ShareActions(deps), requests, logouts };
+  return { actions: new ShareActions(deps), requests, logouts, logoutFps };
 }
 
 const logoutJob = {
@@ -172,6 +174,63 @@ describe('logout', () => {
     expect(await actions.run('work', logoutJob)).toMatchObject({
       logout: 'unknown',
       reason: 'sign_not_verified',
+    });
+  });
+
+  test('a logout whose answer was lost is answered again with the first result, not run twice', async () => {
+    let posts = 0;
+    const jobs = { actions: [logoutJob] };
+    const { actions, logouts } = build({
+      store: {
+        request: async (_m: string, route: string) => {
+          if (route === '/shared/actions') return { kind: 'ok', status: 200, body: jobs };
+          if (route === '/entry')
+            return {
+              kind: 'ok',
+              status: 200,
+              body: { cookies: [cookie(SECRET)], generation: 3, user: 'user@example.com' },
+            };
+          if (route === '/shared/actions/result') {
+            posts += 1;
+            return posts === 1
+              ? { kind: 'no_store', reason: 'lost' }
+              : { kind: 'ok', status: 200, body: {} };
+          }
+          return { kind: 'ok', status: 200, body: {} };
+        },
+      } as any,
+    });
+    await actions.pollOnce('work');
+    await actions.pollOnce('work');
+    expect(posts).toBe(2);
+    expect(logouts).toHaveLength(1);
+  });
+
+  test('a profile outside MOKUTAB_AGENT_PROFILES is not polled at all', async () => {
+    const before = process.env.MOKUTAB_AGENT_PROFILES;
+    try {
+      process.env.MOKUTAB_AGENT_PROFILES = 'agent';
+      const { actions, requests } = build();
+      expect(await actions.pollOnce('work')).toBe(0);
+      expect(requests).toEqual([]);
+    } finally {
+      if (before === undefined) delete process.env.MOKUTAB_AGENT_PROFILES;
+      else process.env.MOKUTAB_AGENT_PROFILES = before;
+    }
+  });
+
+  test('the logout names the session it checked, and a changed session is not logged out or confirmed', async () => {
+    const named = build();
+    await named.actions.run('work', logoutJob);
+    expect(named.logoutFps).toEqual([fingerprint(SECRET)]);
+    const changed = build({
+      logout: async () => ({ requested: false, cleared: false, changed: true }),
+    });
+    expect(await changed.actions.run('work', logoutJob)).toEqual({
+      id: 'a1',
+      type: 'logout',
+      logout: 'unknown',
+      reason: 'session_changed',
     });
   });
 

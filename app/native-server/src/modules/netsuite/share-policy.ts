@@ -22,6 +22,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { configFile } from '../../data-dir';
+import { isProfileAllowed } from '../../server/profile-policy';
 import { withConfigLock, writeConfigAtomic } from '../../config-file-io';
 import { normalizeAccountOrHost } from './account';
 
@@ -180,6 +181,9 @@ export function shareDecision(
   if (policy.moduleProfiles !== null && !policy.moduleProfiles.includes(profile)) {
     return no('profile_excluded');
   }
+  // A profile outside MOKUTAB_AGENT_PROFILES is not reached by anything the bridge starts on
+  // its own, so it cannot be shared from either (its jobs would be refused one by one).
+  if (!isProfileAllowed(profile)) return no('profile_excluded');
   return policy.allow.some((pair) => pair.profile === profile && pair.account === id)
     ? { allowed: true }
     : no('not_opted_in');

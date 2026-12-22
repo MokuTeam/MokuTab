@@ -122,9 +122,13 @@ function ensureSharePoller(): void {
     policy: () => readSharePolicy(),
     readCookies: live.readCookies,
     sessionState: live.sessionState,
-    logout: async (profile, host) => {
-      const data = await ask(profile, NativeMessageType.NS_LOGOUT, { host }, 15_000);
-      return { requested: data?.requested === true, cleared: data?.cleared === true };
+    logout: async (profile, host, fp) => {
+      const data = await ask(profile, NativeMessageType.NS_LOGOUT, { host, fp }, 15_000);
+      return {
+        requested: data?.requested === true,
+        cleared: data?.cleared === true,
+        changed: data?.changed === true,
+      };
     },
     tryCopy: (host, cookies) => tryCopyAgainstNetSuite(host, cookies),
     connectedProfiles: () => profileRegistry.getConnectedProfiles(),
