@@ -465,7 +465,12 @@ describe('an erased lease the board no longer knows', () => {
       importEntry: async (_p, payload) => {
         sent.push(payload.take_id);
         return blocked
-          ? { imported: false, reason: 'older_lease_open', erased: 'not_written' }
+          ? {
+              imported: false,
+              reason: 'older_lease_open',
+              erased: 'not_written',
+              older_erased: true,
+            }
           : { imported: true };
       },
     });
@@ -473,6 +478,62 @@ describe('an erased lease the board no longer knows', () => {
     expect(sent).toEqual(['take-0000000002', 'take-0000000002']);
     expect(calls.filter((c) => c.route === '/shared/return')).toHaveLength(1);
     expect(calls.find((c) => c.route === '/shared/return')!.body.grant_id).toBe(GRANT);
+  });
+
+  test('a new grant blocked by an older lease still in use does not end it and is refused', async () => {
+    const calls: any[] = [];
+    const sent: any[] = [];
+    let blocked = true;
+    const { share } = build({
+      store: {
+        request: async (method: string, route: string, options: any = {}) => {
+          calls.push({ route, body: options.body });
+          if (route === '/shared/pending')
+            return {
+              kind: 'ok',
+              status: 200,
+              body: {
+                pending: [
+                  {
+                    take_id: 'take-0000000002',
+                    grant_id: 'grant-0000000002',
+                    account: '1234567',
+                    user: 'user@example.com',
+                    ready: true,
+                  },
+                ],
+              },
+            };
+          if (route === '/shared/entry')
+            return {
+              kind: 'ok',
+              status: 200,
+              body: { cipher: { v: 1, epk: 'e', iv: 'i', ct: 'c' }, gen: 4 },
+            };
+          if (route === '/shared/return') {
+            blocked = false;
+            return { kind: 'error', status: 404, code: 'none', body: {} };
+          }
+          return { kind: 'ok', status: 200, body: {} };
+        },
+      } as any,
+      importEntry: async (_p, payload) => {
+        sent.push(payload.take_id);
+        return blocked
+          ? {
+              imported: false,
+              reason: 'older_lease_open',
+              erased: 'not_written',
+              older_erased: false,
+            }
+          : { imported: true };
+      },
+    });
+    await share.pollOnce('work');
+    expect(sent).toEqual(['take-0000000002']);
+    const reports = calls.filter((c) => c.route === '/shared/return');
+    expect(reports).toHaveLength(1);
+    expect(reports[0].body).toMatchObject({ grant_id: 'grant-0000000002', erased: 'not_written' });
   });
 });
 

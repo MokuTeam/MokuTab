@@ -16,7 +16,13 @@
  * context `ns-share-v1\n<take_id>`. Nothing here logs or returns a value.
  */
 
-import { ACCOUNT_HOST, markOwnCookieActivity, probeNsSession, writeNsCookies } from './cookies';
+import {
+  ACCOUNT_HOST,
+  markOwnCookieActivity,
+  probeNsSession,
+  sessionFp,
+  writeNsCookies,
+} from './cookies';
 import type { NsCookie } from './cookies';
 
 export const SHARE_MARKER_KEY = 'nsShareMarkers';
@@ -32,6 +38,8 @@ export interface ShareMarker {
   grant_id: string;
   take_ids: string[];
   gen: number | string;
+  /** First 8 hex of the SHA-256 of the borrowed JSESSIONID (never the value): tells it from a later login. */
+  fp?: string;
   /** Everything of this lease was erased here; the board has not confirmed the report yet. */
   erased?: true;
 }
@@ -183,6 +191,26 @@ export async function shareMarkers(): Promise<ShareMarker[]> {
   return Object.values(await readMarkers());
 }
 
+/**
+ * The markers with the host and whether the borrowed session is the one in the profile now
+ * (`live`): what the bridge needs to keep a borrowed session from being published back or
+ * written over. An erased lease, a login made since, or no cookie is not live.
+ */
+export async function shareMarkersLive(): Promise<
+  Array<ShareMarker & { host: string; live: boolean }>
+> {
+  const markers = await readMarkers();
+  return Promise.all(
+    Object.entries(markers).map(async ([host, marker]) => ({
+      ...marker,
+      host,
+      live:
+        marker.erased !== true &&
+        (await currentSession(host, marker).catch(() => 'unknown')) === 'ours',
+    })),
+  );
+}
+
 // --- erase ----------------------------------------------------------------
 
 function ofHost(cookie: { domain: string }, host: string): boolean {
@@ -219,15 +247,23 @@ export interface EraseResult {
 }
 
 /**
- * Whether the session now in the profile is the borrowed user's. `none`: no session cookie;
- * `ours`: dead, or alive as the marker's user; `other`: alive as somebody else; `unknown`: not told.
+ * What the profile holds now, compared with the borrowed session. `none`: no session cookie;
+ * `ours`: the borrowed JSESSIONID is there (named by its fp, kept in the marker); `replaced`: a
+ * session cookie that is not it, so somebody logged in after the import and the borrowed one is
+ * gone. A marker without an fp (no session cookie in the entry) falls back to the user: `ours`
+ * is a dead session or the marker's user, `other` another user, `unknown` not told.
  */
 async function currentSession(
   host: string,
   marker: ShareMarker,
-): Promise<'none' | 'ours' | 'other' | 'unknown'> {
+): Promise<'none' | 'ours' | 'replaced' | 'other' | 'unknown'> {
   const present = (await chrome.cookies.getAll({ domain: host })).filter((c) => ofHost(c, host));
+  const sessions = present.filter((c) => /^JSESSIONID$/i.test(c.name) && c.value);
   if (!present.some((c) => /^JSESSIONID$/i.test(c.name))) return 'none';
+  if (marker.fp) {
+    const fps = await Promise.all(sessions.map((c) => sessionFp(c.value)));
+    return fps.includes(marker.fp) ? 'ours' : 'replaced';
+  }
   const probe = await probeNsSession({ host }).catch(() => ({ state: 'unknown' as const }));
   if (probe.state === 'unknown') return 'unknown';
   if (probe.state === 'alive' && !same((probe as any).identity?.user, marker.user)) return 'other';
@@ -260,6 +296,12 @@ async function eraseNow(payload: any): Promise<EraseResult> {
   if (marker.erased === true) return { erased: 'yes', ...meta };
   const session = await currentSession(host, marker);
   if (session === 'other' || session === 'unknown') return { erased: 'unknown', ...meta };
+  if (session === 'replaced') {
+    // The borrowed session is not in the profile any more, and what is there is a person's own
+    // login: nothing is removed, and the lease is closed.
+    await rememberErased(host, marker);
+    return { erased: 'yes', ...meta };
+  }
   const erased = await eraseHostCookies(host);
   if (erased === 'yes') await rememberErased(host, marker);
   return { erased, ...meta };
@@ -324,7 +366,15 @@ export type ShareImportResult =
       grant_id?: string;
       take_ids?: string[];
       gen?: number | string;
+      /** `older_lease_open` only: the older lease is already erased, so reporting it frees the way. */
+      older_erased?: boolean;
     };
+
+/** The fp of the session cookie in the entry, for the marker (never the value). */
+async function borrowedFp(cookies: NsCookie[], host: string): Promise<{ fp?: string }> {
+  const session = cookies.find((c) => /^JSESSIONID$/i.test(c.name) && c.value && ofHost(c, host));
+  return session ? { fp: await sessionFp(session.value) } : {};
+}
 
 function traceOf(marker: ShareMarker) {
   return { grant_id: marker.grant_id, take_ids: marker.take_ids, gen: marker.gen };
@@ -380,6 +430,20 @@ async function importNow(payload: ShareImportPayload): Promise<ShareImportResult
   if (!validTakeId(takeId) || typeof payload.grant_id !== 'string') {
     return { imported: false, reason: 'bad_request', erased: 'not_written' };
   }
+  const markers = await readMarkers();
+  const marker = markers[host];
+  // A lease of another grant that was not reported yet keeps its marker: replacing it would lose
+  // the take ids its `yes` has to close. It goes when that lease is returned or acknowledged.
+  // Looked at before the entry is opened: opening spends the one-time key, and the caller sends
+  // the same entry again once the older lease is reported.
+  if (marker && marker.grant_id !== payload.grant_id) {
+    return {
+      imported: false,
+      reason: 'older_lease_open',
+      erased: 'not_written',
+      older_erased: marker.erased === true,
+    };
+  }
   let blob: SharedBlob;
   try {
     blob = await openSharedEntry(takeId, payload.cipher);
@@ -401,13 +465,6 @@ async function importNow(payload: ShareImportPayload): Promise<ShareImportResult
     return { imported: false, reason: 'bad_cookies', erased: 'not_written' };
   }
 
-  const markers = await readMarkers();
-  const marker = markers[host];
-  // A lease of another grant that was not reported yet keeps its marker: replacing it would lose
-  // the take ids its `yes` has to close. It goes when that lease is returned or acknowledged.
-  if (marker && marker.grant_id !== payload.grant_id) {
-    return { imported: false, reason: 'older_lease_open', erased: 'not_written' };
-  }
   const present = (await chrome.cookies.getAll({ domain: host })).filter((c) => ofHost(c, host));
   if (present.length) {
     const own =
@@ -415,18 +472,23 @@ async function importNow(payload: ShareImportPayload): Promise<ShareImportResult
       marker.erased !== true &&
       marker.grant_id === payload.grant_id &&
       same(marker.user, payload.user);
-    if (!own) {
-      // A session that is not our earlier import: not touched.
-      return { imported: false, reason: 'foreign_session', erased: 'not_written' };
+    if (own) {
+      // Our import of this grant: is the borrowed session still what is there? A person who
+      // logged in since, or a profile that cannot be checked, is left alone.
+      const session = await currentSession(host, marker);
+      if (session === 'replaced' || session === 'other' || session === 'unknown') {
+        return { imported: false, reason: 'foreign_session', erased: 'not_written' };
+      }
+    } else {
+      // Not our import. Cookies of a logged-out visit are no session: look first, clear a dead
+      // one, and keep a live one (or one that cannot be checked) as it is.
+      const probe = await probeNsSession({ host }).catch(() => ({ state: 'unknown' as const }));
+      if (probe.state !== 'dead') {
+        return { imported: false, reason: 'foreign_session', erased: 'not_written' };
+      }
     }
-    // Our import of this grant, but is it still the session that is there? A person who logged in
-    // since, or a profile that cannot be checked, is left alone.
-    const session = await currentSession(host, marker);
-    if (session === 'other' || session === 'unknown') {
-      // Nothing was written for THIS take, whatever became of the earlier lease: say so, or the
-      // board holds a take the marker does not know for good (the earlier lease keeps its marker).
-      return { imported: false, reason: 'foreign_session', erased: 'not_written' };
-    }
+    // Nothing was written for THIS take, whatever became of the earlier lease: say so, or the
+    // board holds a take the marker does not know for good (the earlier lease keeps its marker).
     const erased = await eraseHostCookies(host);
     if (erased !== 'yes') {
       return { imported: false, reason: 'erase_failed', erased: 'not_written' };
@@ -444,6 +506,7 @@ async function importNow(payload: ShareImportPayload): Promise<ShareImportResult
     grant_id: payload.grant_id,
     take_ids: [...new Set([...take_ids, takeId])],
     gen: blob.gen ?? 0,
+    ...(await borrowedFp(cookies, host)),
   };
   await writeMarkers(markers);
   let written = 0;

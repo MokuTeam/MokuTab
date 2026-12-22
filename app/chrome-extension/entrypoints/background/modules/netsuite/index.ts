@@ -12,7 +12,7 @@ import {
 } from '@mokuhub/mokutab-shared';
 import type { ExtensionModule } from '../../extension-module';
 import { logoutNs, nsTabIdentity, probeNsSession, readNsCookies, writeNsCookies } from './cookies';
-import { ackShared, eraseShared, importShared, shareMarkers } from './share';
+import { ackShared, eraseShared, importShared, shareMarkersLive } from './share';
 import { startNsTransparent } from './transparent';
 import { startNsPopup } from './popup-requests';
 
@@ -41,7 +41,7 @@ export const netsuiteExtensionModule: ExtensionModule = {
     [NativeMessageType.NS_SHARE_IMPORT]: importShared,
     [NativeMessageType.NS_SHARE_ERASE]: eraseShared,
     [NativeMessageType.NS_SHARE_ACK]: ackShared,
-    [NativeMessageType.NS_SHARE_MARKERS]: async () => ({ markers: await shareMarkers() }),
+    [NativeMessageType.NS_SHARE_MARKERS]: async () => ({ markers: await shareMarkersLive() }),
   },
   // Transparent mode and the popup's sessions section: the listeners exist
   // always and act only while the module is on.

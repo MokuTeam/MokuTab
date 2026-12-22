@@ -499,7 +499,7 @@ export interface NsLogoutResult {
 }
 
 /** The first 8 hex of the SHA-256 of a session value: how the two sides name a session. */
-async function sessionFp(value: string): Promise<string> {
+export async function sessionFp(value: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
   return Array.from(new Uint8Array(digest).slice(0, 4), (b) =>
     b.toString(16).padStart(2, '0'),

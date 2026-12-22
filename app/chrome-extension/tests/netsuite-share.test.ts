@@ -19,8 +19,12 @@ import {
   SHARE_MARKER_KEY,
   shareCode,
   shareMarkers,
+  shareMarkersLive,
 } from '@/entrypoints/background/modules/netsuite/share';
-import { forgetOwnCookieActivity } from '@/entrypoints/background/modules/netsuite/cookies';
+import {
+  forgetOwnCookieActivity,
+  sessionFp,
+} from '@/entrypoints/background/modules/netsuite/cookies';
 
 const HOST = '1234567.app.netsuite.com';
 const TAKE = 'take-0000000001';
@@ -166,7 +170,7 @@ beforeEach(() => {
         status: 200,
         url: `https://${HOST}/app/center/card.nl`,
         body: null,
-        text: async () => `<!-- ${fetchUser} -->`,
+        text: async () => `<!-- EMAIL [ ${fetchUser} ] -->`,
       };
     }),
   );
@@ -225,30 +229,33 @@ describe('the one-time key', () => {
   });
 });
 
-describe('importShared', () => {
-  const payload = async (
-    over: Record<string, unknown> = {},
-    b: unknown = blob(),
-    takeId = TAKE,
-  ) => {
-    const key = await createShareKey(takeId);
-    return {
-      host: HOST,
-      take_id: takeId,
-      grant_id: GRANT,
-      account: '1234567',
-      user: 'user@example.com',
-      cipher: await boardEncrypt(key.pub, takeId, b),
-      ...over,
-    };
+const payload = async (over: Record<string, unknown> = {}, b: unknown = blob(), takeId = TAKE) => {
+  const key = await createShareKey(takeId);
+  return {
+    host: HOST,
+    take_id: takeId,
+    grant_id: GRANT,
+    account: '1234567',
+    user: 'user@example.com',
+    cipher: await boardEncrypt(key.pub, takeId, b),
+    ...over,
   };
+};
 
+describe('importShared', () => {
   test('writes the cookies and keeps a marker without values', async () => {
     expect(await importShared(await payload())).toEqual({ imported: true });
     expect(jar.map((c) => c.name).sort()).toEqual(['JSESSIONID', 'NS_ROUTING']);
     const markers = await shareMarkers();
     expect(markers).toEqual([
-      { account: '1234567', user: 'user@example.com', grant_id: GRANT, take_ids: [TAKE], gen: 3 },
+      {
+        account: '1234567',
+        user: 'user@example.com',
+        grant_id: GRANT,
+        take_ids: [TAKE],
+        gen: 3,
+        fp: await sessionFp(SECRET),
+      },
     ]);
     expect(JSON.stringify(store[SHARE_MARKER_KEY])).not.toContain(SECRET);
   });
@@ -275,8 +282,17 @@ describe('importShared', () => {
     expect(jar).toEqual([]);
   });
 
+  test('the leftover of a logged-out visit is no session: it is cleared and the import goes on', async () => {
+    jar = [cookie('JSESSIONID', 'logged-out-leftover')];
+    fetchState = 'dead';
+    expect(await importShared(await payload())).toEqual({ imported: true });
+    expect(jar.some((c) => c.value === 'logged-out-leftover')).toBe(false);
+    expect(jar.some((c) => c.name === 'JSESSIONID')).toBe(true);
+  });
+
   test('a session that is not our earlier import is never touched', async () => {
     jar = [cookie('JSESSIONID', 'persons-own-session')];
+    fetchState = 'alive';
     expect(await importShared(await payload())).toMatchObject({
       imported: false,
       reason: 'foreign_session',
@@ -344,9 +360,10 @@ describe('importShared', () => {
     expect(jar.map((c) => c.value)).toEqual(['persons-own-session']);
   });
 
-  test('a retry with a profile that cannot be checked erases nothing', async () => {
+  test('a retry after the recipient logged in again, even as the same user, erases nothing', async () => {
     expect(await importShared(await payload())).toEqual({ imported: true });
-    fetchState = 'unknown';
+    jar = [cookie('JSESSIONID', 'login-made-since')];
+    fetchState = 'alive';
     expect(await importShared(await payload({}, blob(), 'take-0000000002'))).toMatchObject({
       imported: false,
       erased: 'not_written',
@@ -455,6 +472,7 @@ describe('an erased lease whose report is still outstanding', () => {
   test('a new Take does not take a login since the erase for its own import', async () => {
     await erasedAndUnreported();
     jar = [cookie('JSESSIONID', 'persons-own-login')];
+    fetchState = 'alive';
     const key = await createShareKey('take-0000000002');
     const out = await importShared({
       host: HOST,
@@ -653,6 +671,33 @@ describe('work at the same time', () => {
 });
 
 describe('a lease of an older grant', () => {
+  test('the refusal does not spend the key: the same entry imports once the older lease is acknowledged', async () => {
+    store[SHARE_MARKER_KEY] = {
+      [HOST]: {
+        account: '1234567',
+        user: 'user@example.com',
+        grant_id: GRANT,
+        take_ids: [TAKE],
+        gen: 3,
+        erased: true,
+      },
+    };
+    const key = await createShareKey('take-0000000002');
+    const entry = {
+      host: HOST,
+      take_id: 'take-0000000002',
+      grant_id: 'grant-0000000002',
+      account: '1234567',
+      user: 'user@example.com',
+      cipher: await boardEncrypt(key.pub, 'take-0000000002', blob()),
+    };
+    expect(await importShared(entry)).toMatchObject({ reason: 'older_lease_open' });
+    expect(await ackShared({ host: HOST, grant_id: GRANT, take_ids: [TAKE] })).toEqual({
+      cleared: true,
+    });
+    expect(await importShared(entry)).toEqual({ imported: true });
+  });
+
   test('is never replaced by an import of another grant until it is returned', async () => {
     store[SHARE_MARKER_KEY] = {
       [HOST]: {
@@ -673,7 +718,12 @@ describe('a lease of an older grant', () => {
       user: 'user@example.com',
       cipher: await boardEncrypt(key.pub, 'take-0000000002', blob()),
     });
-    expect(out).toEqual({ imported: false, reason: 'older_lease_open', erased: 'not_written' });
+    expect(out).toEqual({
+      imported: false,
+      reason: 'older_lease_open',
+      erased: 'not_written',
+      older_erased: true,
+    });
     expect(jar).toEqual([]);
     expect(((store[SHARE_MARKER_KEY] as any)[HOST] as any).take_ids).toEqual([TAKE]);
     // Once the board has the older report, the new grant can come in.
@@ -752,6 +802,46 @@ describe('erasing', () => {
       gen: 3,
     },
   };
+
+  describe('after a real import, told by the fingerprint and not by the user', () => {
+    const imported = async () => {
+      expect(await importShared(await payload())).toEqual({ imported: true });
+    };
+
+    test('the borrowed session is erased even where the page names no user (role chooser)', async () => {
+      await imported();
+      fetchState = 'alive';
+      fetchUser = '';
+      (globalThis.fetch as any).mockImplementation(async () => ({
+        ok: true,
+        status: 200,
+        url: `https://${HOST}/app/login/chooserole.nl`,
+        body: null,
+        text: async () => '<html>choose a role</html>',
+      }));
+      expect((await eraseShared({ host: HOST })).erased).toBe('yes');
+      expect(jar).toEqual([]);
+    });
+
+    test('a login the recipient made since, as the same user, is never erased', async () => {
+      await imported();
+      jar = [cookie('JSESSIONID', 'recipients-own-login')];
+      fetchState = 'alive';
+      const out = await eraseShared({ host: HOST });
+      expect(out).toMatchObject({ erased: 'yes', grant_id: GRANT, take_ids: [TAKE] });
+      expect(jar.map((c) => c.value)).toEqual(['recipients-own-login']);
+      expect(((await shareMarkers())[0] as any).erased).toBe(true);
+    });
+  });
+
+  test('the markers say whether the borrowed session is the one in the profile now', async () => {
+    expect(await importShared(await payload())).toEqual({ imported: true });
+    expect(await shareMarkersLive()).toMatchObject([{ host: HOST, live: true }]);
+    jar = [cookie('JSESSIONID', 'login-made-since')];
+    expect(await shareMarkersLive()).toMatchObject([{ host: HOST, live: false }]);
+    jar = [];
+    expect(await shareMarkersLive()).toMatchObject([{ host: HOST, live: false }]);
+  });
 
   test('eraseHostCookies is yes only when a re-read finds none', async () => {
     jar = [cookie('JSESSIONID', 'v'), cookie('NS_ROUTING', 'r')];

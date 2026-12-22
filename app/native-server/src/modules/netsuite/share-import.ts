@@ -159,8 +159,10 @@ export class ShareImport {
           cipher,
         });
       result = cipher ? await send() : await this.noEntry(profile, take, entry);
-      if (cipher && result?.reason === 'older_lease_open') {
-        // An erased lease of an older grant still waits for its report: send it, then try once more.
+      if (cipher && result?.reason === 'older_lease_open' && result?.older_erased === true) {
+        // An older lease that is already erased only waits for its report: send it, then try once
+        // more (the extension looked at the marker before it opened the entry, so the key is intact).
+        // A lease still in use is not ended by a new offer: the take is refused as it is.
         await this.returnShared(profile, take.account);
         result = await send();
       }

@@ -107,6 +107,11 @@ export interface NsDeps {
   vaultUsername(item: string): Promise<string>;
   /** Whether a vault item has a TOTP (never the secret); absent: not known. */
   vaultHasTotp?(item: string): Promise<boolean>;
+  /**
+   * Whether the profile's session for the host is a teammate's borrowed one (team sharing):
+   * it is never published back, never written over, and never touched. Absent: not borrowed.
+   */
+  borrowed?(profile: string, host: string): Promise<boolean>;
   connectedProfiles(): string[];
   machine: string;
   sleep(ms: number): Promise<void>;
@@ -605,6 +610,10 @@ export class NsSessionTools {
     return null;
   }
 
+  private async isBorrowed(account: NsAccount, profile: string): Promise<boolean> {
+    return (await this.deps.borrowed?.(profile, account.host).catch(() => false)) === true;
+  }
+
   /** The profile's session changed: publish it; login_at only right after a login. */
   async publishChanged(account: NsAccount, profile: string, afterLogin: boolean): Promise<Json> {
     const excluded = this.isExcluded(account, profile);
@@ -764,6 +773,7 @@ export class NsSessionTools {
   /** POST /touch for the profile's session: matched true/false, or null without a session. */
   async touch(account: NsAccount, profile: string): Promise<boolean | null> {
     if (this.isExcluded(account, profile)) return null;
+    if (this.deps.borrowed && (await this.isBorrowed(account, profile))) return null;
     const fp = await this.localFingerprint(account, profile);
     if (!fp) return null;
     const answer = await this.deps.store.request('POST', '/touch', {
@@ -800,6 +810,13 @@ export class NsSessionTools {
     secrets: string[],
     pickAmbiguous = true,
   ): Promise<Json> {
+    if (this.deps.borrowed && (await this.isBorrowed(account, profile))) {
+      return {
+        state: 'borrowed',
+        account: account.account,
+        note: "this profile holds a teammate's borrowed session: return it before another is written",
+      };
+    }
     let user = who.user;
     let source = who.source;
     const notes: string[] = [];
@@ -937,6 +954,13 @@ export class NsSessionTools {
   }
 
   async publish(account: NsAccount, args: Json, profile: string, secrets: string[]): Promise<Json> {
+    if (this.deps.borrowed && (await this.isBorrowed(account, profile))) {
+      return {
+        state: 'borrowed',
+        account: account.account,
+        note: "this profile holds a teammate's borrowed session, which is never published back",
+      };
+    }
     const cookies = await this.deps.readCookies(profile, account.host);
     for (const c of cookies) if (typeof c?.value === 'string') secrets.push(c.value);
     const session = sessionCookie(cookies, account.host);

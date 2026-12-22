@@ -205,6 +205,29 @@ describe('store client', () => {
     }
   });
 
+  test('a borrowed session is never published back, written over or touched', async () => {
+    const { tools, store, browser, touched } = toolsWith(
+      {
+        'POST /entry': () => ({ status: 200, body: { ok: true, stored: true, generation: 5 } }),
+        'GET /entry': () => ({ status: 404, body: { ok: false, code: 'none' } }),
+        'POST /touch': () => ({ status: 200, body: { ok: true, matched: true } }),
+      },
+      { cookies: [{ ...cookie('JSESSIONID', SECRET), hostOnly: true }] },
+      { borrowed: true },
+    );
+    const account = { account: '1234567_SB2', host: HOST } as any;
+    for (const name of ['netsuite_session_publish', 'netsuite_session_ensure']) {
+      const out = parse(await tools.call(name, { account: '1234567_SB2' }, 'work'));
+      expect(out.state).toBe('borrowed');
+      expect(JSON.stringify(out)).not.toContain(SECRET);
+    }
+    expect(await tools.publishChanged(account, 'work', false)).toMatchObject({ state: 'borrowed' });
+    expect(await tools.touch(account, 'work')).toBeNull();
+    expect(store.calls).toEqual([]);
+    expect(browser.written).toEqual([]);
+    expect(touched).not.toContain('writeCookies');
+  });
+
   test('4xx answers keep their code; logs carry method, path, status and time only', async () => {
     const { fetchFn } = fakeStore({
       'POST /entry': () => ({ status: 409, body: { ok: false, code: 'dead_fp', message: 'x' } }),
@@ -240,6 +263,7 @@ function toolsWith(
     vaultUris?: string[];
     totp?: boolean | 'throw';
     policy?: NsPolicy;
+    borrowed?: boolean;
   } = {},
 ) {
   const store = fakeStore(routes);
@@ -260,6 +284,7 @@ function toolsWith(
       () => [],
     ),
     ...(opts.policy ? { config: () => opts.policy! } : {}),
+    ...(opts.borrowed ? { borrowed: async () => true } : {}),
     readCookies: async () => {
       touched.push('readCookies');
       return b.cookies;

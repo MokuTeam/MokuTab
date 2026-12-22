@@ -59,6 +59,11 @@ function liveTools(): NsSessionTools {
         const data = await ask(profile, NativeMessageType.NS_COOKIES_READ, { host });
         return Array.isArray(data?.cookies) ? (data.cookies as NsCookie[]) : [];
       },
+      borrowed: async (profile, host) => {
+        const data = await ask(profile, NativeMessageType.NS_SHARE_MARKERS, {});
+        const list: any[] = Array.isArray(data?.markers) ? data.markers : [];
+        return list.some((m) => m?.host === host && m?.live === true);
+      },
       writeCookies: async (profile, host, cookies) => {
         const data = await ask(profile, NativeMessageType.NS_COOKIES_WRITE, { host, cookies });
         return typeof data?.written === 'number' ? data.written : 0;
