@@ -400,7 +400,7 @@ describe('an erased lease the board no longer knows', () => {
     const calls: any[] = [];
     const acks: any[] = [];
     const { share } = build({
-      store: storeAnswering({ kind: 'error', status: 404, code: 'no_borrow', body: {} }, calls),
+      store: storeAnswering({ kind: 'error', status: 404, code: 'none', body: {} }, calls),
       ack: async (...args: any[]) => void acks.push(args),
     });
     expect(await share.returnShared('work', '1234567')).toEqual({ erased: 'yes', reported: false });
@@ -411,6 +411,8 @@ describe('an erased lease the board no longer knows', () => {
     for (const answer of [
       { kind: 'no_store', reason: 'down' },
       { kind: 'error', status: 401, code: 'auth', body: {} },
+      { kind: 'error', status: 409, code: 'share_off', body: {} },
+      { kind: 'error', status: 404, code: 'http_404', body: {} },
       { kind: 'error', status: 500, code: 'x', body: {} },
     ]) {
       const acks: any[] = [];
@@ -455,7 +457,7 @@ describe('an erased lease the board no longer knows', () => {
             };
           if (route === '/shared/return') {
             blocked = false;
-            return { kind: 'error', status: 404, code: 'no_borrow', body: {} };
+            return { kind: 'error', status: 404, code: 'none', body: {} };
           }
           return { kind: 'ok', status: 200, body: {} };
         },

@@ -69,10 +69,11 @@ function cleanPending(raw: any): PendingTake | null {
  * is already erased here that is final: waiting for an `ok` would keep the marker, and with it
  * every later grant of this account, out for good. A busy or absent board (503, timeout) is not.
  */
-export function boardClosed(answer: { kind: string; status?: number }): boolean {
+export function boardClosed(answer: { kind: string; status?: number; code?: string }): boolean {
   return (
     answer.kind === 'ok' ||
-    (answer.kind === 'error' && [404, 409, 410].includes(Number(answer.status)))
+    (answer.kind === 'error' &&
+      (answer.status === 410 || (answer.status === 404 && answer.code === 'none')))
   );
 }
 

@@ -77,10 +77,11 @@ function bodyOf(answer: { kind: string; body?: any }): any {
 }
 
 /** The board has nothing to close, or took the answer: nothing is waiting on this report. */
-function boardClosed(answer: { kind: string; status?: number }): boolean {
+function boardClosed(answer: { kind: string; status?: number; code?: string }): boolean {
   return (
     answer.kind === 'ok' ||
-    (answer.kind === 'error' && [404, 409, 410].includes(Number(answer.status)))
+    (answer.kind === 'error' &&
+      (answer.status === 410 || (answer.status === 404 && answer.code === 'none')))
   );
 }
 
