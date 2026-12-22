@@ -906,13 +906,48 @@ describe('erasing', () => {
     expect(jar).toEqual([]);
   });
 
+  test('a login of a person on a page that names nobody is not erased, nor written over', async () => {
+    await importShared(await payload());
+    jar = [cookie('JSESSIONID', 'persons-own-login')];
+    fetchState = 'alive';
+    fetchUser = '';
+    const out: any = await eraseShared({ host: HOST });
+    expect(out.erased).toBe('unknown');
+    expect(jar.map((c) => c.value)).toEqual(['persons-own-login']);
+    expect(await importShared(await payload({}, blob(), 'take-0000000002'))).toMatchObject({
+      imported: false,
+      reason: 'foreign_session',
+    });
+    expect(jar.map((c) => c.value)).toEqual(['persons-own-login']);
+  });
+
+  test('a login finished while the probe runs is not erased', async () => {
+    await importShared(await payload());
+    jar = [cookie('JSESSIONID', 'login-page-leftover')];
+    fetchState = 'dead';
+    let release!: () => void;
+    probeGate = new Promise<void>((resolve) => (release = resolve));
+    const erasing = eraseShared({ host: HOST });
+    await new Promise((r) => setTimeout(r, 10));
+    jar = [cookie('JSESSIONID', 'login-just-finished')];
+    release();
+    const out: any = await erasing;
+    expect(out.erased).toBe('unknown');
+    expect(jar.map((c) => c.value)).toEqual(['login-just-finished']);
+  });
+
   test('the markers say whether the borrowed session is the one in the profile now', async () => {
     expect(await importShared(await payload())).toEqual({ imported: true });
     expect(await shareMarkersLive()).toMatchObject([{ host: HOST, live: true }]);
     await noteLoginSeen(HOST);
     jar = [cookie('JSESSIONID', 'login-made-since')];
     fetchState = 'alive';
+    // Not told apart from the borrowed session: it stays guarded.
+    expect(await shareMarkersLive()).toMatchObject([{ host: HOST, live: true }]);
+    // Another user alive is the person's own login: not guarded.
+    fetchUser = 'other@example.com';
     expect(await shareMarkersLive()).toMatchObject([{ host: HOST, live: false }]);
+    fetchUser = 'user@example.com';
     jar = [];
     expect(await shareMarkersLive()).toMatchObject([{ host: HOST, live: false }]);
   });

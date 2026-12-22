@@ -831,7 +831,7 @@ describe('a borrowed session learns of a login page', () => {
     ['the two-factor step', '/app/login/loginchallenge.nl', true],
     ['the role chooser of a live session', '/app/login/secure/chooserole.nl', false],
     ['the role switch', '/app/login/secure/changerole.nl', false],
-    ['the role step after a login', '/app/login/secure/authenticaterole.nl', false],
+    ['the role step after a login', '/app/login/secure/authenticaterole.nl', true],
     ['a page of the work', '/app/center/card.nl', false],
   ])('%s', async (_name, path, seen) => {
     const h = harness();

@@ -331,9 +331,10 @@ export class ShareImport {
     if (open && !this.isImporting(open)) {
       // A newer take of this grant has been imported meanwhile: its ids are in the live marker, and
       // erasing now would end the session just taken. Its own `yes` closes these ids.
-      if (await this.supersededBy(profile, host, grantId, body)) {
-        return { answer, body, superseded: true };
-      }
+      const newer = await this.supersededBy(profile, host, grantId, body);
+      if (newer === 'yes') return { answer, body, superseded: true };
+      // The marker could not be read: not erased now, the report stays and is sent again.
+      if (newer === 'unknown') return { answer, body, superseded: false };
       const again = await this.eraseOnly(profile, host, grantId);
       if (again.erased === 'yes') {
         const ids = [...new Set([...(Array.isArray(body.take_ids) ? body.take_ids : []), ...open])];
@@ -351,13 +352,14 @@ export class ShareImport {
     host: string,
     grantId: string,
     body: Record<string, any>,
-  ): Promise<boolean> {
+  ): Promise<'yes' | 'no' | 'unknown'> {
     try {
+      if (!this.deps.markers) return 'no';
       const named = new Set<string>(
         (Array.isArray(body.take_ids) ? body.take_ids : []).map(String),
       );
       const markers = (await this.deps.markers?.(profile)) ?? [];
-      return markers.some(
+      const newer = markers.some(
         (m) =>
           m?.host === host &&
           m?.grant_id === grantId &&
@@ -365,9 +367,9 @@ export class ShareImport {
           Array.isArray(m?.take_ids) &&
           (m.take_ids as unknown[]).some((id) => !named.has(String(id))),
       );
+      return newer ? 'yes' : 'no';
     } catch {
-      // Cannot tell: not erasing is the safe side, and the store's erase job comes anyway.
-      return true;
+      return 'unknown';
     }
   }
 

@@ -42,9 +42,10 @@ export interface ShareMarker {
   /** First 8 hex of the SHA-256 of the borrowed JSESSIONID (never the value): tells it from a later login. */
   fp?: string;
   /**
-   * A login page was visited in this profile after the import: a person logged in, so a session
-   * cookie that is not the borrowed one is theirs. Without it, a changed JSESSIONID is the
-   * borrowed session itself (NetSuite replaces it while a session is in use).
+   * A login page was visited in this profile after the import. A session that is not the borrowed
+   * one, of the same user, then cannot be told from the person's own login (unknown, never
+   * erased). Without it, the same user under another value is the borrowed session replaced by
+   * NetSuite, which it does while a session is in use.
    */
   login_since?: true;
   /** Everything of this lease was erased here; the board has not confirmed the report yet. */
@@ -224,9 +225,10 @@ export async function shareMarkersLive(): Promise<
     Object.entries(markers).map(async ([host, marker]) => ({
       ...marker,
       host,
+      // A session that cannot be told counts as the borrowed one here: this guards publishing it.
       live:
         marker.erased !== true &&
-        (await currentSession(host, marker).catch(() => 'unknown')) === 'ours',
+        ['ours', 'unknown'].includes(await currentSession(host, marker).catch(() => 'unknown')),
     })),
   );
 }
@@ -273,6 +275,28 @@ export interface EraseResult {
  * gone. A marker without an fp (no session cookie in the entry) falls back to the user: `ours`
  * is a dead session or the marker's user, `other` another user, `unknown` not told.
  */
+/** The fingerprints of the JSESSIONIDs in the profile now, sorted. */
+async function jsessionFps(host: string): Promise<string[]> {
+  const present = (await chrome.cookies.getAll({ domain: host })).filter((c) => ofHost(c, host));
+  const values = present.filter((c) => /^JSESSIONID$/i.test(c.name) && c.value).map((c) => c.value);
+  return (await Promise.all(values.map((v) => sessionFp(v)))).sort();
+}
+
+/**
+ * The session as `currentSession` says, but only if the profile's session did not change while
+ * the probe ran: a person finishing a login meanwhile must not have the new session erased. A
+ * change that leaves the borrowed fingerprint in place, or no change, is trusted.
+ */
+async function settledSession(host: string, marker: ShareMarker) {
+  const before = await jsessionFps(host);
+  const session = await currentSession(host, marker);
+  if (session !== 'ours') return session;
+  const after = await jsessionFps(host);
+  const same_ = before.length === after.length && before.every((f, i) => f === after[i]);
+  if (same_ || (marker.fp && after.includes(marker.fp))) return session;
+  return 'unknown' as const;
+}
+
 async function currentSession(
   host: string,
   marker: ShareMarker,
@@ -292,7 +316,9 @@ async function currentSession(
   if (probe.state === 'alive' && user && !same(user, marker.user)) {
     return marker.fp ? 'replaced' : 'other';
   }
-  // The same user (or one the page does not name) under another value: NetSuite replacing the
+  // A page that names nobody (a role chooser) says nothing about whose session it is.
+  if (probe.state === 'alive' && !user && marker.fp) return 'unknown';
+  // The same user under another value: NetSuite replacing the
   // borrowed session, or the person's own login as that user. After a login page was seen it
   // cannot be told, so nothing is said or erased.
   if (probe.state === 'alive' && marker.fp && marker.login_since === true) return 'unknown';
@@ -337,7 +363,7 @@ async function eraseNow(payload: any): Promise<EraseResult> {
   // Already erased and only the report is outstanding: whatever is in the profile now is
   // somebody's own session (a person who logged in since), so it is not touched.
   if (marker.erased === true) return { erased: 'yes', ...meta };
-  const session = await currentSession(host, marker);
+  const session = await settledSession(host, marker);
   if (session === 'other' || session === 'unknown') return { erased: 'unknown', ...meta };
   if (session === 'replaced') {
     // The borrowed session is not in the profile any more, and what is there is a person's own
@@ -518,7 +544,7 @@ async function importNow(payload: ShareImportPayload): Promise<ShareImportResult
     // Our import of this grant: still what is there? A person who logged in since, or a profile
     // that cannot be checked, is no reason to refuse by itself: the profile is looked at like any
     // other one (a dead session, say the leftover of a login page, is cleared).
-    const session = marker && own ? await currentSession(host, marker) : 'other';
+    const session = marker && own ? await settledSession(host, marker) : 'other';
     if (session === 'replaced' || session === 'other' || session === 'unknown') {
       const probe = await probeNsSession({ host }).catch(() => ({ state: 'unknown' as const }));
       if (probe.state !== 'dead') {

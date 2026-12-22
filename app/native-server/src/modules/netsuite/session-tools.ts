@@ -611,7 +611,8 @@ export class NsSessionTools {
   }
 
   private async isBorrowed(account: NsAccount, profile: string): Promise<boolean> {
-    return (await this.deps.borrowed?.(profile, account.host).catch(() => false)) === true;
+    // An answer that did not come is not "not borrowed": the session is not written or published then.
+    return (await this.deps.borrowed?.(profile, account.host).catch(() => true)) === true;
   }
 
   /** The profile's session changed: publish it; login_at only right after a login. */

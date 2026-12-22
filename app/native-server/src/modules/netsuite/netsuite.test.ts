@@ -228,6 +228,20 @@ describe('store client', () => {
     expect(touched).not.toContain('writeCookies');
   });
 
+  test('a borrowed check that does not answer is not "not borrowed": nothing is published', async () => {
+    const { tools, store, browser } = toolsWith(
+      {
+        'POST /entry': () => ({ status: 200, body: { ok: true, stored: true, generation: 5 } }),
+      },
+      { cookies: [{ ...cookie('JSESSIONID', SECRET), hostOnly: true }] },
+      { borrowed: 'throw' },
+    );
+    const account = { account: '1234567_SB2', host: HOST } as any;
+    expect(await tools.publishChanged(account, 'work', false)).toMatchObject({ state: 'borrowed' });
+    expect(store.calls).toEqual([]);
+    expect(browser.written).toEqual([]);
+  });
+
   test('the two polls log only when they fail', async () => {
     const { fetchFn } = fakeStore({
       'GET /shared/actions': () => ({ status: 200, body: { actions: [] } }),
@@ -277,7 +291,7 @@ function toolsWith(
     vaultUris?: string[];
     totp?: boolean | 'throw';
     policy?: NsPolicy;
-    borrowed?: boolean;
+    borrowed?: boolean | 'throw';
   } = {},
 ) {
   const store = fakeStore(routes);
@@ -298,7 +312,14 @@ function toolsWith(
       () => [],
     ),
     ...(opts.policy ? { config: () => opts.policy! } : {}),
-    ...(opts.borrowed ? { borrowed: async () => true } : {}),
+    ...(opts.borrowed
+      ? {
+          borrowed: async () => {
+            if (opts.borrowed === 'throw') throw new Error('timeout');
+            return true;
+          },
+        }
+      : {}),
     readCookies: async () => {
       touched.push('readCookies');
       return b.cookies;

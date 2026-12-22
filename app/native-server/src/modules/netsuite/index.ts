@@ -61,7 +61,8 @@ function liveTools(): NsSessionTools {
         return Array.isArray(data?.cookies) ? (data.cookies as NsCookie[]) : [];
       },
       borrowed: async (profile, host) => {
-        const data = await ask(profile, NativeMessageType.NS_SHARE_MARKERS, {});
+        // The extension may probe the session (two fetches of up to 10 s): wait longer than that.
+        const data = await ask(profile, NativeMessageType.NS_SHARE_MARKERS, {}, 30_000);
         const list: any[] = Array.isArray(data?.markers) ? data.markers : [];
         return list.some((m) => m?.host === host && m?.live === true);
       },
@@ -139,7 +140,7 @@ function shareImport(): ShareImport {
           take_ids: takeIds,
         }),
       markers: async (profile) => {
-        const data = await ask(profile, NativeMessageType.NS_SHARE_MARKERS, {});
+        const data = await ask(profile, NativeMessageType.NS_SHARE_MARKERS, {}, 30_000);
         return Array.isArray(data?.markers) ? data.markers : [];
       },
       connectedProfiles: () => profileRegistry.getConnectedProfiles(),

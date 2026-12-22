@@ -842,6 +842,75 @@ describe('unsent reports meeting a newer take or a refusing store', () => {
   });
 });
 
+describe('an older report when the markers cannot be read', () => {
+  test('is not erased and not dropped: it stays to be sent again', async () => {
+    const T2 = 'take-0000000002';
+    let phase = 0;
+    let erases = 0;
+    const saved: any[] = [];
+    const { share } = build({
+      store: {
+        request: async (_m: string, route: string, options: any = {}) => {
+          if (route === '/shared/pending')
+            return {
+              kind: 'ok',
+              status: 200,
+              body: {
+                pending: [
+                  {
+                    take_id: TAKE,
+                    grant_id: GRANT,
+                    account: '1234567',
+                    user: 'u@example.com',
+                    ready: true,
+                  },
+                ],
+              },
+            };
+          if (route === '/shared/entry')
+            return {
+              kind: 'ok',
+              status: 200,
+              body: { cipher: { v: 1, epk: 'e', iv: 'i', ct: 'c' } },
+            };
+          if (route === '/shared/return') {
+            if (phase === 0) return { kind: 'no_store', reason: 'down' };
+            return {
+              kind: 'error',
+              status: 409,
+              code: 'open_takes',
+              body: { open_take_ids: [T2] },
+            };
+          }
+          return { kind: 'ok', status: 200, body: {} };
+        },
+      } as any,
+      importEntry: async () => ({
+        imported: false,
+        reason: 'write_failed',
+        erased: 'yes',
+        grant_id: GRANT,
+        take_ids: [TAKE],
+        gen: 3,
+      }),
+      erase: async () => {
+        erases += 1;
+        return { erased: 'yes', grant_id: GRANT, take_ids: [TAKE], gen: 3 };
+      },
+      reports: { load: () => [], save: (l: any[]) => void saved.splice(0, saved.length, ...l) },
+      markers: async () => {
+        if (phase === 1) throw new Error('extension did not answer');
+        return [];
+      },
+    });
+    await share.pollOnce('work');
+    phase = 1;
+    await share.pollOnce('work');
+    expect(erases).toBe(0);
+    expect(saved).toHaveLength(1);
+  });
+});
+
 describe('an unsent report across a bridge restart', () => {
   test('is kept in the store and sent by the next bridge until the board takes it', async () => {
     let saved: any[] = [];
