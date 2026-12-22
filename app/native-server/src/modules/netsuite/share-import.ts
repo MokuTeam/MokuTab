@@ -139,15 +139,7 @@ export class ShareImport {
             user: take.user,
             cipher,
           })
-        : {
-            imported: false,
-            reason: 'no_entry',
-            // The board may have released the entry even though no answer reached us.
-            erased:
-              entry.kind === 'no_store' || entry.kind === 'unconfigured'
-                ? 'unknown'
-                : 'not_written',
-          };
+        : await this.noEntry(profile, take, entry);
     } catch {
       // The extension may have written before it failed: that is not known.
       result = { imported: false, reason: 'failed', erased: 'unknown' };
@@ -172,6 +164,33 @@ export class ShareImport {
     // The marker goes only once the board has a `yes` for it.
     if (erased === 'yes' && answer.kind === 'ok')
       await this.acknowledge(profile, host, grantId, takeIds);
+  }
+
+  /**
+   * No cipher came back. `not_written` closes the take at the board, so it is said only when the
+   * extension has no trace of this take (a bridge restart forgets what it fetched, and a take
+   * that was already imported must not be reported as nothing written). A take the extension
+   * knows, or markers that cannot be read, are `unknown`, as is an answer that never arrived.
+   */
+  private async noEntry(profile: string, take: PendingTake, entry: { kind: string }) {
+    const lost = entry.kind === 'no_store' || entry.kind === 'unconfigured';
+    let erased: ErasedAnswer = lost ? 'unknown' : 'not_written';
+    if (!lost) {
+      try {
+        if (!this.deps.markers) {
+          erased = 'unknown';
+        } else {
+          const markers = await this.deps.markers(profile);
+          const traced = markers.some(
+            (m) => Array.isArray(m?.take_ids) && (m.take_ids as unknown[]).includes(take.take_id),
+          );
+          if (traced) erased = 'unknown';
+        }
+      } catch {
+        erased = 'unknown';
+      }
+    }
+    return { imported: false, reason: 'no_entry', erased };
   }
 
   /** Tell the extension the report arrived (never throws). */

@@ -627,6 +627,48 @@ describe('work at the same time', () => {
   });
 });
 
+describe('a lease of an older grant', () => {
+  test('is never replaced by an import of another grant until it is returned', async () => {
+    store[SHARE_MARKER_KEY] = {
+      [HOST]: {
+        account: '1234567',
+        user: 'user@example.com',
+        grant_id: GRANT,
+        take_ids: [TAKE],
+        gen: 3,
+        erased: true,
+      },
+    };
+    const key = await createShareKey('take-0000000002');
+    const out = await importShared({
+      host: HOST,
+      take_id: 'take-0000000002',
+      grant_id: 'grant-0000000002',
+      account: '1234567',
+      user: 'user@example.com',
+      cipher: await boardEncrypt(key.pub, 'take-0000000002', blob()),
+    });
+    expect(out).toEqual({ imported: false, reason: 'older_lease_open', erased: 'not_written' });
+    expect(jar).toEqual([]);
+    expect(((store[SHARE_MARKER_KEY] as any)[HOST] as any).take_ids).toEqual([TAKE]);
+    // Once the board has the older report, the new grant can come in.
+    expect(await ackShared({ host: HOST, grant_id: GRANT, take_ids: [TAKE] })).toEqual({
+      cleared: true,
+    });
+    const key2 = await createShareKey('take-0000000003');
+    expect(
+      await importShared({
+        host: HOST,
+        take_id: 'take-0000000003',
+        grant_id: 'grant-0000000002',
+        account: '1234567',
+        user: 'user@example.com',
+        cipher: await boardEncrypt(key2.pub, 'take-0000000003', blob()),
+      }),
+    ).toEqual({ imported: true });
+  });
+});
+
 describe('the lease', () => {
   test('caps a later date, keeps an earlier one, and gives a session cookie the end of the lease', () => {
     const out = limitToLease(

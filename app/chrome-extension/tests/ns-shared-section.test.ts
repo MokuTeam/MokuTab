@@ -95,6 +95,15 @@ describe('NsSharedSection', () => {
     await vi.waitFor(() => expect(el.querySelector('[role="status"]')).not.toBeNull());
   });
 
+  it('erased but not reported is not shown as done', async () => {
+    answers.ns_share_return = { ok: true, erased: 'yes', reported: false };
+    const el = await mountSection();
+    const buttons = el.querySelectorAll('.ns-shared-button');
+    (buttons[buttons.length - 1] as HTMLButtonElement).click();
+    await vi.waitFor(() => expect(el.querySelector('[role="status"]')).not.toBeNull());
+    expect(el.querySelector('[role="status"]')!.textContent).toBe('nsSharedReturnNotReported');
+  });
+
   it('shows nothing when there is nothing offered or borrowed', async () => {
     answers.ns_share_list = { ok: true, pending: [], borrowed: [] };
     const el = await mountSection();

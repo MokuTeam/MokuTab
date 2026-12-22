@@ -403,6 +403,11 @@ async function importNow(payload: ShareImportPayload): Promise<ShareImportResult
 
   const markers = await readMarkers();
   const marker = markers[host];
+  // A lease of another grant that was not reported yet keeps its marker: replacing it would lose
+  // the take ids its `yes` has to close. It goes when that lease is returned or acknowledged.
+  if (marker && marker.grant_id !== payload.grant_id) {
+    return { imported: false, reason: 'older_lease_open', erased: 'not_written' };
+  }
   const present = (await chrome.cookies.getAll({ domain: host })).filter((c) => ofHost(c, host));
   if (present.length) {
     const own =

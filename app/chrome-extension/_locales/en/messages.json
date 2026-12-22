@@ -356,5 +356,9 @@
   "nsSharedReturnUnknown": {
     "message": "Could not check this profile. Nothing was erased.",
     "description": "Result of returning a borrowed session"
+  },
+  "nsSharedReturnNotReported": {
+    "message": "Erased here, but the owner has not been told yet. Press Return again.",
+    "description": "Result of returning a borrowed session when the board did not get the report"
   }
 }

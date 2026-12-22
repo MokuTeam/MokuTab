@@ -117,12 +117,15 @@ async function giveBack(account: string): Promise<void> {
   busy.value = account;
   try {
     const reply = await chrome.runtime.sendMessage({ type: 'ns_share_return', account });
+    // "Erased" is not "reported": the owner keeps the hold until the board has the answer.
     const key =
       reply?.ok !== true || reply.erased === 'unknown'
         ? 'nsSharedReturnUnknown'
-        : reply.erased === 'yes'
-          ? 'nsSharedReturnYes'
-          : 'nsSharedReturnNo';
+        : reply.erased !== 'yes'
+          ? 'nsSharedReturnNo'
+          : reply.reported === true
+            ? 'nsSharedReturnYes'
+            : 'nsSharedReturnNotReported';
     results.value = { ...results.value, [account]: getMessage(key) };
   } catch {
     results.value = { ...results.value, [account]: getMessage('nsSharedReturnUnknown') };

@@ -29,6 +29,7 @@ function build(
       return { imported: true };
     },
     erase: async () => ({ erased: 'yes', grant_id: GRANT, take_ids: [TAKE], gen: 3 }),
+    markers: async () => [],
     connectedProfiles: () => ['work'],
     ...over,
   };
@@ -182,9 +183,10 @@ describe('polling a board without the route', () => {
 });
 
 describe('an entry answer that did not arrive', () => {
-  const lost = (answer: any) => {
+  const lost = (answer: any, markers?: (profile: string) => Promise<any[]>) => {
     const calls: any[] = [];
     const { share } = build({
+      markers,
       store: {
         request: async (method: string, route: string, options: any = {}) => {
           calls.push({ route, body: options.body });
@@ -219,8 +221,42 @@ describe('an entry answer that did not arrive', () => {
     expect(calls.find((c) => c.route === '/shared/return')?.body.erased).toBe('unknown');
   });
 
+  describe('after a bridge restart the take may already be imported', () => {
+    const refused = { kind: 'error', status: 409, code: 'gone', body: {} };
+    const reportOf = async (markers: any) => {
+      const { share, calls } = lost(refused, markers);
+      await share.pollOnce('work');
+      return calls.find((c) => c.route === '/shared/return')?.body.erased;
+    };
+
+    test('a take the extension has a trace of is unknown, never not_written', async () => {
+      expect(await reportOf(async () => [{ account: '1234567', take_ids: [TAKE] }])).toBe(
+        'unknown',
+      );
+    });
+
+    test('markers that cannot be read, or no way to read them, are unknown', async () => {
+      expect(
+        await reportOf(async () => {
+          throw new Error('extension gone');
+        }),
+      ).toBe('unknown');
+      expect(await reportOf(undefined)).toBe('unknown');
+    });
+
+    test('a take with no trace and an error from the board is not_written', async () => {
+      expect(
+        await reportOf(async () => [{ account: '1234567', take_ids: ['take-0000000099'] }]),
+      ).toBe('not_written');
+      expect(await reportOf(async () => [])).toBe('not_written');
+    });
+  });
+
   test('an error the board answered is not_written', async () => {
-    const { share, calls } = lost({ kind: 'error', status: 409, code: 'not_ready', body: {} });
+    const { share, calls } = lost(
+      { kind: 'error', status: 409, code: 'not_ready', body: {} },
+      async () => [],
+    );
     await share.pollOnce('work');
     expect(calls.find((c) => c.route === '/shared/return')?.body.erased).toBe('not_written');
   });
