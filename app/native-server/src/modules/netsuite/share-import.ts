@@ -296,6 +296,7 @@ export class ShareImport {
       erased,
     };
     const sent = await this.postReport(profile, host, grantId, body, erased);
+    if (sent.superseded) return;
     // The marker goes only once the board has a `yes` for it (for the ids it was sent for).
     if (erased === 'yes' && boardClosed(sent.answer))
       await this.acknowledge(profile, host, grantId, takeIds);
@@ -328,6 +329,11 @@ export class ShareImport {
     let answer = await this.deps.store.request('POST', '/shared/return', { body, profile });
     const open = erased === 'yes' ? openTakesOf(answer) : null;
     if (open && !this.isImporting(open)) {
+      // A newer take of this grant has been imported meanwhile: its ids are in the live marker, and
+      // erasing now would end the session just taken. Its own `yes` closes these ids.
+      if (await this.supersededBy(profile, host, grantId, body)) {
+        return { answer, body, superseded: true };
+      }
       const again = await this.eraseOnly(profile, host, grantId);
       if (again.erased === 'yes') {
         const ids = [...new Set([...(Array.isArray(body.take_ids) ? body.take_ids : []), ...open])];
@@ -336,7 +342,33 @@ export class ShareImport {
         answer = await this.deps.store.request('POST', '/shared/return', { body, profile });
       }
     }
-    return { answer, body };
+    return { answer, body, superseded: false };
+  }
+
+  /** Whether the marker of this grant here holds take ids the report does not name. */
+  private async supersededBy(
+    profile: string,
+    host: string,
+    grantId: string,
+    body: Record<string, any>,
+  ): Promise<boolean> {
+    try {
+      const named = new Set<string>(
+        (Array.isArray(body.take_ids) ? body.take_ids : []).map(String),
+      );
+      const markers = (await this.deps.markers?.(profile)) ?? [];
+      return markers.some(
+        (m) =>
+          m?.host === host &&
+          m?.grant_id === grantId &&
+          m?.erased !== true &&
+          Array.isArray(m?.take_ids) &&
+          (m.take_ids as unknown[]).some((id) => !named.has(String(id))),
+      );
+    } catch {
+      // Cannot tell: not erasing is the safe side, and the store's erase job comes anyway.
+      return true;
+    }
   }
 
   private async resendReports(profile: string): Promise<void> {
@@ -350,8 +382,15 @@ export class ShareImport {
         report.erased,
       );
       report.body = sent.body;
+      if (sent.superseded) {
+        this.unreported.delete(takeId);
+        this.persistReports();
+        continue;
+      }
       if (!boardClosed(sent.answer)) {
         this.persistReports();
+        // An answer with a status is that report's own trouble: the others still go.
+        if (sent.answer.kind === 'error') continue;
         return;
       }
       this.unreported.delete(takeId);

@@ -762,6 +762,86 @@ describe('a profile outside MOKUTAB_AGENT_PROFILES', () => {
   });
 });
 
+describe('unsent reports meeting a newer take or a refusing store', () => {
+  const T2 = 'take-0000000002';
+  const pendingBody = {
+    pending: [TAKE, T2].map((id) => ({
+      take_id: id,
+      grant_id: GRANT,
+      account: '1234567',
+      user: 'u@example.com',
+      ready: true,
+    })),
+  };
+  const make = (reply: (body: any, n: number) => any, markers: any[] = []) => {
+    const posts: any[] = [];
+    let erases = 0;
+    const { share } = build({
+      store: {
+        request: async (_m: string, route: string, options: any = {}) => {
+          if (route === '/shared/pending') return { kind: 'ok', status: 200, body: pendingBody };
+          if (route === '/shared/entry')
+            return {
+              kind: 'ok',
+              status: 200,
+              body: { cipher: { v: 1, epk: 'e', iv: 'i', ct: 'c' } },
+            };
+          if (route === '/shared/return') {
+            posts.push(options.body);
+            return reply(options.body, posts.length);
+          }
+          return { kind: 'ok', status: 200, body: {} };
+        },
+      } as any,
+      importEntry: async (_p, payload) => ({
+        imported: false,
+        reason: 'write_failed',
+        erased: 'yes',
+        grant_id: GRANT,
+        take_ids: [String(payload.take_id)],
+        gen: 3,
+      }),
+      erase: async () => {
+        erases += 1;
+        return { erased: 'yes', grant_id: GRANT, take_ids: [TAKE], gen: 3 };
+      },
+      markers: async () => markers,
+    });
+    return { share, posts, erases: () => erases };
+  };
+
+  test('an older report is not erased over a newer take of the grant, and is dropped', async () => {
+    const live = [{ host: '1234567.app.netsuite.com', grant_id: GRANT, take_ids: [TAKE, T2] }];
+    let phase = 0;
+    const t = make((body, n) => {
+      if (phase === 0) return { kind: 'no_store', reason: 'down' };
+      return { kind: 'error', status: 409, code: 'open_takes', body: { open_take_ids: [T2] } };
+    }, live);
+    await t.share.pollOnce('work');
+    phase = 1;
+    await t.share.pollOnce('work');
+    expect(t.erases()).toBe(0);
+    const before = t.posts.length;
+    await t.share.pollOnce('work');
+    expect(t.posts.length - before).toBeLessThanOrEqual(2);
+  });
+
+  test('a report the store refuses with a status does not hold back the others', async () => {
+    let phase = 0;
+    const t = make((body) => {
+      if (phase === 0) return { kind: 'no_store', reason: 'down' };
+      return body.take_id === TAKE
+        ? { kind: 'error', status: 400, code: 'bad', body: {} }
+        : { kind: 'ok', status: 200, body: {} };
+    });
+    await t.share.pollOnce('work');
+    phase = 1;
+    const before = t.posts.length;
+    await t.share.pollOnce('work');
+    expect(t.posts.slice(before).some((b) => b.take_id === T2)).toBe(true);
+  });
+});
+
 describe('an unsent report across a bridge restart', () => {
   test('is kept in the store and sent by the next bridge until the board takes it', async () => {
     let saved: any[] = [];

@@ -40,6 +40,7 @@ export const HEAL_WINDOW_MS = 60_000;
 const LOGIN_PATH = /\/app\/login\/|\/pages\/customerlogin|loginchallenge|\/next\/app\/login\//i;
 const LANDING_PATH =
   /^\/app\/login\/secure\/(loginrouter|enterpriselogin)\.nl$|^\/pages\/customerlogin/i;
+const ROLE_PAGE_PATH = /chooserole|changerole|authenticaterole/i;
 const LOGIN_STEP_PATH = /authenticaterole\.nl$|loginchallenge/i;
 const LOGOUT_PATH = /nllogoutnoback\.jsp$|\/logout\.nl$|customerlogout/i;
 
@@ -379,7 +380,11 @@ export class NsWatcher {
     }
     if (!host || !url) return;
     // A borrowed session in this profile learns that a person is logging in (see share.ts).
-    if (LOGIN_PATH.test(url.pathname) || LOGIN_STEP_PATH.test(url.pathname)) {
+    // The role pages belong to a live session, not to a login.
+    if (
+      (LOGIN_PATH.test(url.pathname) || LOGIN_STEP_PATH.test(url.pathname)) &&
+      !ROLE_PAGE_PATH.test(url.pathname)
+    ) {
       void noteLoginSeen(host).catch(() => undefined);
     }
     if (LOGIN_STEP_PATH.test(url.pathname)) {

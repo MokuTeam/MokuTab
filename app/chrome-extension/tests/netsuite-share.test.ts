@@ -378,7 +378,7 @@ describe('importShared', () => {
       status: 200,
       url: `https://${HOST}/app/center/card.nl`,
       body: null,
-      text: async () => `<!-- user: other@example.com -->`,
+      text: async () => `<!-- EMAIL [ other@example.com ] -->`,
     }));
     const out: any = await importShared(await payload({}, blob(), 'take-0000000002'));
     expect(out).toMatchObject({
@@ -505,7 +505,7 @@ describe('an erased lease whose report is still outstanding', () => {
       status: 200,
       url: `https://${HOST}/app/center/card.nl`,
       body: null,
-      text: async () => `<!-- user: other@example.com -->`,
+      text: async () => `<!-- EMAIL [ other@example.com ] -->`,
     }));
     expect((await eraseShared({ host: HOST })).erased).toBe('yes');
     expect(jar).toHaveLength(1);
@@ -865,15 +865,35 @@ describe('erasing', () => {
       expect(jar).toEqual([]);
     });
 
-    test('a login the recipient made since, as the same user, is never erased', async () => {
+    test('a login the recipient made since, as the same user, is never erased and not said yes', async () => {
       await imported();
       await noteLoginSeen(HOST);
       jar = [cookie('JSESSIONID', 'recipients-own-login')];
       fetchState = 'alive';
       const out = await eraseShared({ host: HOST });
-      expect(out).toMatchObject({ erased: 'yes', grant_id: GRANT, take_ids: [TAKE] });
+      expect(out.erased).toBe('unknown');
       expect(jar.map((c) => c.value)).toEqual(['recipients-own-login']);
-      expect(((await shareMarkers())[0] as any).erased).toBe(true);
+    });
+
+    test('a login as another user is left alone and the borrow is closed, seen or not', async () => {
+      for (const seen of [true, false]) {
+        jar = [];
+        for (const k of Object.keys(store)) delete store[k];
+        await imported();
+        if (seen) await noteLoginSeen(HOST);
+        jar = [cookie('JSESSIONID', 'persons-own-login')];
+        fetchState = 'alive';
+        (globalThis.fetch as any).mockImplementation(async () => ({
+          ok: true,
+          status: 200,
+          url: `https://${HOST}/app/center/card.nl`,
+          body: null,
+          text: async () => `<!-- EMAIL [ other@example.com ] -->`,
+        }));
+        const out = await eraseShared({ host: HOST });
+        expect(out).toMatchObject({ erased: 'yes', grant_id: GRANT });
+        expect(jar.map((c) => c.value)).toEqual(['persons-own-login']);
+      }
     });
   });
 
@@ -891,6 +911,7 @@ describe('erasing', () => {
     expect(await shareMarkersLive()).toMatchObject([{ host: HOST, live: true }]);
     await noteLoginSeen(HOST);
     jar = [cookie('JSESSIONID', 'login-made-since')];
+    fetchState = 'alive';
     expect(await shareMarkersLive()).toMatchObject([{ host: HOST, live: false }]);
     jar = [];
     expect(await shareMarkersLive()).toMatchObject([{ host: HOST, live: false }]);
@@ -960,7 +981,7 @@ describe('erasing', () => {
       status: 200,
       url: `https://${HOST}/app/center/card.nl`,
       body: null,
-      text: async () => `<!-- user: other@example.com -->`,
+      text: async () => `<!-- EMAIL [ other@example.com ] -->`,
     }));
     const out = await eraseShared({ host: HOST });
     expect(out.erased).toBe('unknown');

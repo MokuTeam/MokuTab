@@ -283,13 +283,19 @@ async function currentSession(
   if (marker.fp) {
     const fps = await Promise.all(sessions.map((c) => sessionFp(c.value)));
     if (fps.includes(marker.fp)) return 'ours';
-    // Another value: a person's own login if a login page was seen since the import, otherwise
-    // the borrowed session under a new value, which is still the borrowed session.
-    return marker.login_since === true ? 'replaced' : 'ours';
   }
   const probe = await probeNsSession({ host }).catch(() => ({ state: 'unknown' as const }));
   if (probe.state === 'unknown') return 'unknown';
-  if (probe.state === 'alive' && !same((probe as any).identity?.user, marker.user)) return 'other';
+  const user = probe.state === 'alive' ? (probe as any).identity?.user : undefined;
+  // Another user alive: a person's own login that no page told us about. The borrowed cookie is
+  // gone from the profile, and what is there is not touched.
+  if (probe.state === 'alive' && user && !same(user, marker.user)) {
+    return marker.fp ? 'replaced' : 'other';
+  }
+  // The same user (or one the page does not name) under another value: NetSuite replacing the
+  // borrowed session, or the person's own login as that user. After a login page was seen it
+  // cannot be told, so nothing is said or erased.
+  if (probe.state === 'alive' && marker.fp && marker.login_since === true) return 'unknown';
   return 'ours';
 }
 
