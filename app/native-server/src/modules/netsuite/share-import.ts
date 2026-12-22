@@ -96,7 +96,8 @@ export function openTakesOf(answer: {
   body?: any;
 }): string[] | null {
   if (answer.kind !== 'error' || answer.status !== 409 || answer.code !== 'open_takes') return null;
-  const open = answer.body?.open;
+  // `open_take_ids` is the store's name for it; `open` is read too.
+  const open = answer.body?.open_take_ids ?? answer.body?.open;
   if (!Array.isArray(open)) return null;
   const ids = open.filter((id: unknown): id is string => typeof id === 'string' && ID.test(id));
   return ids.length > 0 ? ids : null;

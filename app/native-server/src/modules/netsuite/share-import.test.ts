@@ -768,7 +768,7 @@ describe('a report the store answers with open takes', () => {
     kind: 'error',
     status: 409,
     code: 'open_takes',
-    body: { ok: false, open: [OPEN] },
+    body: { ok: false, open_take_ids: [OPEN] },
   };
   const setup = (answers: any[], extra: Partial<ShareImportDeps> = {}) => {
     const posts: any[] = [];

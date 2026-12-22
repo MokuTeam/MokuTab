@@ -457,7 +457,7 @@ describe('pollOnce', () => {
           if (route === '/shared/actions/result') {
             posts.push(options.body);
             return posts.length === 1
-              ? { kind: 'error', status: 409, code: 'open_takes', body: { open: [open] } }
+              ? { kind: 'error', status: 409, code: 'open_takes', body: { open_take_ids: [open] } }
               : { kind: 'ok', status: 200, body: {} };
           }
           return { kind: 'ok', status: 200, body: {} };
