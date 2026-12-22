@@ -158,11 +158,6 @@ export class ShareActions {
   }
 }
 
-/**
- * The real copy check: one GET with the copy as its only cookies, redirects not
- * followed, through this process (not a browser tool that would write a network
- * log). Rejected = a redirect to a login page, or a login form in the answer.
- */
 /** The path of a redirect target on the account host, or null for anything else (another host, bad URL). */
 function redirectPath(location: string, host: string): string | null {
   try {
@@ -173,6 +168,11 @@ function redirectPath(location: string, host: string): string | null {
   }
 }
 
+/**
+ * The real copy check: one GET with the copy as its only cookies, redirects not
+ * followed, through this process (not a browser tool that would write a network
+ * log). Rejected = a redirect to a login page, or a login form in the answer.
+ */
 export async function tryCopyAgainstNetSuite(
   host: string,
   cookies: NsCookie[],
