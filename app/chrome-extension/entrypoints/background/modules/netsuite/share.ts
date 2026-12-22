@@ -255,6 +255,21 @@ function same(a: unknown, b: unknown): boolean {
   );
 }
 
+/** No imported cookie outlives the lease: expirationDate is capped to now + lease_s (seconds). */
+export function limitToLease(
+  cookies: NsCookie[],
+  leaseS: unknown,
+  nowS: number = Date.now() / 1000,
+): NsCookie[] {
+  if (typeof leaseS !== 'number' || !Number.isFinite(leaseS) || leaseS <= 0) return cookies;
+  const cap = nowS + leaseS;
+  return cookies.map((c) =>
+    typeof c.expirationDate === 'number' && c.expirationDate > cap
+      ? { ...c, expirationDate: cap }
+      : c,
+  );
+}
+
 /**
  * ns_share_import: open the entry, check it against the grant, and write it
  * unless this profile has a session that is not our own earlier import.
@@ -307,7 +322,8 @@ export async function importShared(payload: ShareImportPayload): Promise<ShareIm
   await writeMarkers(markers);
   let written = 0;
   try {
-    written = (await writeNsCookies({ host, cookies })).written;
+    written = (await writeNsCookies({ host, cookies: limitToLease(cookies, blob.lease_s) }))
+      .written;
   } catch {
     written = 0;
   }

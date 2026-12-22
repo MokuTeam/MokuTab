@@ -20,7 +20,7 @@ export const NS_STORE_TOKEN_FILE = 'ns-store-token';
 export const NS_STORE_URL_ENV = 'MOKUTAB_NS_STORE_URL';
 export const DEFAULT_NS_STORE_URL = 'http://127.0.0.1:12422/api/ns-sessions';
 /** What this MokuTab can do for team sharing, sent as X-NS-Store-Caps (the board checks it before a Take). */
-export const NS_STORE_CAPS = ['share-policy', 'whoami', 'logout-confirm'];
+export const NS_STORE_CAPS = ['share-policy', 'whoami', 'logout-confirm', 'erase', 'import'];
 export const NS_STORE_TIMEOUT_MS = 4_000;
 export const NS_STORE_BACKOFF_MS = 30_000;
 

@@ -11,6 +11,7 @@ import {
   eraseShared,
   forgetShareKeys,
   importShared,
+  limitToLease,
   KEY_TTL_MS,
   openSharedEntry,
   SHARE_MARKER_KEY,
@@ -335,6 +336,45 @@ describe('importShared', () => {
     });
     expect(jar).toEqual([]);
     expect(await shareMarkers()).toEqual([]);
+  });
+});
+
+describe('the lease', () => {
+  test('caps a later expirationDate, leaves earlier ones and session cookies alone', () => {
+    const out = limitToLease(
+      [
+        { ...cookie('A', 'v'), expirationDate: 5000 },
+        { ...cookie('B', 'v'), expirationDate: 100 },
+        cookie('C', 'v'),
+      ],
+      1000,
+      1000,
+    );
+    expect(out.map((c) => c.expirationDate)).toEqual([2000, 100, undefined]);
+  });
+
+  test.each([undefined, 0, -5, NaN, '3600'])('a lease of %s changes nothing', (lease) => {
+    const input = [{ ...cookie('A', 'v'), expirationDate: 5000 }];
+    expect(limitToLease(input, lease as any, 1000)).toEqual(input);
+  });
+
+  test('an import writes the capped cookies', async () => {
+    const far = Date.now() / 1000 + 10 * 24 * 3600;
+    const key = await createShareKey(TAKE);
+    const b = blob({
+      lease_s: 3600,
+      cookies: [{ ...cookie('JSESSIONID', SECRET), expirationDate: far }],
+    });
+    const set = (globalThis as any).chrome.cookies.set;
+    await importShared({
+      host: HOST,
+      take_id: TAKE,
+      grant_id: GRANT,
+      account: '1234567',
+      user: 'user@example.com',
+      cipher: await boardEncrypt(key.pub, TAKE, b),
+    });
+    expect(set.mock.calls[0][0].expirationDate).toBeLessThan(Date.now() / 1000 + 3700);
   });
 });
 

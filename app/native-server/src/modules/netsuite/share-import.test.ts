@@ -181,6 +181,51 @@ describe('polling a board without the route', () => {
   });
 });
 
+describe('an entry answer that did not arrive', () => {
+  const lost = (answer: any) => {
+    const calls: any[] = [];
+    const { share } = build({
+      store: {
+        request: async (method: string, route: string, options: any = {}) => {
+          calls.push({ route, body: options.body });
+          if (route === '/shared/pending') {
+            return {
+              kind: 'ok',
+              status: 200,
+              body: {
+                pending: [
+                  {
+                    take_id: TAKE,
+                    grant_id: GRANT,
+                    account: '1234567',
+                    user: 'u@example.com',
+                    ready: true,
+                  },
+                ],
+              },
+            };
+          }
+          if (route === '/shared/entry') return answer;
+          return { kind: 'ok', status: 200, body: {} };
+        },
+      } as any,
+    });
+    return { share, calls };
+  };
+
+  test('a lost answer is unknown: the board may already count the cookies as given', async () => {
+    const { share, calls } = lost({ kind: 'no_store', reason: 'timeout' });
+    await share.pollOnce('work');
+    expect(calls.find((c) => c.route === '/shared/return')?.body.erased).toBe('unknown');
+  });
+
+  test('an error the board answered is not_written', async () => {
+    const { share, calls } = lost({ kind: 'error', status: 409, code: 'not_ready', body: {} });
+    await share.pollOnce('work');
+    expect(calls.find((c) => c.route === '/shared/return')?.body.erased).toBe('not_written');
+  });
+});
+
 describe('returnShared', () => {
   test('erases and reports yes with every take id of the lease', async () => {
     const { share, calls } = build();

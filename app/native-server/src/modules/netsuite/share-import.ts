@@ -137,7 +137,15 @@ export class ShareImport {
             user: take.user,
             cipher,
           })
-        : { imported: false, reason: 'no_entry', erased: 'not_written' };
+        : {
+            imported: false,
+            reason: 'no_entry',
+            // The board may have released the entry even though no answer reached us.
+            erased:
+              entry.kind === 'no_store' || entry.kind === 'unconfigured'
+                ? 'unknown'
+                : 'not_written',
+          };
     } catch {
       // The extension may have written before it failed: that is not known.
       result = { imported: false, reason: 'failed', erased: 'unknown' };
