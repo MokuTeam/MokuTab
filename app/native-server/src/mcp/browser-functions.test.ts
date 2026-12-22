@@ -275,6 +275,45 @@ describe('chrome_fn_run', () => {
     expect(forced.status).toBe('ok');
   });
 
+  test('a preview in one profile cannot be confirmed or cancelled once the session is locked elsewhere', async () => {
+    await save(sendFn);
+    const preview = body(
+      await call(FN_RUN_TOOL, { name: 'acme.case.send', params: { id: 1, text: 'hi' } }),
+    );
+    expect(preview.status).toBe('preview');
+    const locked = { callProfile: null, sessionProfile: 'agent', sessionLocked: true };
+
+    const confirm = await handleFnToolCall(
+      FN_RUN_TOOL,
+      { run_id: preview.run_id, confirm: true },
+      locked,
+      deps,
+    );
+    expect(confirm.isError).toBe(true);
+    expect(body(confirm)).toMatch(/ProfileLocked.*"agent".*"work"/);
+    const cancel = await handleFnToolCall(
+      FN_RUN_TOOL,
+      { run_id: preview.run_id, cancel: true },
+      locked,
+      deps,
+    );
+    expect(body(cancel)).toMatch(/ProfileLocked/);
+    expect(browser.tabs.get(preview.window.tabId)?.page.sent).toBeUndefined();
+    expect(browser.closed).toEqual([]);
+
+    // The refusal keeps the run: the lock lifted (or the right profile), the confirm commits.
+    const sameProfile = { callProfile: null, sessionProfile: 'work', sessionLocked: true };
+    const done = body(
+      await handleFnToolCall(
+        FN_RUN_TOOL,
+        { run_id: preview.run_id, confirm: true },
+        sameProfile,
+        deps,
+      ),
+    );
+    expect(done.status).toBe('ok');
+  });
+
   test('a write may commit in one call, and reports its preview with the result', async () => {
     await save({ ...sendFn, name: 'acme.case.note', kind: 'write', dedupe_key: undefined });
     const out = body(

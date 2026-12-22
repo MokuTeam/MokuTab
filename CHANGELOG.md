@@ -8,6 +8,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) co
 
 ### Fixed
 
+- **`chrome_fn_run` follow-ups respect the session lock.** A run continued with `run_id` (confirm, resume or cancel) used the profile it started in without checking the lock set by `chrome_switch_profile`, so a preview made in `work` could still be committed after the session was locked to `agent`. The follow-up now fails with `ProfileLocked`, keeps the run, and also rechecks the profile allowlist.
 - **The welcome page opens once per profile.** Chrome reports an extension loaded with `--load-extension` as a new install on every browser start, so each start opened another welcome tab and session restore piled them up. A flag in `chrome.storage.local` now decides. A profile that gets the extension as an update never sees the page; one that loads it from the command line sees it once more after the update, then never again.
 
 ## bridge 2.14.0 · shared 2.14.0 (2026-12-18)

@@ -610,10 +610,8 @@ async function handleSave(
 // run
 // ---------------------------------------------------------------------------
 
-function pickProfile(def: FnDefinition, ctx: FnCallContext, deps: FnDeps): string {
-  const profile =
-    ctx.callProfile || def.target.profile || ctx.sessionProfile || deps.activeProfile();
-  if (!profile) throw new Error('no Chrome profile is connected');
+/** The allowlist and the session lock, for a new run and for the follow-up of a stored one. */
+function assertProfileUsable(profile: string, ctx: FnCallContext): void {
   assertProfileAllowed(profile);
   if (ctx.sessionLocked && ctx.sessionProfile && profile !== ctx.sessionProfile) {
     throw new Error(
@@ -621,6 +619,13 @@ function pickProfile(def: FnDefinition, ctx: FnCallContext, deps: FnDeps): strin
         `use profile "${profile}". Nothing was sent to the browser.`,
     );
   }
+}
+
+function pickProfile(def: FnDefinition, ctx: FnCallContext, deps: FnDeps): string {
+  const profile =
+    ctx.callProfile || def.target.profile || ctx.sessionProfile || deps.activeProfile();
+  if (!profile) throw new Error('no Chrome profile is connected');
+  assertProfileUsable(profile, ctx);
   if (!deps.connectedProfiles().includes(profile)) {
     throw new Error(
       `profile "${profile}" is not connected (connected: ${JSON.stringify(deps.connectedProfiles())})`,
@@ -735,6 +740,12 @@ async function handleRun(
         `unknown or expired run_id ${runId} (previews and pauses keep their window for ` +
           `${PENDING_TTL_MS / 60000} minutes). Start again without run_id.`,
       );
+    }
+    // The run keeps the profile it started in; a lock set since then still applies to it.
+    try {
+      assertProfileUsable(run.profile, ctx);
+    } catch (err) {
+      return errorResult(err instanceof Error ? err.message : String(err));
     }
     ctx.onActionMeta?.({
       fn: run.state.def.name,
