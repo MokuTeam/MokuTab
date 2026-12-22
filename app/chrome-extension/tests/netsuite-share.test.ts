@@ -299,7 +299,7 @@ describe('importShared', () => {
     expect(await importShared(await payload({}, blob(), 'take-0000000002'))).toMatchObject({
       imported: false,
       reason: 'erase_failed',
-      erased: 'no',
+      erased: 'not_written',
     });
   });
 
@@ -335,7 +335,12 @@ describe('importShared', () => {
       text: async () => `<!-- user: other@example.com -->`,
     }));
     const out: any = await importShared(await payload({}, blob(), 'take-0000000002'));
-    expect(out).toMatchObject({ imported: false, reason: 'foreign_session', erased: 'unknown' });
+    expect(out).toMatchObject({
+      imported: false,
+      reason: 'foreign_session',
+      erased: 'not_written',
+    });
+    expect(out.take_ids).toBeUndefined();
     expect(jar.map((c) => c.value)).toEqual(['persons-own-session']);
   });
 
@@ -344,9 +349,11 @@ describe('importShared', () => {
     fetchState = 'unknown';
     expect(await importShared(await payload({}, blob(), 'take-0000000002'))).toMatchObject({
       imported: false,
-      erased: 'unknown',
+      erased: 'not_written',
     });
     expect(jar.length).toBeGreaterThan(0);
+    // The earlier lease keeps its marker, and the refused take is not in it.
+    expect((await shareMarkers())[0].take_ids).toEqual([TAKE]);
   });
 
   test.each([undefined, 0, -1, 'x', NaN])('a lease of %s imports nothing', async (lease) => {
@@ -462,7 +469,7 @@ describe('an erased lease whose report is still outstanding', () => {
     expect(((store[SHARE_MARKER_KEY] as any)[HOST] as any).take_ids).toEqual([TAKE]);
   });
 
-  test('a new import into a clean profile keeps the take ids and clears the flag', async () => {
+  test('a new import into a clean profile starts from its own take id and clears the flag', async () => {
     await erasedAndUnreported();
     const key = await createShareKey('take-0000000002');
     const out = await importShared({
@@ -475,7 +482,7 @@ describe('an erased lease whose report is still outstanding', () => {
     });
     expect(out).toEqual({ imported: true });
     const now = (await shareMarkers())[0] as any;
-    expect(now.take_ids).toEqual([TAKE, 'take-0000000002']);
+    expect(now.take_ids).toEqual(['take-0000000002']);
     expect(now.erased).toBeUndefined();
   });
 
@@ -560,7 +567,7 @@ describe('work at the same time', () => {
     await erasing;
     expect(await importing).toEqual({ imported: true });
     const now = (store[SHARE_MARKER_KEY] as any)[HOST];
-    expect(now.take_ids).toEqual([TAKE, 'take-0000000002']);
+    expect(now.take_ids).toEqual(['take-0000000002']);
     expect(now.erased).toBeUndefined();
     expect(jar.some((c) => c.name === 'JSESSIONID')).toBe(true);
   });

@@ -359,6 +359,26 @@ describe('pollOnce', () => {
     expect(acks).toEqual([]);
   });
 
+  test('a refused result post says nothing about the lease: 404 none keeps the marker', async () => {
+    const acks: string[] = [];
+    const refused = build({
+      erase: async () => ({ erased: 'yes', grant_id: 'g1', take_ids: ['t1'], gen: 3 }),
+      ack: async (_p, _host, grant) => void acks.push(grant),
+      store: {
+        request: async (_m: string, route: string) =>
+          route === '/shared/actions'
+            ? {
+                kind: 'ok',
+                status: 200,
+                body: { actions: [{ id: 'e1', type: 'erase', account: '1234567' }] },
+              }
+            : { kind: 'error', status: 404, code: 'none', body: {} },
+      } as any,
+    });
+    await refused.actions.pollOnce('work');
+    expect(acks).toEqual([]);
+  });
+
   test('an erase that throws is unknown, and without the dependency it is refused', async () => {
     const thrower = build({
       erase: async () => {

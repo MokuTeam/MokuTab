@@ -76,15 +76,6 @@ function bodyOf(answer: { kind: string; body?: any }): any {
   return answer.kind === 'ok' ? answer.body : null;
 }
 
-/** The board has nothing to close, or took the answer: nothing is waiting on this report. */
-function boardClosed(answer: { kind: string; status?: number; code?: string }): boolean {
-  return (
-    answer.kind === 'ok' ||
-    (answer.kind === 'error' &&
-      (answer.status === 410 || (answer.status === 404 && answer.code === 'none')))
-  );
-}
-
 export class ShareActions {
   private readonly quietUntil = new Map<string, number>();
 
@@ -111,10 +102,10 @@ export class ShareActions {
         body: result,
         profile,
       });
-      // An erase the board has a `yes` for, or no lease to close, is done: the marker can go.
+      // An erase the board has a `yes` for is done (a refused result post says nothing about the lease): the marker can go.
       if (
         job.type === 'erase' &&
-        boardClosed(posted) &&
+        posted.kind === 'ok' &&
         result.erased === 'yes' &&
         typeof result.grant_id === 'string'
       ) {

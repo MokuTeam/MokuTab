@@ -423,15 +423,22 @@ async function importNow(payload: ShareImportPayload): Promise<ShareImportResult
     // since, or a profile that cannot be checked, is left alone.
     const session = await currentSession(host, marker);
     if (session === 'other' || session === 'unknown') {
-      return { imported: false, reason: 'foreign_session', erased: 'unknown', ...traceOf(marker) };
+      // Nothing was written for THIS take, whatever became of the earlier lease: say so, or the
+      // board holds a take the marker does not know for good (the earlier lease keeps its marker).
+      return { imported: false, reason: 'foreign_session', erased: 'not_written' };
     }
     const erased = await eraseHostCookies(host);
     if (erased !== 'yes') {
-      return { imported: false, reason: 'erase_failed', erased, ...traceOf(marker) };
+      return { imported: false, reason: 'erase_failed', erased: 'not_written' };
     }
   }
 
-  const take_ids = marker && marker.grant_id === payload.grant_id ? [...marker.take_ids] : [];
+  // The ids of an erased lease are not carried over: its report was made (or is made by its own
+  // return), and a later `yes` naming them again would be refused by the board as unknown.
+  const take_ids =
+    marker && marker.grant_id === payload.grant_id && marker.erased !== true
+      ? [...marker.take_ids]
+      : [];
   // The marker is kept first: a write that dies half way still has a trace to erase by.
   markers[host] = {
     account: payload.account.trim().toUpperCase(),
