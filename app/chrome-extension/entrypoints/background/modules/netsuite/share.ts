@@ -268,13 +268,6 @@ export interface EraseResult {
   gen?: number | string;
 }
 
-/**
- * What the profile holds now, compared with the borrowed session. `none`: no session cookie;
- * `ours`: the borrowed JSESSIONID is there (named by its fp, kept in the marker); `replaced`: a
- * session cookie that is not it, so somebody logged in after the import and the borrowed one is
- * gone. A marker without an fp (no session cookie in the entry) falls back to the user: `ours`
- * is a dead session or the marker's user, `other` another user, `unknown` not told.
- */
 /** The fingerprints of the JSESSIONIDs in the profile now, sorted. */
 async function jsessionFps(host: string): Promise<string[]> {
   const present = (await chrome.cookies.getAll({ domain: host })).filter((c) => ofHost(c, host));
@@ -283,20 +276,33 @@ async function jsessionFps(host: string): Promise<string[]> {
 }
 
 /**
+ * Whether the profile's session cookies are still the ones read at `before` (a person finishing a
+ * login while a probe runs changes them), or the borrowed fingerprint is still among them.
+ */
+async function unchangedSince(host: string, before: string[], fp?: string): Promise<boolean> {
+  const after = await jsessionFps(host);
+  const unchanged = before.length === after.length && before.every((f, i) => f === after[i]);
+  return unchanged || (!!fp && after.includes(fp));
+}
+
+/**
  * The session as `currentSession` says, but only if the profile's session did not change while
- * the probe ran: a person finishing a login meanwhile must not have the new session erased. A
- * change that leaves the borrowed fingerprint in place, or no change, is trusted.
+ * the probe ran: a person finishing a login meanwhile must not have the new session erased.
  */
 async function settledSession(host: string, marker: ShareMarker) {
   const before = await jsessionFps(host);
   const session = await currentSession(host, marker);
   if (session !== 'ours') return session;
-  const after = await jsessionFps(host);
-  const same_ = before.length === after.length && before.every((f, i) => f === after[i]);
-  if (same_ || (marker.fp && after.includes(marker.fp))) return session;
-  return 'unknown' as const;
+  return (await unchangedSince(host, before, marker.fp)) ? session : ('unknown' as const);
 }
 
+/**
+ * What the profile holds now, compared with the borrowed session. `none`: no session cookie;
+ * `ours`: the borrowed JSESSIONID is there (named by its fp, kept in the marker); `replaced`: a
+ * session cookie that is not it, so somebody logged in after the import and the borrowed one is
+ * gone. A marker without an fp (no session cookie in the entry) falls back to the user: `ours`
+ * is a dead session or the marker's user, `other` another user, `unknown` not told.
+ */
 async function currentSession(
   host: string,
   marker: ShareMarker,
@@ -544,12 +550,17 @@ async function importNow(payload: ShareImportPayload): Promise<ShareImportResult
     // Our import of this grant: still what is there? A person who logged in since, or a profile
     // that cannot be checked, is no reason to refuse by itself: the profile is looked at like any
     // other one (a dead session, say the leftover of a login page, is cleared).
-    const session = marker && own ? await settledSession(host, marker) : 'other';
+    const before = await jsessionFps(host);
+    const session = marker && own ? await currentSession(host, marker) : 'other';
     if (session === 'replaced' || session === 'other' || session === 'unknown') {
       const probe = await probeNsSession({ host }).catch(() => ({ state: 'unknown' as const }));
       if (probe.state !== 'dead') {
         return { imported: false, reason: 'foreign_session', erased: 'not_written' };
       }
+    }
+    // A login finished while the probes ran: what is there now is not what was judged.
+    if (!(await unchangedSince(host, before, marker?.fp))) {
+      return { imported: false, reason: 'foreign_session', erased: 'not_written' };
     }
     // Nothing was written for THIS take, whatever became of the earlier lease: say so, or the
     // board holds a take the marker does not know for good (the earlier lease keeps its marker).

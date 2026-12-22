@@ -936,6 +936,38 @@ describe('erasing', () => {
     expect(jar.map((c) => c.value)).toEqual(['login-just-finished']);
   });
 
+  test('a login finished while an import probes is neither erased nor written over', async () => {
+    jar = [cookie('JSESSIONID', 'login-page-leftover')];
+    fetchState = 'dead';
+    let release!: () => void;
+    probeGate = new Promise<void>((resolve) => (release = resolve));
+    const importing = (async () => importShared(await payload()))();
+    await new Promise((r) => setTimeout(r, 10));
+    jar = [cookie('JSESSIONID', 'login-just-finished')];
+    release();
+    expect(await importing).toMatchObject({
+      imported: false,
+      reason: 'foreign_session',
+      erased: 'not_written',
+    });
+    expect(jar.map((c) => c.value)).toEqual(['login-just-finished']);
+  });
+
+  test('the same for a retake of the grant whose session changed during the probe', async () => {
+    expect(await importShared(await payload())).toEqual({ imported: true });
+    jar = [cookie('JSESSIONID', 'login-page-leftover')];
+    fetchState = 'dead';
+    const second = await payload({}, blob(), 'take-0000000002');
+    let release!: () => void;
+    probeGate = new Promise<void>((resolve) => (release = resolve));
+    const importing = importShared(second);
+    await new Promise((r) => setTimeout(r, 10));
+    jar = [cookie('JSESSIONID', 'login-just-finished')];
+    release();
+    expect(await importing).toMatchObject({ imported: false, reason: 'foreign_session' });
+    expect(jar.map((c) => c.value)).toEqual(['login-just-finished']);
+  });
+
   test('the markers say whether the borrowed session is the one in the profile now', async () => {
     expect(await importShared(await payload())).toEqual({ imported: true });
     expect(await shareMarkersLive()).toMatchObject([{ host: HOST, live: true }]);

@@ -611,8 +611,17 @@ export class NsSessionTools {
   }
 
   private async isBorrowed(account: NsAccount, profile: string): Promise<boolean> {
-    // An answer that did not come is not "not borrowed": the session is not written or published then.
-    return (await this.deps.borrowed?.(profile, account.host).catch(() => true)) === true;
+    try {
+      return (await this.deps.borrowed?.(profile, account.host)) === true;
+    } catch (err: any) {
+      const message = String(err?.message ?? err);
+      // An extension from before sharing cannot hold a borrow: nothing to guard.
+      if (/unknown request type/i.test(message)) return false;
+      // No extension to ask: the call fails as it does without this check.
+      if (/is not connected/i.test(message)) throw err;
+      // An answer that did not come is not "not borrowed": the session is not written or published.
+      return true;
+    }
   }
 
   /** The profile's session changed: publish it; login_at only right after a login. */

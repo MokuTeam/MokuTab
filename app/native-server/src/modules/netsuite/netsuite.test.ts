@@ -234,12 +234,30 @@ describe('store client', () => {
         'POST /entry': () => ({ status: 200, body: { ok: true, stored: true, generation: 5 } }),
       },
       { cookies: [{ ...cookie('JSESSIONID', SECRET), hostOnly: true }] },
-      { borrowed: 'throw' },
+      { borrowed: 'timeout' },
     );
     const account = { account: '1234567_SB2', host: HOST } as any;
     expect(await tools.publishChanged(account, 'work', false)).toMatchObject({ state: 'borrowed' });
     expect(store.calls).toEqual([]);
     expect(browser.written).toEqual([]);
+  });
+
+  test('an extension that does not know the question holds no borrow, and a missing profile is an error', async () => {
+    const old = toolsWith(
+      { 'POST /entry': () => ({ status: 200, body: { ok: true, stored: true, generation: 5 } }) },
+      { cookies: [{ ...cookie('JSESSIONID', SECRET), hostOnly: true }] },
+      { borrowed: 'unknown request type ns_share_markers' },
+    );
+    const account = { account: '1234567_SB2', host: HOST } as any;
+    expect(await old.tools.publishChanged(account, 'work', false)).not.toMatchObject({
+      state: 'borrowed',
+    });
+    const away = toolsWith(
+      {},
+      { cookies: [{ ...cookie('JSESSIONID', SECRET), hostOnly: true }] },
+      { borrowed: 'Profile "work" is not connected' },
+    );
+    await expect(away.tools.touch(account, 'work')).rejects.toThrow(/not connected/);
   });
 
   test('the two polls log only when they fail', async () => {
@@ -291,7 +309,7 @@ function toolsWith(
     vaultUris?: string[];
     totp?: boolean | 'throw';
     policy?: NsPolicy;
-    borrowed?: boolean | 'throw';
+    borrowed?: boolean | string;
   } = {},
 ) {
   const store = fakeStore(routes);
@@ -315,7 +333,7 @@ function toolsWith(
     ...(opts.borrowed
       ? {
           borrowed: async () => {
-            if (opts.borrowed === 'throw') throw new Error('timeout');
+            if (typeof opts.borrowed === 'string') throw new Error(opts.borrowed);
             return true;
           },
         }
