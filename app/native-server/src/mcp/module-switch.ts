@@ -305,6 +305,21 @@ export function recordModuleDefaults(
   why: string,
   log: (message: string) => void = defaultLog,
 ): string[] {
+  try {
+    return withConfigLock(file, () => recordLocked(file, ids, on, why, log));
+  } catch (err: any) {
+    log(`could not write ${file} (${err?.code || err?.message}); ${ids.join(', ')} not recorded`);
+    return [];
+  }
+}
+
+function recordLocked(
+  file: string,
+  ids: readonly string[],
+  on: boolean,
+  why: string,
+  log: (message: string) => void,
+): string[] {
   const read = (): ParsedConfig | null => {
     try {
       return parseConfig(fs.readFileSync(file, 'utf8'));
@@ -327,16 +342,9 @@ export function recordModuleDefaults(
   const modules = isRecord(doc.modules) ? { ...doc.modules } : {};
   for (const id of written) modules[id] = on;
   doc.modules = modules;
-  const tmp = `${file}.${process.pid}.tmp`;
   try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(tmp, JSON.stringify(doc, null, 2) + '\n');
-    fs.renameSync(tmp, file);
+    writeConfigAtomic(file, JSON.stringify(doc, null, 2) + '\n');
   } catch (err: any) {
-    fs.rmSync(tmp, { force: true });
-    // Another bridge may have recorded the same answer a moment ago.
-    const now = read();
-    if (now?.ok && explicitIds(now.doc, ids).size === ids.length) return [];
     log(
       `could not write ${file} (${err?.code || err?.message}); ${written.join(', ')} not recorded`,
     );
