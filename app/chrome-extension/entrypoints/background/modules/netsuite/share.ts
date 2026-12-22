@@ -41,6 +41,12 @@ export interface ShareMarker {
   gen: number | string;
   /** First 8 hex of the SHA-256 of the borrowed JSESSIONID (never the value): tells it from a later login. */
   fp?: string;
+  /**
+   * A login page was visited in this profile after the import: a person logged in, so a session
+   * cookie that is not the borrowed one is theirs. Without it, a changed JSESSIONID is the
+   * borrowed session itself (NetSuite replaces it while a session is in use).
+   */
+  login_since?: true;
   /** Everything of this lease was erased here; the board has not confirmed the report yet. */
   erased?: true;
 }
@@ -276,12 +282,29 @@ async function currentSession(
   if (!present.some((c) => /^JSESSIONID$/i.test(c.name))) return 'none';
   if (marker.fp) {
     const fps = await Promise.all(sessions.map((c) => sessionFp(c.value)));
-    return fps.includes(marker.fp) ? 'ours' : 'replaced';
+    if (fps.includes(marker.fp)) return 'ours';
+    // Another value: a person's own login if a login page was seen since the import, otherwise
+    // the borrowed session under a new value, which is still the borrowed session.
+    return marker.login_since === true ? 'replaced' : 'ours';
   }
   const probe = await probeNsSession({ host }).catch(() => ({ state: 'unknown' as const }));
   if (probe.state === 'unknown') return 'unknown';
   if (probe.state === 'alive' && !same((probe as any).identity?.user, marker.user)) return 'other';
   return 'ours';
+}
+
+/**
+ * A login page was opened on this host: if a session is borrowed here, a later session cookie
+ * with another value is a person's own login (the transparent listener calls this).
+ */
+export function noteLoginSeen(host: string): Promise<void> {
+  return exclusive(async () => {
+    const markers = await readMarkers();
+    const marker = markers[host];
+    if (!marker || marker.erased === true || marker.login_since === true) return;
+    markers[host] = { ...marker, login_since: true };
+    await writeMarkers(markers);
+  });
 }
 
 /**
@@ -486,16 +509,11 @@ async function importNow(payload: ShareImportPayload): Promise<ShareImportResult
       marker.erased !== true &&
       marker.grant_id === payload.grant_id &&
       same(marker.user, payload.user);
-    if (own) {
-      // Our import of this grant: is the borrowed session still what is there? A person who
-      // logged in since, or a profile that cannot be checked, is left alone.
-      const session = await currentSession(host, marker);
-      if (session === 'replaced' || session === 'other' || session === 'unknown') {
-        return { imported: false, reason: 'foreign_session', erased: 'not_written' };
-      }
-    } else {
-      // Not our import. Cookies of a logged-out visit are no session: look first, clear a dead
-      // one, and keep a live one (or one that cannot be checked) as it is.
+    // Our import of this grant: still what is there? A person who logged in since, or a profile
+    // that cannot be checked, is no reason to refuse by itself: the profile is looked at like any
+    // other one (a dead session, say the leftover of a login page, is cleared).
+    const session = marker && own ? await currentSession(host, marker) : 'other';
+    if (session === 'replaced' || session === 'other' || session === 'unknown') {
       const probe = await probeNsSession({ host }).catch(() => ({ state: 'unknown' as const }));
       if (probe.state !== 'dead') {
         return { imported: false, reason: 'foreign_session', erased: 'not_written' };

@@ -166,8 +166,8 @@ export const NETSUITE_TOOL_SCHEMAS: Tool[] = [
       'Sessions teammates share with this profile (team sharing). action list: what is offered ' +
       '(take_id, account, user, ready) and what is borrowed into this profile (account, user, ' +
       'grant_id), metadata only. action return: erase the borrowed session of account in this ' +
-      'profile and tell the owner; returns erased yes (every cookie of the account host is gone ' +
-      'and a re-read found none), no, unknown (nothing borrowed here, another user is logged in ' +
+      'profile and tell the owner; returns erased yes (the borrowed session is gone: every cookie of the account host ' +
+      'erased and a re-read found none, or nothing left of it because the person logged in since), no, unknown (nothing borrowed here, another user is logged in ' +
       'or the profile could not be checked: nothing was touched) and reported. Taking a session ' +
       'is not a tool: a person creates the one-time key in the popup and confirms on the confirmation page. ' +
       'Never returns a cookie value.',

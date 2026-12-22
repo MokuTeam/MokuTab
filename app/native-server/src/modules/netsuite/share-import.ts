@@ -121,6 +121,8 @@ export class ShareImport {
   /** Until when a profile is polled every 5 s: after its popup looked, or a key was sent. */
   private readonly watchUntil = new Map<string, number>();
   private readonly idleUntil = new Map<string, number>();
+  /** Takes named in a `yes` we sent: their entry is never written, even if it arrives later. */
+  private readonly closed = new Set<string>();
   /** Takes whose entry is being imported now: a report must not name them as open. */
   private readonly importing = new Set<string>();
   /** `not_imported` reports the board has not taken yet, sent again on the next poll. */
@@ -200,12 +202,17 @@ export class ShareImport {
     if (!ok) this.quietUntil.set(profile, now + 60_000);
     let tried = 0;
     for (const take of takes) {
-      if (!take.ready || this.fetched.has(take.take_id)) continue;
+      if (!take.ready || this.fetched.has(take.take_id) || this.closed.has(take.take_id)) continue;
       this.fetched.add(take.take_id);
       tried += 1;
       await this.importOne(profile, take);
     }
     return tried;
+  }
+
+  /** These takes are in a `yes`: whatever of them arrives later is not imported. */
+  closeTakes(ids: readonly string[]): void {
+    for (const id of ids) this.closed.add(id);
   }
 
   /** Whether any of these takes is being imported by this bridge now. */
@@ -214,6 +221,7 @@ export class ShareImport {
   }
 
   private async importOne(profile: string, take: PendingTake): Promise<void> {
+    if (this.closed.has(take.take_id)) return;
     this.importing.add(take.take_id);
     try {
       await this.importOneNow(profile, take);
@@ -267,24 +275,61 @@ export class ShareImport {
       reason: 'not_imported',
       erased,
     };
-    const answer = await this.deps.store.request('POST', '/shared/return', { body, profile });
-    // The marker goes only once the board has a `yes` for it.
-    if (erased === 'yes' && boardClosed(answer))
+    const sent = await this.postReport(profile, host, grantId, body, erased);
+    // The marker goes only once the board has a `yes` for it (for the ids it was sent for).
+    if (erased === 'yes' && boardClosed(sent.answer))
       await this.acknowledge(profile, host, grantId, takeIds);
     // A report that did not get through is sent again: this take is not asked for twice.
-    if (!boardClosed(answer)) {
-      this.unreported.set(take.take_id, { profile, host, grantId, takeIds, erased, body });
+    if (!boardClosed(sent.answer)) {
+      this.unreported.set(take.take_id, {
+        profile,
+        host,
+        grantId,
+        takeIds,
+        erased,
+        body: sent.body,
+      });
     }
+  }
+
+  /**
+   * One report to the store. Answered with open takes of the borrow (an entry whose answer was
+   * lost), a `yes` is erased again and sent once more naming ours and theirs, unless one of them
+   * is being imported just now. The body that was last sent is returned, for a later repeat.
+   */
+  private async postReport(
+    profile: string,
+    host: string,
+    grantId: string,
+    body: Record<string, any>,
+    erased: ErasedAnswer,
+  ) {
+    let answer = await this.deps.store.request('POST', '/shared/return', { body, profile });
+    const open = erased === 'yes' ? openTakesOf(answer) : null;
+    if (open && !this.isImporting(open)) {
+      const again = await this.eraseOnly(profile, host, grantId);
+      if (again.erased === 'yes') {
+        const ids = [...new Set([...(Array.isArray(body.take_ids) ? body.take_ids : []), ...open])];
+        this.closeTakes(ids);
+        body = { ...body, take_id: ids[ids.length - 1], take_ids: ids };
+        answer = await this.deps.store.request('POST', '/shared/return', { body, profile });
+      }
+    }
+    return { answer, body };
   }
 
   private async resendReports(profile: string): Promise<void> {
     for (const [takeId, report] of [...this.unreported]) {
       if (report.profile !== profile) continue;
-      const answer = await this.deps.store.request('POST', '/shared/return', {
-        body: report.body,
+      const sent = await this.postReport(
         profile,
-      });
-      if (!boardClosed(answer)) return;
+        report.host,
+        report.grantId,
+        report.body,
+        report.erased,
+      );
+      report.body = sent.body;
+      if (!boardClosed(sent.answer)) return;
       this.unreported.delete(takeId);
       if (report.erased === 'yes') {
         await this.acknowledge(profile, report.host, report.grantId, report.takeIds);
@@ -363,6 +408,7 @@ export class ShareImport {
       const again = await this.eraseOnly(profile, account.host, out.grant_id);
       if (again.erased === 'yes') {
         const ids = [...new Set([...(out.take_ids ?? []), ...open])];
+        this.closeTakes(ids);
         answer = await this.deps.store.request('POST', '/shared/return', {
           body: report(ids),
           profile,

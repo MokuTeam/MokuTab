@@ -762,6 +762,73 @@ describe('a profile outside MOKUTAB_AGENT_PROFILES', () => {
   });
 });
 
+describe('a not_imported report answered with open takes', () => {
+  test('is erased again and sent once more naming the open takes, and acknowledged for ours', async () => {
+    const OPEN = 'take-0000000009';
+    const reports: any[] = [];
+    const acks: any[] = [];
+    let erases = 0;
+    const { share } = build({
+      store: {
+        request: async (_m: string, route: string, options: any = {}) => {
+          if (route === '/shared/pending')
+            return {
+              kind: 'ok',
+              status: 200,
+              body: {
+                pending: [
+                  {
+                    take_id: TAKE,
+                    grant_id: GRANT,
+                    account: '1234567',
+                    user: 'u@example.com',
+                    ready: true,
+                  },
+                ],
+              },
+            };
+          if (route === '/shared/entry')
+            return {
+              kind: 'ok',
+              status: 200,
+              body: { cipher: { v: 1, epk: 'e', iv: 'i', ct: 'c' } },
+            };
+          if (route === '/shared/return') {
+            reports.push(options.body);
+            return reports.length === 1
+              ? { kind: 'error', status: 409, code: 'open_takes', body: { open_take_ids: [OPEN] } }
+              : { kind: 'ok', status: 200, body: {} };
+          }
+          return { kind: 'ok', status: 200, body: {} };
+        },
+      } as any,
+      importEntry: async () => ({
+        imported: false,
+        reason: 'write_failed',
+        erased: 'yes',
+        grant_id: GRANT,
+        take_ids: [TAKE],
+        gen: 3,
+      }),
+      erase: async () => {
+        erases += 1;
+        return { erased: 'yes', grant_id: GRANT, take_ids: [TAKE], gen: 3 };
+      },
+      ack: async (...args: any[]) => void acks.push(args),
+    });
+    await share.pollOnce('work');
+    await share.pollOnce('work');
+    expect(reports).toHaveLength(2);
+    expect(reports[1]).toMatchObject({
+      take_id: OPEN,
+      take_ids: [TAKE, OPEN],
+      reason: 'not_imported',
+    });
+    expect(erases).toBe(1);
+    expect(acks).toEqual([['work', '1234567.app.netsuite.com', GRANT, [TAKE]]]);
+  });
+});
+
 describe('a report the store answers with open takes', () => {
   const OPEN = 'take-0000000009';
   const openTakes = {
@@ -821,6 +888,54 @@ describe('a report the store answers with open takes', () => {
     await busy.share.returnShared('work', '1234567');
     expect(busy.posts).toHaveLength(1);
     expect(busy.acks).toEqual([]);
+  });
+
+  test('a take named in the yes is never imported afterwards, even if its entry is fetched later', async () => {
+    const posts: any[] = [];
+    const imports: string[] = [];
+    let answered = 0;
+    const { share } = build({
+      store: {
+        request: async (_m: string, route: string, options: any = {}) => {
+          if (route === '/shared/return') {
+            posts.push(options.body);
+            answered += 1;
+            return answered === 1 ? openTakes : { kind: 'ok', status: 200, body: {} };
+          }
+          if (route === '/shared/pending')
+            return {
+              kind: 'ok',
+              status: 200,
+              body: {
+                pending: [
+                  {
+                    take_id: OPEN,
+                    grant_id: GRANT,
+                    account: '1234567',
+                    user: 'u@example.com',
+                    ready: true,
+                  },
+                ],
+              },
+            };
+          if (route === '/shared/entry')
+            return {
+              kind: 'ok',
+              status: 200,
+              body: { cipher: { v: 1, epk: 'e', iv: 'i', ct: 'c' } },
+            };
+          return { kind: 'ok', status: 200, body: {} };
+        },
+      } as any,
+      importEntry: async (_p, payload) => {
+        imports.push(String(payload.take_id));
+        return { imported: true };
+      },
+    });
+    await share.returnShared('work', '1234567');
+    expect(posts[1].take_ids).toEqual([TAKE, OPEN]);
+    expect(await share.pollOnce('work')).toBe(0);
+    expect(imports).toEqual([]);
   });
 
   test('a second open_takes is not chased: the marker stays for the next erase job', async () => {

@@ -13,6 +13,7 @@ import {
   importShared,
   ackShared,
   limitShareKey,
+  noteLoginSeen,
   limitToLease,
   validLease,
   KEY_TTL_MS,
@@ -370,6 +371,7 @@ describe('importShared', () => {
 
   test('a retry never erases a session that another user logged in since', async () => {
     expect(await importShared(await payload())).toEqual({ imported: true });
+    await noteLoginSeen(HOST);
     jar = [cookie('JSESSIONID', 'persons-own-session')];
     (globalThis.fetch as any).mockImplementation(async () => ({
       ok: true,
@@ -388,8 +390,20 @@ describe('importShared', () => {
     expect(jar.map((c) => c.value)).toEqual(['persons-own-session']);
   });
 
+  test('a retake of the same grant clears a dead anonymous session a login page left', async () => {
+    expect(await importShared(await payload())).toEqual({ imported: true });
+    await noteLoginSeen(HOST);
+    jar = [cookie('JSESSIONID', 'anonymous-after-login-page')];
+    fetchState = 'dead';
+    expect(await importShared(await payload({}, blob(), 'take-0000000002'))).toEqual({
+      imported: true,
+    });
+    expect(jar.some((c) => c.value === 'anonymous-after-login-page')).toBe(false);
+  });
+
   test('a retry after the recipient logged in again, even as the same user, erases nothing', async () => {
     expect(await importShared(await payload())).toEqual({ imported: true });
+    await noteLoginSeen(HOST);
     jar = [cookie('JSESSIONID', 'login-made-since')];
     fetchState = 'alive';
     expect(await importShared(await payload({}, blob(), 'take-0000000002'))).toMatchObject({
@@ -853,6 +867,7 @@ describe('erasing', () => {
 
     test('a login the recipient made since, as the same user, is never erased', async () => {
       await imported();
+      await noteLoginSeen(HOST);
       jar = [cookie('JSESSIONID', 'recipients-own-login')];
       fetchState = 'alive';
       const out = await eraseShared({ host: HOST });
@@ -862,9 +877,19 @@ describe('erasing', () => {
     });
   });
 
+  test('a new JSESSIONID without a login page seen is the borrowed session itself: erased, still live', async () => {
+    await importShared(await payload());
+    jar = [cookie('JSESSIONID', 'rotated-by-netsuite')];
+    expect(await shareMarkersLive()).toMatchObject([{ host: HOST, live: true }]);
+    const out: any = await eraseShared({ host: HOST });
+    expect(out.erased).toBe('yes');
+    expect(jar).toEqual([]);
+  });
+
   test('the markers say whether the borrowed session is the one in the profile now', async () => {
     expect(await importShared(await payload())).toEqual({ imported: true });
     expect(await shareMarkersLive()).toMatchObject([{ host: HOST, live: true }]);
+    await noteLoginSeen(HOST);
     jar = [cookie('JSESSIONID', 'login-made-since')];
     expect(await shareMarkersLive()).toMatchObject([{ host: HOST, live: false }]);
     jar = [];

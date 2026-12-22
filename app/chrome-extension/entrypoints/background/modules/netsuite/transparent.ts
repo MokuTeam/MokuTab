@@ -17,6 +17,7 @@ import { STORAGE_KEYS } from '@/common/constants';
 import { askBridge, onBridgeReady } from '../../bridge-channel';
 import { moduleExplicitlyOn, moduleSetting } from '../../extension-module';
 import { ACCOUNT_HOST, ownWriteRecent } from './cookies';
+import { noteLoginSeen } from './share';
 
 export const CHANGE_DEBOUNCE_MS = 1_000;
 /** ns_session_changed at most this often per host (a later change waits, it is not dropped). */
@@ -377,6 +378,10 @@ export class NsWatcher {
       this.dropWatchedTab(details.tabId, host);
     }
     if (!host || !url) return;
+    // A borrowed session in this profile learns that a person is logging in (see share.ts).
+    if (LOGIN_PATH.test(url.pathname) || LOGIN_STEP_PATH.test(url.pathname)) {
+      void noteLoginSeen(host).catch(() => undefined);
+    }
     if (LOGIN_STEP_PATH.test(url.pathname)) {
       this.loginSteps.set(host, this.env.now());
       this.releaseChangeCooldown(host);

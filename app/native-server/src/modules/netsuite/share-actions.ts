@@ -54,6 +54,8 @@ export interface ShareActionDeps {
   now?(): number;
   /** The board has the result of an erase job: the extension may drop its marker. */
   ack?(profile: string, host: string, grantId: string, takeIds: string[]): Promise<unknown>;
+  /** These takes are named in a `yes` just sent: none of them is imported afterwards. */
+  close?(ids: readonly string[]): void;
   /** Whether any of these takes is being imported by this bridge now. */
   importing?(ids: readonly string[]): boolean;
   /** Test seam: whether the rejection sign is verified (COPY_CHECK_VERIFIED). */
@@ -130,6 +132,7 @@ export class ShareActions {
         if (again.erased === 'yes') {
           const ours = Array.isArray(result.take_ids) ? result.take_ids.map(String) : [];
           const ids = [...new Set([...ours, ...open])];
+          this.deps.close?.(ids);
           // The job is spent at the store: the repeat goes to the report route, which names the borrow.
           posted = await this.deps.store.request('POST', '/shared/return', {
             body: {

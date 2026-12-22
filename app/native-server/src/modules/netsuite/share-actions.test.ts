@@ -442,11 +442,13 @@ describe('pollOnce', () => {
   test('an erase result answered with open takes is sent once more naming them, and acknowledged for ours', async () => {
     const posts: any[] = [];
     const results: any[] = [];
+    const closed: string[] = [];
     const acks: any[] = [];
     const open = 'take-0000000009';
     const { actions } = build({
       erase: async () => ({ erased: 'yes', grant_id: 'g1', take_ids: ['t1'], gen: 3 }),
       ack: async (_p, _h, grant, ids) => void acks.push([grant, ids]),
+      close: (ids) => void closed.push(...ids),
       store: {
         request: async (_m: string, route: string, options: any = {}) => {
           if (route === '/shared/actions')
@@ -479,6 +481,8 @@ describe('pollOnce', () => {
       { grant_id: 'g1', take_id: open, take_ids: ['t1', open], erased: 'yes', reason: 'returned' },
     ]);
     expect(acks).toEqual([['g1', ['t1']]]);
+    // What the yes names is closed: its entry is never written later.
+    expect(closed).toEqual(['t1', open]);
   });
 
   test('a refused result post says nothing about the lease: 404 none keeps the marker', async () => {
