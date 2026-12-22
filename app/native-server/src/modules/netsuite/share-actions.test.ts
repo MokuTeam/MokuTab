@@ -441,6 +441,7 @@ describe('pollOnce', () => {
 
   test('an erase result answered with open takes is sent once more naming them, and acknowledged for ours', async () => {
     const posts: any[] = [];
+    const results: any[] = [];
     const acks: any[] = [];
     const open = 'take-0000000009';
     const { actions } = build({
@@ -455,18 +456,28 @@ describe('pollOnce', () => {
               body: { actions: [{ id: 'e1', type: 'erase', account: '1234567' }] },
             };
           if (route === '/shared/actions/result') {
+            results.push(options.body);
+            return {
+              kind: 'error',
+              status: 409,
+              code: 'open_takes',
+              body: { open_take_ids: [open] },
+            };
+          }
+          if (route === '/shared/return') {
             posts.push(options.body);
-            return posts.length === 1
-              ? { kind: 'error', status: 409, code: 'open_takes', body: { open_take_ids: [open] } }
-              : { kind: 'ok', status: 200, body: {} };
+            return { kind: 'ok', status: 200, body: {} };
           }
           return { kind: 'ok', status: 200, body: {} };
         },
       } as any,
     });
     await actions.pollOnce('work');
-    expect(posts).toHaveLength(2);
-    expect(posts[1]).toMatchObject({ id: 'e1', erased: 'yes', take_ids: ['t1', open] });
+    // The spent job is not answered twice: the repeat goes to the report route.
+    expect(results).toHaveLength(1);
+    expect(posts).toEqual([
+      { grant_id: 'g1', take_id: open, take_ids: ['t1', open], erased: 'yes', reason: 'returned' },
+    ]);
     expect(acks).toEqual([['g1', ['t1']]]);
   });
 

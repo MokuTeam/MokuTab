@@ -129,8 +129,16 @@ export class ShareActions {
         const again = await this.run(profile, job);
         if (again.erased === 'yes') {
           const ours = Array.isArray(result.take_ids) ? result.take_ids.map(String) : [];
-          posted = await this.deps.store.request('POST', '/shared/actions/result', {
-            body: { ...again, take_ids: [...new Set([...ours, ...open])] },
+          const ids = [...new Set([...ours, ...open])];
+          // The job is spent at the store: the repeat goes to the report route, which names the borrow.
+          posted = await this.deps.store.request('POST', '/shared/return', {
+            body: {
+              grant_id: again.grant_id,
+              take_id: ids[ids.length - 1],
+              take_ids: ids,
+              erased: 'yes',
+              reason: 'returned',
+            },
             profile,
           });
         }
