@@ -307,8 +307,21 @@ describe('probeNsSession', () => {
         credentials: 'include',
         redirect: 'follow',
         cache: 'no-store',
+        signal: expect.any(AbortSignal),
       });
     }
+  });
+
+  test('every probe and logout request carries a time limit, so a stalled one cannot hold a queue', async () => {
+    const seen: Array<AbortSignal | undefined> = [];
+    (globalThis as any).fetch = vi.fn(async (_url: string, init: RequestInit) => {
+      seen.push(init.signal ?? undefined);
+      return { ok: true, status: 200, url: `https://${HOST}/app/login/login.nl`, body: null };
+    });
+    await probeNsSession({ host: HOST });
+    await logoutNs({ host: HOST });
+    expect(seen.length).toBeGreaterThanOrEqual(2);
+    for (const signal of seen) expect(signal).toBeInstanceOf(AbortSignal);
   });
 
   test('notice on card.nl confirmed on userprefs.nl: takes prefs identity, overrides card identity, falls back to card identity, or returns chooserole without identity', async () => {
