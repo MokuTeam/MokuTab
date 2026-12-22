@@ -1,0 +1,225 @@
+import { ShareImport, type ShareImportDeps } from './share-import';
+import { DEFAULT_NS_POLICY, type NsPolicy } from './config';
+
+const TAKE = 'take-0000000001';
+const GRANT = 'grant-0000000001';
+const SECRET = 'JSESSION-borrowed-value-1';
+
+function build(
+  over: Partial<ShareImportDeps> = {},
+  pending: any[] = [
+    { take_id: TAKE, grant_id: GRANT, account: '1234567', user: 'User@Example.com', ready: true },
+  ],
+  entry: any = { cipher: { v: 1, epk: 'e', iv: 'i', ct: 'c' }, gen: 3 },
+) {
+  const calls: Array<{ method: string; route: string; body?: any }> = [];
+  const imports: any[] = [];
+  const deps: ShareImportDeps = {
+    store: {
+      request: async (method: string, route: string, options: any = {}) => {
+        calls.push({ method, route, body: options.body });
+        if (route === '/shared/pending') return { kind: 'ok', status: 200, body: { pending } };
+        if (route === '/shared/entry') return { kind: 'ok', status: 200, body: entry };
+        return { kind: 'ok', status: 200, body: {} };
+      },
+    } as any,
+    policy: () => DEFAULT_NS_POLICY,
+    importEntry: async (_profile, payload) => {
+      imports.push(payload);
+      return { imported: true };
+    },
+    erase: async () => ({ erased: 'yes', grant_id: GRANT, take_ids: [TAKE], gen: 3 }),
+    connectedProfiles: () => ['work'],
+    ...over,
+  };
+  return { share: new ShareImport(deps), calls, imports };
+}
+
+describe('pending', () => {
+  test('lists clean metadata, lower-cases the user and drops malformed or excluded entries', async () => {
+    const policy: NsPolicy = { ...DEFAULT_NS_POLICY, denyAccounts: new Set(['7654321']) };
+    const { share } = build({ policy: () => policy }, [
+      {
+        take_id: TAKE,
+        grant_id: GRANT,
+        account: '1234567',
+        user: 'User@Example.com',
+        key: 'nope',
+        code: '1',
+      },
+      { take_id: 'x', grant_id: GRANT, account: '1234567', user: 'u@example.com' },
+      {
+        take_id: 'take-0000000002',
+        grant_id: GRANT,
+        account: 'not an account',
+        user: 'u@example.com',
+      },
+      { take_id: 'take-0000000003', grant_id: GRANT, account: '1234567', user: '' },
+      { take_id: 'take-0000000004', grant_id: GRANT, account: '7654321', user: 'u@example.com' },
+    ]);
+    expect(await share.pending('work')).toEqual([
+      {
+        take_id: TAKE,
+        grant_id: GRANT,
+        account: '1234567',
+        user: 'user@example.com',
+        expires_at: null,
+        ready: false,
+      },
+    ]);
+  });
+
+  test('a profile the module excludes sees nothing', async () => {
+    const policy: NsPolicy = { ...DEFAULT_NS_POLICY, profiles: new Set(['home']) };
+    expect(await build({ policy: () => policy }).share.pending('work')).toEqual([]);
+  });
+});
+
+describe('sendKey', () => {
+  test('posts the public key only and refuses a bad take id', async () => {
+    const { share, calls } = build();
+    expect(await share.sendKey('work', { take_id: TAKE, pub: 'PUB' })).toBe(true);
+    expect(calls[0]).toEqual({
+      method: 'POST',
+      route: '/shared/key',
+      body: { take_id: TAKE, pub: 'PUB' },
+    });
+    expect(await share.sendKey('work', { take_id: 'x', pub: 'PUB' })).toBe(false);
+    expect(await share.sendKey('work', { take_id: TAKE })).toBe(false);
+    expect(calls).toHaveLength(1);
+  });
+});
+
+describe('pollOnce', () => {
+  test('fetches a confirmed take once and hands the ciphertext to the extension with the grant', async () => {
+    const { share, calls, imports } = build();
+    expect(await share.pollOnce('work')).toBe(1);
+    expect(imports).toEqual([
+      {
+        host: '1234567.app.netsuite.com',
+        take_id: TAKE,
+        grant_id: GRANT,
+        account: '1234567',
+        user: 'user@example.com',
+        cipher: { v: 1, epk: 'e', iv: 'i', ct: 'c' },
+      },
+    ]);
+    // Imported: nothing is reported back, the board saw the fetch.
+    expect(calls.filter((c) => c.route === '/shared/return')).toEqual([]);
+    expect(await share.pollOnce('work')).toBe(0);
+    expect(calls.filter((c) => c.route === '/shared/entry')).toHaveLength(1);
+  });
+
+  test('a take that is not confirmed yet is left alone', async () => {
+    const { share, calls } = build({}, [
+      { take_id: TAKE, grant_id: GRANT, account: '1234567', user: 'u@example.com', ready: false },
+    ]);
+    expect(await share.pollOnce('work')).toBe(0);
+    expect(calls.map((c) => c.route)).toEqual(['/shared/pending']);
+  });
+
+  test.each([
+    [
+      'not_written',
+      { imported: false, reason: 'foreign_session', erased: 'not_written' },
+      'not_written',
+    ],
+    ['no', { imported: false, reason: 'erase_failed', erased: 'no' }, 'no'],
+    ['a made-up word', { imported: false, reason: 'x', erased: 'maybe' }, 'unknown'],
+  ])('a refused import is reported as not_imported with %s', async (_n, result, erased) => {
+    const { share, calls } = build({ importEntry: async () => result });
+    await share.pollOnce('work');
+    expect(calls.find((c) => c.route === '/shared/return')?.body).toEqual({
+      grant_id: GRANT,
+      take_id: TAKE,
+      gen: 3,
+      reason: 'not_imported',
+      erased,
+    });
+  });
+
+  test('an extension that fails after the entry was fetched is unknown, never not_written', async () => {
+    const { share, calls } = build({
+      importEntry: async () => {
+        throw new Error(`boom ${SECRET}`);
+      },
+    });
+    await share.pollOnce('work');
+    expect(calls.find((c) => c.route === '/shared/return')?.body.erased).toBe('unknown');
+    expect(JSON.stringify(calls)).not.toContain(SECRET);
+  });
+
+  test('an entry the board does not hand over is not_written', async () => {
+    const { share, calls } = build({}, undefined, {});
+    await share.pollOnce('work');
+    expect(calls.find((c) => c.route === '/shared/return')?.body).toMatchObject({
+      reason: 'not_imported',
+      erased: 'not_written',
+    });
+  });
+});
+
+describe('polling a board without the route', () => {
+  test('is not repeated for a minute', async () => {
+    let clock = 1000;
+    const asked: string[] = [];
+    const { share } = build({
+      now: () => clock,
+      store: {
+        request: async (_m: string, route: string) => {
+          asked.push(route);
+          return { kind: 'error', status: 404, code: 'http_404', body: null };
+        },
+      } as any,
+    });
+    await share.pollOnce('work');
+    await share.pollOnce('work');
+    expect(asked).toHaveLength(1);
+    clock += 60_001;
+    await share.pollOnce('work');
+    expect(asked).toHaveLength(2);
+  });
+});
+
+describe('returnShared', () => {
+  test('erases and reports yes with every take id of the lease', async () => {
+    const { share, calls } = build();
+    expect(await share.returnShared('work', '1234567')).toEqual({ erased: 'yes', reported: true });
+    expect(calls[0]).toEqual({
+      method: 'POST',
+      route: '/shared/return',
+      body: { grant_id: GRANT, take_ids: [TAKE], gen: 3, reason: 'returned', erased: 'yes' },
+    });
+  });
+
+  test('nothing borrowed here: nothing is reported', async () => {
+    const { share, calls } = build({ erase: async () => ({ erased: 'unknown' }) });
+    expect(await share.returnShared('work', '1234567')).toEqual({
+      erased: 'unknown',
+      reported: false,
+    });
+    expect(calls).toEqual([]);
+  });
+
+  test('an extension that does not answer is unknown and nothing is reported', async () => {
+    const { share, calls } = build({
+      erase: async () => {
+        throw new Error('no extension');
+      },
+    });
+    expect(await share.returnShared('work', '1234567')).toEqual({
+      erased: 'unknown',
+      reported: false,
+    });
+    expect(calls).toEqual([]);
+  });
+
+  test('not an account is refused before anything is asked', async () => {
+    const { share, calls } = build();
+    expect(await share.returnShared('work', 'nope')).toEqual({
+      erased: 'unknown',
+      reported: false,
+    });
+    expect(calls).toEqual([]);
+  });
+});

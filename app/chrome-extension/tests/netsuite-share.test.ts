@@ -1,0 +1,418 @@
+/**
+ * Team sharing, recipient side: the one-time key and its code, opening the
+ * entry, the checks against the grant, never touching a foreign session,
+ * markers without values, and erasing with a re-read.
+ */
+
+import { beforeEach, describe, expect, test, vi } from 'vitest';
+import {
+  createShareKey,
+  eraseHostCookies,
+  eraseShared,
+  forgetShareKeys,
+  importShared,
+  KEY_TTL_MS,
+  openSharedEntry,
+  SHARE_MARKER_KEY,
+  shareCode,
+  shareMarkers,
+} from '@/entrypoints/background/modules/netsuite/share';
+import { forgetOwnCookieActivity } from '@/entrypoints/background/modules/netsuite/cookies';
+
+const HOST = '1234567.app.netsuite.com';
+const TAKE = 'take-0000000001';
+const GRANT = 'grant-0000000001';
+const SECRET = 'JSESSION-borrowed-value-1';
+const enc = new TextEncoder();
+
+const b64u = (bytes: Uint8Array) =>
+  btoa(String.fromCharCode(...bytes))
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+function unb64u(text: string): Uint8Array<ArrayBuffer> {
+  const pad = text.replace(/-/g, '+').replace(/_/g, '/');
+  const bin = atob(pad + '='.repeat((4 - (pad.length % 4)) % 4));
+  const out = new Uint8Array(new ArrayBuffer(bin.length));
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+/** What the board does: encrypt a blob to the one-time public key. */
+async function boardEncrypt(pub: string, takeId: string, blob: unknown) {
+  const pair = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, [
+    'deriveBits',
+  ]);
+  const recipient = await crypto.subtle.importKey(
+    'raw',
+    unb64u(pub),
+    { name: 'ECDH', namedCurve: 'P-256' },
+    false,
+    [],
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'ECDH', public: recipient },
+    pair.privateKey,
+    256,
+  );
+  const hkdf = await crypto.subtle.importKey('raw', bits, 'HKDF', false, ['deriveKey']);
+  const aes = await crypto.subtle.deriveKey(
+    { name: 'HKDF', hash: 'SHA-256', salt: enc.encode(takeId), info: enc.encode('ns-share-v1') },
+    hkdf,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt'],
+  );
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(
+    await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv, additionalData: enc.encode(`ns-share-v1\n${takeId}`) },
+      aes,
+      enc.encode(JSON.stringify(blob)),
+    ),
+  );
+  const epk = new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey));
+  return { v: 1, epk: b64u(epk), iv: b64u(iv), ct: b64u(ct) };
+}
+
+const base = { path: '/', secure: true, httpOnly: true, sameSite: 'no_restriction' };
+const cookie = (name: string, value: string) => ({
+  ...base,
+  name,
+  value,
+  domain: HOST,
+  hostOnly: true,
+});
+const blob = (over: Record<string, unknown> = {}) => ({
+  account: '1234567',
+  user: 'user@example.com',
+  cookies: [cookie('JSESSIONID', SECRET), cookie('NS_ROUTING', 'r1')],
+  fp: 'abcd1234',
+  gen: 3,
+  lease_s: 3600,
+  ...over,
+});
+
+let jar: any[];
+let store: Record<string, any>;
+let removeFails: boolean;
+let setFails: boolean;
+let fetchState: 'alive' | 'dead' | 'unknown';
+let fetchUser: string;
+
+beforeEach(() => {
+  forgetShareKeys();
+  forgetOwnCookieActivity();
+  jar = [];
+  store = {};
+  removeFails = false;
+  setFails = false;
+  fetchState = 'dead';
+  fetchUser = 'user@example.com';
+  (globalThis as any).chrome = {
+    ...(globalThis as any).chrome,
+    cookies: {
+      getAll: vi.fn(async () => jar.map((c) => ({ ...c }))),
+      set: vi.fn(async (details: any) => {
+        if (setFails) return null;
+        jar.push({
+          ...base,
+          name: details.name,
+          value: details.value,
+          domain: HOST,
+          hostOnly: true,
+        });
+        return details;
+      }),
+      remove: vi.fn(async (details: any) => {
+        if (!removeFails) jar = jar.filter((c) => c.name !== details.name);
+        return details;
+      }),
+    },
+    storage: {
+      local: {
+        get: vi.fn(async (keys: string[]) => Object.fromEntries(keys.map((k) => [k, store[k]]))),
+        set: vi.fn(async (o: Record<string, unknown>) => Object.assign(store, o)),
+      },
+    },
+  };
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string) => {
+      if (fetchState === 'dead')
+        return { ok: true, status: 200, url: `https://${HOST}/app/login/login.nl`, body: null };
+      if (fetchState === 'unknown') throw new Error('offline');
+      return {
+        ok: true,
+        status: 200,
+        url: `https://${HOST}/app/center/card.nl`,
+        body: null,
+        text: async () => `<!-- ${fetchUser} -->`,
+      };
+    }),
+  );
+});
+
+async function take(takeId = TAKE) {
+  const key = await createShareKey(takeId);
+  return key;
+}
+
+describe('the one-time key', () => {
+  test('the code is 8 digits, the same from the same key and take, and differs with either', async () => {
+    const key = await take();
+    expect(key.code).toMatch(/^\d{4} \d{4}$/);
+    expect(await shareCode(unb64u(key.pub), TAKE)).toBe(key.code);
+    expect(await shareCode(unb64u(key.pub), 'take-0000000002')).not.toBe(key.code);
+    forgetShareKeys();
+    expect((await take()).code).not.toBe(key.code);
+  });
+
+  test('only one key per take, and a bad take id makes none', async () => {
+    await take();
+    await expect(take()).rejects.toThrow(/already exists/);
+    await expect(createShareKey('x')).rejects.toThrow(/bad take id/);
+    await expect(createShareKey(undefined)).rejects.toThrow(/bad take id/);
+  });
+
+  test('the private key is not extractable and the reply carries only the public half', async () => {
+    const key = await take();
+    expect(Object.keys(key).sort()).toEqual(['code', 'pub', 'take_id']);
+    expect(unb64u(key.pub).length).toBe(65);
+  });
+
+  test('an entry opens once with the right key, never twice, never after the ttl', async () => {
+    const key = await take();
+    const cipher = await boardEncrypt(key.pub, TAKE, blob());
+    expect((await openSharedEntry(TAKE, cipher)).user).toBe('user@example.com');
+    await expect(openSharedEntry(TAKE, cipher)).rejects.toThrow(/no key/);
+
+    const late = await createShareKey('take-0000000003', 1000);
+    const lateCipher = await boardEncrypt(late.pub, 'take-0000000003', blob());
+    await expect(
+      openSharedEntry('take-0000000003', lateCipher, 1000 + KEY_TTL_MS + 1),
+    ).rejects.toThrow(/no key/);
+  });
+
+  test('an entry for another take or made for another key does not open', async () => {
+    const key = await take();
+    const cipher = await boardEncrypt(key.pub, 'take-0000000009', blob());
+    await expect(openSharedEntry(TAKE, cipher)).rejects.toBeDefined();
+    const other = await createShareKey('take-0000000004');
+    const foreign = await boardEncrypt(other.pub, TAKE, blob());
+    const again = await createShareKey('take-0000000005');
+    void again;
+    await expect(openSharedEntry('take-0000000005', foreign)).rejects.toBeDefined();
+  });
+});
+
+describe('importShared', () => {
+  const payload = async (
+    over: Record<string, unknown> = {},
+    b: unknown = blob(),
+    takeId = TAKE,
+  ) => {
+    const key = await createShareKey(takeId);
+    return {
+      host: HOST,
+      take_id: takeId,
+      grant_id: GRANT,
+      account: '1234567',
+      user: 'user@example.com',
+      cipher: await boardEncrypt(key.pub, takeId, b),
+      ...over,
+    };
+  };
+
+  test('writes the cookies and keeps a marker without values', async () => {
+    expect(await importShared(await payload())).toEqual({ imported: true });
+    expect(jar.map((c) => c.name).sort()).toEqual(['JSESSIONID', 'NS_ROUTING']);
+    const markers = await shareMarkers();
+    expect(markers).toEqual([
+      { account: '1234567', user: 'user@example.com', grant_id: GRANT, take_ids: [TAKE], gen: 3 },
+    ]);
+    expect(JSON.stringify(store[SHARE_MARKER_KEY])).not.toContain(SECRET);
+  });
+
+  test.each([
+    ['no user in the blob', { user: undefined }],
+    ['an empty user in the blob', { user: '' }],
+    ['another user in the blob', { user: 'other@example.com' }],
+    ['no account in the blob', { account: undefined }],
+    ['another account in the blob', { account: '7654321' }],
+    ['no cookies', { cookies: [] }],
+  ])('imports nothing for %s', async (_name, over) => {
+    expect(await importShared(await payload({}, blob(over)))).toMatchObject({
+      imported: false,
+      reason: 'mismatch',
+      erased: 'not_written',
+    });
+    expect(jar).toEqual([]);
+    expect(await shareMarkers()).toEqual([]);
+  });
+
+  test('an empty user in the grant is a mismatch too', async () => {
+    expect(await importShared(await payload({ user: '' }))).toMatchObject({ reason: 'mismatch' });
+    expect(jar).toEqual([]);
+  });
+
+  test('a session that is not our earlier import is never touched', async () => {
+    jar = [cookie('JSESSIONID', 'persons-own-session')];
+    expect(await importShared(await payload())).toMatchObject({
+      imported: false,
+      reason: 'foreign_session',
+      erased: 'not_written',
+    });
+    expect(jar.map((c) => c.value)).toEqual(['persons-own-session']);
+    expect(await shareMarkers()).toEqual([]);
+  });
+
+  test('a retry of the same lease erases the earlier import first and adds the take id', async () => {
+    expect(await importShared(await payload())).toEqual({ imported: true });
+    const second = await importShared(await payload({}, blob(), 'take-0000000002'));
+    expect(second).toEqual({ imported: true });
+    expect((await shareMarkers())[0].take_ids).toEqual([TAKE, 'take-0000000002']);
+  });
+
+  test('a retry that cannot erase imports nothing and says no', async () => {
+    await importShared(await payload());
+    removeFails = true;
+    expect(await importShared(await payload({}, blob(), 'take-0000000002'))).toMatchObject({
+      imported: false,
+      reason: 'erase_failed',
+      erased: 'no',
+    });
+  });
+
+  test('a write that fails leaves nothing behind and reports how the erase went', async () => {
+    setFails = true;
+    expect(await importShared(await payload())).toMatchObject({
+      imported: false,
+      reason: 'write_failed',
+      erased: 'yes',
+    });
+    expect(jar).toEqual([]);
+    expect(await shareMarkers()).toEqual([]);
+  });
+
+  test('a write that fails and cannot be erased keeps the marker, so the trace can be erased later', async () => {
+    setFails = true;
+    removeFails = true;
+    jar = [];
+    // Half written: one cookie landed before the failure.
+    (globalThis as any).chrome.cookies.set = vi.fn(async (d: any) => {
+      if (d.name === 'JSESSIONID') {
+        jar.push(cookie(d.name, d.value));
+        return d;
+      }
+      return null;
+    });
+    expect(await importShared(await payload())).toMatchObject({ imported: false, erased: 'no' });
+    expect((await shareMarkers())[0].take_ids).toEqual([TAKE]);
+  });
+
+  test('a cipher that does not open, or a missing key, imports nothing', async () => {
+    const p = await payload();
+    expect(await importShared({ ...p, cipher: { ...p.cipher, ct: 'AAAA' } })).toMatchObject({
+      reason: 'cannot_open',
+      erased: 'not_written',
+    });
+    expect(await importShared({ ...p, take_id: 'bad' })).toMatchObject({ reason: 'bad_request' });
+    expect(jar).toEqual([]);
+  });
+
+  test('refuses a host that is not an account host', async () => {
+    await expect(importShared({ ...(await payload()), host: 'evil.com' })).rejects.toThrow(
+      /not a NetSuite/,
+    );
+  });
+
+  test('refuses a cookie of another host in the blob', async () => {
+    const evil = blob({ cookies: [{ ...cookie('JSESSIONID', SECRET), domain: 'evil.com' }] });
+    expect(await importShared(await payload({}, evil))).toMatchObject({
+      reason: 'bad_cookies',
+      erased: 'not_written',
+    });
+    expect(jar).toEqual([]);
+    expect(await shareMarkers()).toEqual([]);
+  });
+});
+
+describe('erasing', () => {
+  const marker = {
+    '1234567.app.netsuite.com': {
+      account: '1234567',
+      user: 'user@example.com',
+      grant_id: GRANT,
+      take_ids: [TAKE],
+      gen: 3,
+    },
+  };
+
+  test('eraseHostCookies is yes only when a re-read finds none', async () => {
+    jar = [cookie('JSESSIONID', 'v'), cookie('NS_ROUTING', 'r')];
+    expect(await eraseHostCookies(HOST)).toBe('yes');
+    jar = [cookie('JSESSIONID', 'v')];
+    removeFails = true;
+    expect(await eraseHostCookies(HOST)).toBe('no');
+  });
+
+  test('yes clears the marker and reports every take id of the lease', async () => {
+    store[SHARE_MARKER_KEY] = { ...marker };
+    jar = [cookie('JSESSIONID', SECRET)];
+    expect(await eraseShared({ host: HOST })).toEqual({
+      erased: 'yes',
+      grant_id: GRANT,
+      take_ids: [TAKE],
+      gen: 3,
+    });
+    expect(jar).toEqual([]);
+    expect(await shareMarkers()).toEqual([]);
+  });
+
+  test('no keeps the marker so the answer survives a restart', async () => {
+    store[SHARE_MARKER_KEY] = { ...marker };
+    jar = [cookie('JSESSIONID', SECRET)];
+    removeFails = true;
+    expect(await eraseShared({ host: HOST })).toMatchObject({ erased: 'no' });
+    expect(await shareMarkers()).toHaveLength(1);
+  });
+
+  test('another user logged in is unknown and is not touched', async () => {
+    store[SHARE_MARKER_KEY] = { ...marker };
+    jar = [cookie('JSESSIONID', 'someone-else')];
+    fetchState = 'alive';
+    fetchUser = 'other@example.com';
+    // The probe reads the identity from the page.
+    (globalThis.fetch as any).mockImplementation(async () => ({
+      ok: true,
+      status: 200,
+      url: `https://${HOST}/app/center/card.nl`,
+      body: null,
+      text: async () => `<!-- user: other@example.com -->`,
+    }));
+    const out = await eraseShared({ host: HOST });
+    expect(out.erased).toBe('unknown');
+    expect(jar.map((c) => c.value)).toEqual(['someone-else']);
+  });
+
+  test('a profile that cannot be checked is unknown and is not touched', async () => {
+    store[SHARE_MARKER_KEY] = { ...marker };
+    jar = [cookie('JSESSIONID', SECRET)];
+    fetchState = 'unknown';
+    expect((await eraseShared({ host: HOST })).erased).toBe('unknown');
+    expect(jar).toHaveLength(1);
+  });
+
+  test('no marker is unknown: the profile is not ours to erase', async () => {
+    jar = [cookie('JSESSIONID', 'persons-own-session')];
+    expect(await eraseShared({ host: HOST })).toEqual({ erased: 'unknown' });
+    expect(jar).toHaveLength(1);
+  });
+
+  test('a dead session is erased and a profile with no cookies is yes', async () => {
+    store[SHARE_MARKER_KEY] = { ...marker };
+    jar = [];
+    expect((await eraseShared({ host: HOST })).erased).toBe('yes');
+  });
+});

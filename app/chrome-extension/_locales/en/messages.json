@@ -320,5 +320,41 @@
   "ownerTabShow": {
     "message": "Show",
     "description": "Button that expands a collapsed owner tab banner"
+  },
+  "nsSharedSectionLabel": {
+    "message": "Shared with you",
+    "description": "Popup section header for NetSuite sessions teammates offered"
+  },
+  "nsSharedMakeKey": {
+    "message": "Create key",
+    "description": "Button: make the one-time key for a shared session"
+  },
+  "nsSharedCodeHint": {
+    "message": "Compare this code with the one on the board, then confirm there. If they differ, do not confirm.",
+    "description": "Shown with the short code after a key was created"
+  },
+  "nsSharedKeyFailed": {
+    "message": "Could not create the key. Try again.",
+    "description": "Error under a shared session row"
+  },
+  "nsSharedBorrowed": {
+    "message": "In use here",
+    "description": "Label for a session borrowed into this profile"
+  },
+  "nsSharedReturn": {
+    "message": "Return",
+    "description": "Button: erase the borrowed session and tell the owner"
+  },
+  "nsSharedReturnYes": {
+    "message": "Erased and reported.",
+    "description": "Result of returning a borrowed session"
+  },
+  "nsSharedReturnNo": {
+    "message": "Could not erase everything. The owner was told.",
+    "description": "Result of returning a borrowed session"
+  },
+  "nsSharedReturnUnknown": {
+    "message": "Could not check this profile. Nothing was erased.",
+    "description": "Result of returning a borrowed session"
   }
 }

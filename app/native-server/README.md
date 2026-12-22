@@ -128,6 +128,15 @@ It is kept as `netsuite.team_share` in `config.json`: `{"allow": [{"profile": "w
 
 The bridge announces what it can do in the `X-NS-Store-Caps` header. No answer carries a cookie value.
 
+**Receiving a teammate's session (recipient side).** Nothing is imported unless a person asks for it:
+
+1. The popup's "Shared with you" section lists what teammates offered this profile (`GET /shared/pending`, metadata only). A click on **Create key** makes a one-time ECDH P-256 key inside the extension (the private half is not extractable and stays in memory for 5 minutes) and shows a short 8 digit code derived from the public half. The person compares it by eye with the code on the board and confirms there. There is no copy button, and no tool or message from the bridge can make a key.
+2. Once the board has the confirmation, the bridge fetches the entry once (`POST /shared/entry`), a ciphertext it cannot open, and hands it to the extension. The extension opens it (ECDH, HKDF-SHA256, AES-256-GCM, context `ns-share-v1\n<take_id>`), checks that the `account` and `user` in the blob are the grant's (an empty or missing user is a mismatch, nothing is imported), and writes the cookies only when the profile has no session of that account, or only our own earlier import of the same grant (which is erased first). A session that is not ours is never touched: the answer is `not_imported` with `erased: not_written`.
+3. A marker without values (`account`, `user`, `grant_id`, `take_ids`, `gen`) stays in `chrome.storage.local` while the import is in the profile.
+4. Return (the popup button, `netsuite_session_shared` action `return`, or the board's `erase` job) removes every cookie of the account host and reads again: `yes` only when none is left, `no` when some remain, `unknown` when another user is logged in or the profile cannot be checked (nothing is touched), then the board is told (`POST /shared/return`). The marker is dropped only on `yes`.
+
+`netsuite_session_shared` has `list` and `return`; there is no `take`. Taking needs a person.
+
 No MCP tool changes the policy. It is an opt-in, not a boundary against agents of your own OS user, which can run the command or edit the file.
 
 ### Transparent mode

@@ -20,6 +20,8 @@ import { NsTransparent } from './transparent';
 import { accountFromHost } from './account';
 import { ShareActions, tryCopyAgainstNetSuite } from './share-actions';
 import { readSharePolicy } from './share-policy';
+import { ShareImport } from './share-import';
+import { shareTool } from './share-tool';
 import { serverVersion } from '../../mcp/server-identity';
 import { moduleSwitch } from '../../mcp/module-switch';
 
@@ -105,6 +107,28 @@ function liveTools(): NsSessionTools {
 
 export const SHARE_POLL_MS = 5_000;
 let shareTimer: NodeJS.Timeout | null = null;
+let shareImportInstance: ShareImport | null = null;
+
+/** The recipient side of team sharing: the live instance, built with the live dependencies. */
+function shareImport(): ShareImport {
+  if (!shareImportInstance) {
+    liveTools();
+    const live = depsInstance as NsDeps;
+    shareImportInstance = new ShareImport({
+      store: live.store,
+      policy: () => nsConfig.read(),
+      importEntry: (profile, payload) =>
+        ask(profile, NativeMessageType.NS_SHARE_IMPORT, payload, 30_000),
+      erase: (profile, host) => ask(profile, NativeMessageType.NS_SHARE_ERASE, { host }, 30_000),
+      markers: async (profile) => {
+        const data = await ask(profile, NativeMessageType.NS_SHARE_MARKERS, {});
+        return Array.isArray(data?.markers) ? data.markers : [];
+      },
+      connectedProfiles: () => profileRegistry.getConnectedProfiles(),
+    });
+  }
+  return shareImportInstance;
+}
 let shareBusy = false;
 
 /**
@@ -127,6 +151,7 @@ function ensureSharePoller(): void {
     },
     tryCopy: (host, cookies) => tryCopyAgainstNetSuite(host, cookies),
     connectedProfiles: () => profileRegistry.getConnectedProfiles(),
+    erase: async (profile, host) => ({ ...(await shareImport().eraseOnly(profile, host)) }),
   });
   shareTimer = setInterval(() => {
     if (shareBusy || !moduleSwitch.isEnabled(NETSUITE_MODULE.id)) return;
@@ -135,6 +160,9 @@ function ensureSharePoller(): void {
       try {
         for (const profile of profileRegistry.getConnectedProfiles()) {
           await actions.pollOnce(profile).catch(() => 0);
+          await shareImport()
+            .pollOnce(profile)
+            .catch(() => 0);
         }
       } finally {
         shareBusy = false;
@@ -206,6 +234,10 @@ export const netsuiteModule: BridgeModule = {
   handle(name, args, ctx) {
     if (!OWNED.has(name)) return undefined;
     ensureSharePoller();
+    if (name === 'netsuite_session_shared') {
+      const profile = ctx.profile ?? profileRegistry.getConnectedProfiles()[0] ?? null;
+      return shareTool(shareImport(), args, profile);
+    }
     return liveTools().call(name, args, ctx.profile);
   },
   // Transparent mode: the extension reports a host, the bridge acts.
@@ -226,5 +258,17 @@ export const netsuiteModule: BridgeModule = {
     [NativeMessageType.NS_POPUP_LIST]: (_payload, profile) => liveTools().popupList(profile),
     [NativeMessageType.NS_POPUP_OPEN]: (payload, profile) =>
       liveTools().popupOpen(payload, profile),
+    // Team sharing, recipient side: what waits for this profile, and its one-time key.
+    [NativeMessageType.NS_SHARE_PENDING]: async (_payload, profile) => {
+      ensureSharePoller();
+      return { ok: true, pending: await shareImport().pending(profile) };
+    },
+    [NativeMessageType.NS_SHARE_RETURN]: async (payload, profile) => ({
+      ok: true,
+      ...(await shareImport().returnShared(profile, payload?.account)),
+    }),
+    [NativeMessageType.NS_SHARE_KEY]: async (payload, profile) => ({
+      ok: await shareImport().sendKey(profile, payload),
+    }),
   },
 };

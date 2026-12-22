@@ -1,0 +1,218 @@
+/**
+ * Team sharing, recipient side, in the bridge (design 2.3 steps 7-9, 2.5, 6.2).
+ * The bridge moves metadata and one ciphertext it cannot open: the one-time
+ * private key stays in the extension, so no cookie value passes through here.
+ *
+ *  - pending: which takes wait for this profile (`GET /shared/pending`);
+ *  - key: the extension's one-time public key goes to the board
+ *    (`POST /shared/key`), made only when a person asks in the popup;
+ *  - entry: once the person has confirmed on the board, the ciphertext is
+ *    fetched once (`POST /shared/entry`) and handed to the extension;
+ *  - return and erase: the extension erases the profile's cookies and the
+ *    answer (`yes`, `no`, `unknown`, `not_written`) goes back to the board.
+ */
+
+import { isAccountAllowed, isProfileAllowed, type NsPolicy } from './config';
+import { normalizeAccountOrHost } from './account';
+import type { NsStoreClient } from './store-client';
+
+export interface PendingTake {
+  take_id: string;
+  grant_id: string;
+  account: string;
+  user: string;
+  expires_at?: number | string | null;
+  /** The person confirmed on the board: the entry may be fetched. */
+  ready?: boolean;
+}
+
+export type ErasedAnswer = 'yes' | 'no' | 'unknown' | 'not_written';
+
+export interface ShareImportDeps {
+  store: NsStoreClient;
+  policy(): NsPolicy;
+  /** ns_share_import to the profile's extension. */
+  importEntry(profile: string, payload: Record<string, unknown>): Promise<any>;
+  /** ns_share_erase to the profile's extension. */
+  erase(profile: string, host: string): Promise<any>;
+  /** ns_share_markers: what is borrowed into the profile (no values). */
+  markers?(profile: string): Promise<Array<Record<string, unknown>>>;
+  connectedProfiles(): string[];
+  now?(): number;
+}
+
+const ID = /^[A-Za-z0-9_-]{8,64}$/;
+const ERASED = new Set<string>(['yes', 'no', 'unknown', 'not_written']);
+
+function bodyOf(answer: { kind: string; body?: any }): any {
+  return answer.kind === 'ok' ? answer.body : null;
+}
+
+function cleanPending(raw: any): PendingTake | null {
+  if (!raw || !ID.test(String(raw.take_id)) || !ID.test(String(raw.grant_id))) return null;
+  const account = normalizeAccountOrHost(raw.account);
+  if (!account || typeof raw.user !== 'string' || !raw.user.trim()) return null;
+  return {
+    take_id: raw.take_id,
+    grant_id: raw.grant_id,
+    account: account.account,
+    user: raw.user.trim().toLowerCase(),
+    expires_at: raw.expires_at ?? null,
+    ready: raw.ready === true,
+  };
+}
+
+export class ShareImport {
+  /** Takes handed to the extension once: a repeat poll must not fetch the entry again. */
+  private readonly fetched = new Set<string>();
+  private readonly quietUntil = new Map<string, number>();
+
+  constructor(private readonly deps: ShareImportDeps) {}
+
+  private allowed(profile: string, account: string): boolean {
+    const policy = this.deps.policy();
+    return isProfileAllowed(policy, profile) && isAccountAllowed(policy, account);
+  }
+
+  /** The takes waiting for this profile, without key or code. */
+  async pending(profile: string): Promise<PendingTake[]> {
+    return (await this.fetchPending(profile)).takes;
+  }
+
+  private async fetchPending(profile: string): Promise<{ ok: boolean; takes: PendingTake[] }> {
+    const answer = await this.deps.store.request('GET', '/shared/pending', {
+      query: { profile },
+      profile,
+    });
+    const list = Array.isArray(bodyOf(answer)?.pending) ? bodyOf(answer).pending : [];
+    const takes = list
+      .map(cleanPending)
+      .filter((t: PendingTake | null): t is PendingTake => !!t && this.allowed(profile, t.account));
+    return { ok: answer.kind === 'ok', takes };
+  }
+
+  /** The extension's one-time public key for a take, to the board. */
+  async sendKey(profile: string, payload: { take_id?: unknown; pub?: unknown }): Promise<boolean> {
+    if (!ID.test(String(payload?.take_id)) || typeof payload?.pub !== 'string') return false;
+    const answer = await this.deps.store.request('POST', '/shared/key', {
+      body: { take_id: payload.take_id, pub: payload.pub },
+      profile,
+    });
+    return answer.kind === 'ok';
+  }
+
+  /** Fetch and import every confirmed take of this profile; returns how many were tried. */
+  async pollOnce(profile: string): Promise<number> {
+    const now = (this.deps.now ?? Date.now)();
+    if (now < (this.quietUntil.get(profile) ?? 0)) return 0;
+    const { ok, takes } = await this.fetchPending(profile);
+    // A board without the route (or not answering) is not asked again for a minute.
+    if (!ok) this.quietUntil.set(profile, now + 60_000);
+    let tried = 0;
+    for (const take of takes) {
+      if (!take.ready || this.fetched.has(take.take_id)) continue;
+      this.fetched.add(take.take_id);
+      tried += 1;
+      await this.importOne(profile, take);
+    }
+    return tried;
+  }
+
+  private async importOne(profile: string, take: PendingTake): Promise<void> {
+    const host = normalizeAccountOrHost(take.account)?.host;
+    if (!host) return;
+    const entry = await this.deps.store.request('POST', '/shared/entry', {
+      body: { take_id: take.take_id },
+      profile,
+    });
+    const cipher = bodyOf(entry)?.cipher;
+    let result: any;
+    try {
+      result = cipher
+        ? await this.deps.importEntry(profile, {
+            host,
+            take_id: take.take_id,
+            grant_id: take.grant_id,
+            account: take.account,
+            user: take.user,
+            cipher,
+          })
+        : { imported: false, reason: 'no_entry', erased: 'not_written' };
+    } catch {
+      // The extension may have written before it failed: that is not known.
+      result = { imported: false, reason: 'failed', erased: 'unknown' };
+    }
+    if (result?.imported === true) return;
+    const erased: ErasedAnswer = ERASED.has(result?.erased) ? result.erased : 'unknown';
+    await this.deps.store.request('POST', '/shared/return', {
+      body: {
+        grant_id: take.grant_id,
+        take_id: take.take_id,
+        gen: bodyOf(entry)?.gen ?? null,
+        reason: 'not_imported',
+        erased,
+      },
+      profile,
+    });
+  }
+
+  /** End a borrowed session in this profile: the extension erases and the board is told. */
+  async returnShared(
+    profile: string,
+    accountInput: unknown,
+    reason: 'returned' | 'expired' | 'revoked' | 'dead_at_recipient' = 'returned',
+  ): Promise<{ erased: ErasedAnswer; reported: boolean }> {
+    const account = normalizeAccountOrHost(accountInput);
+    if (!account) return { erased: 'unknown', reported: false };
+    const out = await this.eraseOnly(profile, account.host);
+    if (!out.grant_id) return { erased: out.erased, reported: false };
+    const answer = await this.deps.store.request('POST', '/shared/return', {
+      body: {
+        grant_id: out.grant_id,
+        take_ids: out.take_ids,
+        gen: out.gen ?? null,
+        reason,
+        erased: out.erased,
+      },
+      profile,
+    });
+    return { erased: out.erased, reported: answer.kind === 'ok' };
+  }
+
+  /** What is borrowed into this profile: account, user and grant, never a value. */
+  async borrowed(
+    profile: string,
+  ): Promise<Array<{ account: string; user: string; grant_id: string }>> {
+    try {
+      const list = (await this.deps.markers?.(profile)) ?? [];
+      return list
+        .filter((m) => typeof m?.account === 'string' && typeof m?.user === 'string')
+        .map((m) => ({
+          account: String(m.account),
+          user: String(m.user),
+          grant_id: String(m.grant_id ?? ''),
+        }));
+    } catch {
+      return [];
+    }
+  }
+
+  /** The extension's erase for one host; never throws (a failure is `unknown`). */
+  async eraseOnly(
+    profile: string,
+    host: string,
+  ): Promise<{ erased: ErasedAnswer; grant_id?: string; take_ids?: string[]; gen?: unknown }> {
+    try {
+      const data = await this.deps.erase(profile, host);
+      const erased: ErasedAnswer = ERASED.has(data?.erased) ? data.erased : 'unknown';
+      return {
+        erased,
+        ...(typeof data?.grant_id === 'string' ? { grant_id: data.grant_id } : {}),
+        ...(Array.isArray(data?.take_ids) ? { take_ids: data.take_ids.map(String) } : {}),
+        ...(data?.gen !== undefined ? { gen: data.gen } : {}),
+      };
+    } catch {
+      return { erased: 'unknown' };
+    }
+  }
+}

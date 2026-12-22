@@ -15,9 +15,14 @@ import { NativeMessageType } from '@mokuhub/mokutab-shared';
 import { askBridge } from '../../bridge-channel';
 import { moduleExplicitlyOn } from '../../extension-module';
 import { ACCOUNT_HOST } from './cookies';
+import { createShareKey, dropShareKey, shareMarkers } from './share';
 
 export const NS_POPUP_LIST_MESSAGE = 'ns_sessions_list';
 export const NS_POPUP_OPEN_MESSAGE = 'ns_session_open';
+/** Sessions teammates offered to this profile, and the key a person asks for one of them. */
+export const NS_POPUP_SHARE_LIST_MESSAGE = 'ns_share_list';
+export const NS_POPUP_SHARE_KEY_MESSAGE = 'ns_share_key';
+export const NS_POPUP_SHARE_RETURN_MESSAGE = 'ns_share_return';
 /** The popup waits 3 s for the list; the bridge gets a little less. */
 export const LIST_TIMEOUT_MS = 2_800;
 /**
@@ -94,6 +99,13 @@ export async function handleNsPopupMessage(
   env: NsPopupEnv,
 ): Promise<Reply | null> {
   const type = message?.type;
+  if (
+    type === NS_POPUP_SHARE_LIST_MESSAGE ||
+    type === NS_POPUP_SHARE_KEY_MESSAGE ||
+    type === NS_POPUP_SHARE_RETURN_MESSAGE
+  ) {
+    return handleShareMessage(type, message, sender, env);
+  }
   if (type !== NS_POPUP_LIST_MESSAGE && type !== NS_POPUP_OPEN_MESSAGE) return null;
   if (!env.fromOwnPage(sender)) return fail('open_failed');
   if (!(await env.moduleOn())) return fail('module_off');
@@ -127,6 +139,50 @@ export async function handleNsPopupMessage(
   }
 }
 
+/**
+ * Team sharing in the popup. The list carries metadata only. The one-time key
+ * is made here and only for a message from this extension's own page, i.e. a
+ * click by a person; the bridge never asks for one. The reply carries the
+ * public half's short code, which the person compares with the board's.
+ */
+async function handleShareMessage(
+  type: string,
+  message: any,
+  sender: chrome.runtime.MessageSender,
+  env: NsPopupEnv,
+): Promise<Reply> {
+  if (!env.fromOwnPage(sender)) return fail('open_failed');
+  if (!(await env.moduleOn())) return fail('module_off');
+  try {
+    if (type === NS_POPUP_SHARE_LIST_MESSAGE) {
+      const data = await env.ask(NativeMessageType.NS_SHARE_PENDING, {}, LIST_TIMEOUT_MS);
+      if (data?.ok !== true || !Array.isArray(data.pending)) return fail('store_unreachable');
+      return { ok: true, pending: data.pending, borrowed: await shareMarkers() };
+    }
+    if (type === NS_POPUP_SHARE_RETURN_MESSAGE) {
+      const account = typeof message?.account === 'string' ? message.account.trim() : '';
+      if (!account) return fail('open_failed');
+      const data = await env.ask(NativeMessageType.NS_SHARE_RETURN, { account }, OPEN_TIMEOUT_MS);
+      return data?.ok === true
+        ? { ok: true, erased: data.erased, reported: data.reported === true }
+        : fail('store_unreachable');
+    }
+    const takeId = message?.take_id;
+    const made = await createShareKey(takeId);
+    const sent = await env.ask(
+      NativeMessageType.NS_SHARE_KEY,
+      { take_id: made.take_id, pub: made.pub },
+      LIST_TIMEOUT_MS,
+    );
+    if (sent?.ok === true) return { ok: true, code: made.code };
+    // The board did not take it: a retry may make a fresh one.
+    dropShareKey(made.take_id);
+    return fail('store_unreachable');
+  } catch {
+    return fail('open_failed');
+  }
+}
+
 const liveEnv: NsPopupEnv = {
   moduleOn: () => moduleExplicitlyOn('netsuite'),
   ask: (type, payload, timeoutMs) => askBridge(type, payload, timeoutMs),
@@ -142,7 +198,15 @@ export function startNsPopup(env: NsPopupEnv = liveEnv): void {
   started = true;
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const type = message?.type;
-    if (type !== NS_POPUP_LIST_MESSAGE && type !== NS_POPUP_OPEN_MESSAGE) return false;
+    if (
+      type !== NS_POPUP_LIST_MESSAGE &&
+      type !== NS_POPUP_OPEN_MESSAGE &&
+      type !== NS_POPUP_SHARE_LIST_MESSAGE &&
+      type !== NS_POPUP_SHARE_KEY_MESSAGE &&
+      type !== NS_POPUP_SHARE_RETURN_MESSAGE
+    ) {
+      return false;
+    }
     void handleNsPopupMessage(message, sender, env)
       .catch((): Reply => fail('open_failed'))
       .then((reply) => sendResponse(reply));

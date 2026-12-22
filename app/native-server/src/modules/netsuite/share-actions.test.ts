@@ -1,6 +1,7 @@
 import { fingerprint } from './account';
 import {
   COPY_CHECK_PATH,
+  POLL_BACKOFF_MS,
   ShareActions,
   tryCopyAgainstNetSuite,
   type ShareActionDeps,
@@ -228,10 +229,65 @@ describe('pollOnce', () => {
     expect(posts.map((p) => (p.body as any).id)).toEqual(['w1', 'a1']);
   });
 
-  test('a profile with no opt-in costs no request', async () => {
-    const { actions, requests } = build({ policy: () => policy({ allow: [] }) });
+  test('a board without the route is not asked again for a minute', async () => {
+    let clock = 1000;
+    const asked: string[] = [];
+    const { actions } = build({
+      now: () => clock,
+      store: {
+        request: async (_method: string, route: string) => {
+          asked.push(route);
+          return { kind: 'error', status: 404, code: 'http_404', body: null };
+        },
+      } as any,
+    });
     expect(await actions.pollOnce('work')).toBe(0);
-    expect(requests).toEqual([]);
+    expect(await actions.pollOnce('work')).toBe(0);
+    expect(asked).toHaveLength(1);
+    clock += POLL_BACKOFF_MS + 1;
+    await actions.pollOnce('work');
+    expect(asked).toHaveLength(2);
+  });
+
+  test("an erase job runs without an opt-in, because the offer policy is not the recipient's", async () => {
+    const erased: string[] = [];
+    const { actions } = build({
+      policy: () => policy({ allow: [] }),
+      erase: async (_profile, host) => {
+        erased.push(host);
+        return { erased: 'yes', grant_id: 'g', take_ids: ['t1'], gen: 3 };
+      },
+    });
+    expect(await actions.run('work', { id: 'e1', type: 'erase', account: '1234567' })).toEqual({
+      id: 'e1',
+      type: 'erase',
+      erased: 'yes',
+      grant_id: 'g',
+      take_ids: ['t1'],
+      gen: 3,
+    });
+    expect(erased).toEqual([HOST]);
+  });
+
+  test('an erase that throws is unknown, and without the dependency it is refused', async () => {
+    const thrower = build({
+      erase: async () => {
+        throw new Error('no extension');
+      },
+    });
+    expect(
+      await thrower.actions.run('work', { id: 'e', type: 'erase', account: '1234567' }),
+    ).toEqual({
+      id: 'e',
+      type: 'erase',
+      erased: 'unknown',
+    });
+    const none = build();
+    expect(
+      await none.actions.run('work', { id: 'e', type: 'erase', account: '1234567' }),
+    ).toMatchObject({
+      error: 'failed',
+    });
   });
 
   test('an unknown job type is answered, not run', async () => {

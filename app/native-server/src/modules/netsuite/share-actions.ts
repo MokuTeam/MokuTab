@@ -31,7 +31,13 @@ export interface ShareActionDeps {
   /** One GET with the copy to a page that needs a login, no redirects followed. */
   tryCopy(host: string, cookies: NsCookie[]): Promise<CopyVerdict>;
   connectedProfiles(): string[];
+  /** Erase a borrowed session (recipient side, share-import.ts); the extension decides what is ours. */
+  erase?(profile: string, host: string): Promise<Record<string, unknown>>;
+  now?(): number;
 }
+
+/** After the board did not answer a poll (an older board has no such route) this profile waits a while. */
+export const POLL_BACKOFF_MS = 60_000;
 
 export interface ShareJob {
   id: string;
@@ -53,15 +59,22 @@ function bodyOf(answer: { kind: string; body?: any }): any {
 }
 
 export class ShareActions {
+  private readonly quietUntil = new Map<string, number>();
+
   constructor(private readonly deps: ShareActionDeps) {}
 
   /** One poll for one profile: fetch its jobs, run them, post each result. Returns how many ran. */
   async pollOnce(profile: string): Promise<number> {
-    if (this.deps.policy().allow.every((pair) => pair.profile !== profile)) return 0;
+    const now = (this.deps.now ?? Date.now)();
+    if (now < (this.quietUntil.get(profile) ?? 0)) return 0;
     const answer = await this.deps.store.request('GET', '/shared/actions', {
       query: { profile },
       profile,
     });
+    if (answer.kind !== 'ok') {
+      this.quietUntil.set(profile, now + POLL_BACKOFF_MS);
+      return 0;
+    }
     const jobs: ShareJob[] = Array.isArray(bodyOf(answer)?.actions) ? bodyOf(answer).actions : [];
     let ran = 0;
     for (const job of jobs.slice(0, 8)) {
@@ -77,6 +90,15 @@ export class ShareActions {
     const base = { id: job.id, type: job.type };
     const account = normalizeAccountOrHost(job.account);
     if (!account) return { ...base, error: 'failed', reason: 'not_an_account' };
+    // Erasing a borrowed session is the recipient's own business: the offer policy does not apply.
+    if (job.type === 'erase') {
+      if (!this.deps.erase) return { ...base, error: 'failed', reason: 'unknown_type' };
+      try {
+        return { ...base, ...(await this.deps.erase(profile, account.host)) };
+      } catch {
+        return { ...base, erased: 'unknown' };
+      }
+    }
     const decision = shareDecision(this.deps.policy(), profile, account.account);
     if (!decision.allowed) return { ...base, error: 'policy', reason: decision.reason };
     try {

@@ -4,12 +4,15 @@
  * while the module is on; failures are short codes; no cookie value anywhere.
  */
 
-import { describe, expect, test } from 'vitest';
+import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { NativeMessageType } from '@mokuhub/mokutab-shared';
+import { forgetShareKeys, SHARE_MARKER_KEY } from '@/entrypoints/background/modules/netsuite/share';
 import {
   LIST_TIMEOUT_MS,
   NS_POPUP_LIST_MESSAGE,
   NS_POPUP_OPEN_MESSAGE,
+  NS_POPUP_SHARE_KEY_MESSAGE,
+  NS_POPUP_SHARE_LIST_MESSAGE,
   OPEN_TIMEOUT_MS,
   handleNsPopupMessage,
   isOwnPage,
@@ -158,5 +161,106 @@ describe('popup NetSuite sessions requests', () => {
     expect(isOwnPage({ id: 'own' } as chrome.runtime.MessageSender, 'own', origin)).toBe(false);
     expect(isOwnPage({ ...ok, id: 'other' }, 'own', origin)).toBe(false);
     expect(isOwnPage(undefined, 'own', origin)).toBe(false);
+  });
+});
+
+describe('popup team sharing requests', () => {
+  const TAKE = 'take-0000000001';
+  const PENDING = {
+    take_id: TAKE,
+    grant_id: 'grant-0000000001',
+    account: '1234567',
+    user: 'u@example.com',
+  };
+  let store: Record<string, unknown>;
+
+  beforeEach(() => {
+    forgetShareKeys();
+    store = {};
+    (globalThis as any).chrome = {
+      ...(globalThis as any).chrome,
+      storage: {
+        local: {
+          get: vi.fn(async (keys: string[]) => Object.fromEntries(keys.map((k) => [k, store[k]]))),
+          set: vi.fn(async (o: Record<string, unknown>) => Object.assign(store, o)),
+        },
+      },
+    };
+  });
+
+  test('the list is metadata from the bridge plus the markers, no key and no code', async () => {
+    store[SHARE_MARKER_KEY] = {
+      h: { account: '1234567', user: 'u@example.com', grant_id: 'g', take_ids: [TAKE], gen: 1 },
+    };
+    const h = env({ answer: () => ({ ok: true, pending: [PENDING] }) });
+    const out: any = await handleNsPopupMessage(
+      { type: NS_POPUP_SHARE_LIST_MESSAGE },
+      POPUP,
+      h.env,
+    );
+    expect(out).toEqual({
+      ok: true,
+      pending: [PENDING],
+      borrowed: [
+        { account: '1234567', user: 'u@example.com', grant_id: 'g', take_ids: [TAKE], gen: 1 },
+      ],
+    });
+    expect(h.asked.map((a) => a.type)).toEqual([NativeMessageType.NS_SHARE_PENDING]);
+  });
+
+  test('a click makes one key, sends only its public half to the bridge and shows the code', async () => {
+    const h = env({ answer: () => ({ ok: true }) });
+    const out: any = await handleNsPopupMessage(
+      { type: NS_POPUP_SHARE_KEY_MESSAGE, take_id: TAKE },
+      POPUP,
+      h.env,
+    );
+    expect(out.ok).toBe(true);
+    expect(out.code).toMatch(/^\d{4} \d{4}$/);
+    expect(h.asked).toHaveLength(1);
+    expect(h.asked[0].type).toBe(NativeMessageType.NS_SHARE_KEY);
+    expect(Object.keys(h.asked[0].payload).sort()).toEqual(['pub', 'take_id']);
+    // The code itself never goes to the bridge.
+    expect(JSON.stringify(h.asked)).not.toContain(out.code);
+    // A second click for the same take makes no second key.
+    expect(
+      await handleNsPopupMessage({ type: NS_POPUP_SHARE_KEY_MESSAGE, take_id: TAKE }, POPUP, h.env),
+    ).toEqual({ ok: false, code: 'open_failed' });
+    expect(h.asked).toHaveLength(1);
+  });
+
+  test('a key is made only for a message from this extension own page, with the module on', async () => {
+    const h = env({ answer: () => ({ ok: true }) });
+    const foreign = {
+      id: 'other',
+      url: 'https://evil.example.com/',
+    } as chrome.runtime.MessageSender;
+    expect(
+      await handleNsPopupMessage(
+        { type: NS_POPUP_SHARE_KEY_MESSAGE, take_id: TAKE },
+        foreign,
+        h.env,
+      ),
+    ).toEqual({ ok: false, code: 'open_failed' });
+    const off = env({ moduleOn: async () => false });
+    expect(
+      await handleNsPopupMessage(
+        { type: NS_POPUP_SHARE_KEY_MESSAGE, take_id: TAKE },
+        POPUP,
+        off.env,
+      ),
+    ).toEqual({ ok: false, code: 'module_off' });
+    expect(h.asked).toEqual([]);
+    expect(off.asked).toEqual([]);
+  });
+
+  test('a bad take id or a bridge that refuses the key is a failure, not a code', async () => {
+    const h = env({ answer: () => ({ ok: false }) });
+    expect(
+      await handleNsPopupMessage({ type: NS_POPUP_SHARE_KEY_MESSAGE, take_id: 'x' }, POPUP, h.env),
+    ).toEqual({ ok: false, code: 'open_failed' });
+    expect(
+      await handleNsPopupMessage({ type: NS_POPUP_SHARE_KEY_MESSAGE, take_id: TAKE }, POPUP, h.env),
+    ).toEqual({ ok: false, code: 'store_unreachable' });
   });
 });
