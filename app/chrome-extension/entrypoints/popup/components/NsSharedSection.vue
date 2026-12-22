@@ -90,6 +90,9 @@ async function refresh(): Promise<void> {
     const reply = await chrome.runtime.sendMessage({ type: 'ns_share_list' });
     if (reply?.ok !== true) return;
     pending.value = Array.isArray(reply.pending) ? reply.pending : [];
+    // A take that is gone at the session store takes its code with it.
+    const live = new Set(pending.value.map((take) => take.take_id));
+    codes.value = Object.fromEntries(Object.entries(codes.value).filter(([id]) => live.has(id)));
     borrowed.value = Array.isArray(reply.borrowed) ? reply.borrowed : [];
   } catch {
     /* the bridge is not there: the section stays as it was */

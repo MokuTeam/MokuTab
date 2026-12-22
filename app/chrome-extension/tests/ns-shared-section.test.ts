@@ -95,6 +95,23 @@ describe('NsSharedSection', () => {
     await vi.waitFor(() => expect(el.querySelector('[role="status"]')).not.toBeNull());
   });
 
+  it('a code goes when its take is no longer offered', async () => {
+    const el = await mountSection();
+    (el.querySelector('.ns-shared-button') as HTMLButtonElement).click();
+    await vi.waitFor(() => expect(el.querySelector('[data-testid="share-code"]')).not.toBeNull());
+    answers.ns_share_list = {
+      ok: true,
+      pending: [],
+      borrowed: [
+        { account: '7654321', user: 'b@example.com', grant_id: 'g2', take_ids: [], gen: 1 },
+      ],
+    };
+    // Giving a session back refreshes the list at once.
+    const buttons = el.querySelectorAll('.ns-shared-button');
+    (buttons[buttons.length - 1] as HTMLButtonElement).click();
+    await vi.waitFor(() => expect(el.querySelector('[data-testid="share-code"]')).toBeNull());
+  });
+
   it('erased but not reported is not shown as done', async () => {
     answers.ns_share_return = { ok: true, erased: 'yes', reported: false };
     const el = await mountSection();

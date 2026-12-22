@@ -209,6 +209,38 @@ describe('popup team sharing requests', () => {
     expect(h.asked.map((a) => a.type)).toEqual([NativeMessageType.NS_SHARE_PENDING]);
   });
 
+  test('a take that ends at the session store takes its key along', async () => {
+    const h = env({ answer: () => ({ ok: true }) });
+    const made: any = await handleNsPopupMessage(
+      { type: NS_POPUP_SHARE_KEY_MESSAGE, take_id: TAKE },
+      POPUP,
+      h.env,
+    );
+    expect(made.ok).toBe(true);
+    const listing = env({
+      answer: () => ({
+        ok: true,
+        pending: [
+          {
+            take_id: TAKE,
+            grant_id: 'g',
+            account: '1234567',
+            user: 'u@example.com',
+            expires_in_ms: 0,
+          },
+        ],
+      }),
+    });
+    await handleNsPopupMessage({ type: NS_POPUP_SHARE_LIST_MESSAGE }, POPUP, listing.env);
+    // The key is gone: making one again for the same take is allowed, which a live key refuses.
+    const again: any = await handleNsPopupMessage(
+      { type: NS_POPUP_SHARE_KEY_MESSAGE, take_id: TAKE },
+      POPUP,
+      h.env,
+    );
+    expect(again.ok).toBe(true);
+  });
+
   test('a click makes one key, sends only its public half to the bridge and shows the code', async () => {
     const h = env({ answer: () => ({ ok: true }) });
     const out: any = await handleNsPopupMessage(

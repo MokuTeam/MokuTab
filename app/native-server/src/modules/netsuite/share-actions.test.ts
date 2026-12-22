@@ -439,6 +439,37 @@ describe('pollOnce', () => {
     expect(acks).toEqual([]);
   });
 
+  test('an erase result answered with open takes is sent once more naming them, and acknowledged for ours', async () => {
+    const posts: any[] = [];
+    const acks: any[] = [];
+    const open = 'take-0000000009';
+    const { actions } = build({
+      erase: async () => ({ erased: 'yes', grant_id: 'g1', take_ids: ['t1'], gen: 3 }),
+      ack: async (_p, _h, grant, ids) => void acks.push([grant, ids]),
+      store: {
+        request: async (_m: string, route: string, options: any = {}) => {
+          if (route === '/shared/actions')
+            return {
+              kind: 'ok',
+              status: 200,
+              body: { actions: [{ id: 'e1', type: 'erase', account: '1234567' }] },
+            };
+          if (route === '/shared/actions/result') {
+            posts.push(options.body);
+            return posts.length === 1
+              ? { kind: 'error', status: 409, code: 'open_takes', body: { open: [open] } }
+              : { kind: 'ok', status: 200, body: {} };
+          }
+          return { kind: 'ok', status: 200, body: {} };
+        },
+      } as any,
+    });
+    await actions.pollOnce('work');
+    expect(posts).toHaveLength(2);
+    expect(posts[1]).toMatchObject({ id: 'e1', erased: 'yes', take_ids: ['t1', open] });
+    expect(acks).toEqual([['g1', ['t1']]]);
+  });
+
   test('a refused result post says nothing about the lease: 404 none keeps the marker', async () => {
     const acks: string[] = [];
     const refused = build({

@@ -9,6 +9,7 @@
 
 import { isProfileAllowed } from '../../server/profile-policy';
 import { fingerprint, normalizeAccountOrHost } from './account';
+import { openTakesOf } from './share-import';
 import { shareDecision, type SharePolicy } from './share-policy';
 import { sessionCookie, type NsCookie, type SessionStateAnswer } from './session-tools';
 import type { NsStoreClient } from './store-client';
@@ -53,6 +54,8 @@ export interface ShareActionDeps {
   now?(): number;
   /** The board has the result of an erase job: the extension may drop its marker. */
   ack?(profile: string, host: string, grantId: string, takeIds: string[]): Promise<unknown>;
+  /** Whether any of these takes is being imported by this bridge now. */
+  importing?(ids: readonly string[]): boolean;
   /** Test seam: whether the rejection sign is verified (COPY_CHECK_VERIFIED). */
   copyCheckVerified?: boolean;
 }
@@ -115,10 +118,23 @@ export class ShareActions {
       // A logout whose answer was lost comes again: it is answered with what it found the first
       // time, not run once more (the session it ended is gone, which would read as "changed").
       const result = this.answered.get(job.id) ?? (await this.run(profile, job));
-      const posted = await this.deps.store.request('POST', '/shared/actions/result', {
+      let posted = await this.deps.store.request('POST', '/shared/actions/result', {
         body: result,
         profile,
       });
+      // The store counts takes of this borrow the answer did not name (a 409 `open_takes`): once
+      // more, erased again, naming ours and theirs, unless one of them is being imported now.
+      const open = job.type === 'erase' && result.erased === 'yes' ? openTakesOf(posted) : null;
+      if (open && !this.deps.importing?.(open)) {
+        const again = await this.run(profile, job);
+        if (again.erased === 'yes') {
+          const ours = Array.isArray(result.take_ids) ? result.take_ids.map(String) : [];
+          posted = await this.deps.store.request('POST', '/shared/actions/result', {
+            body: { ...again, take_ids: [...new Set([...ours, ...open])] },
+            profile,
+          });
+        }
+      }
       // An erase the board has a `yes` for is done (a refused result post says nothing about the lease): the marker can go.
       if (
         job.type === 'erase' &&

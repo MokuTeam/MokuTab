@@ -15,7 +15,7 @@ import { NativeMessageType } from '@mokuhub/mokutab-shared';
 import { askBridge } from '../../bridge-channel';
 import { moduleExplicitlyOn } from '../../extension-module';
 import { ACCOUNT_HOST } from './cookies';
-import { createShareKey, dropShareKey, shareMarkers } from './share';
+import { createShareKey, dropShareKey, limitShareKey, shareMarkers } from './share';
 
 export const NS_POPUP_LIST_MESSAGE = 'ns_sessions_list';
 export const NS_POPUP_OPEN_MESSAGE = 'ns_session_open';
@@ -162,6 +162,12 @@ async function handleShareMessage(
     if (type === NS_POPUP_SHARE_LIST_MESSAGE) {
       const data = await env.ask(NativeMessageType.NS_SHARE_PENDING, {}, LIST_TIMEOUT_MS);
       if (data?.ok !== true || !Array.isArray(data.pending)) return fail('store_unreachable');
+      // The take's own end: the key goes with it, so a code on screen is never a dead one.
+      for (const take of data.pending) {
+        if (typeof take?.take_id === 'string' && typeof take?.expires_in_ms === 'number') {
+          limitShareKey(take.take_id, take.expires_in_ms);
+        }
+      }
       return { ok: true, pending: data.pending, borrowed: await shareMarkers() };
     }
     if (type === NS_POPUP_SHARE_RETURN_MESSAGE) {

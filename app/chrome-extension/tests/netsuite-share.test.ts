@@ -12,6 +12,7 @@ import {
   forgetShareKeys,
   importShared,
   ackShared,
+  limitShareKey,
   limitToLease,
   validLease,
   KEY_TTL_MS,
@@ -241,6 +242,33 @@ const payload = async (over: Record<string, unknown> = {}, b: unknown = blob(), 
     ...over,
   };
 };
+
+describe('the end of a take', () => {
+  test('the key goes when the session store says the take ends, whichever comes first', async () => {
+    const key = await createShareKey(TAKE, 1000);
+    limitShareKey(TAKE, 5_000, 1000);
+    const cipher = await boardEncrypt(key.pub, TAKE, blob());
+    await expect(openSharedEntry(TAKE, cipher, 1000 + 5_001)).rejects.toThrow(/no key/);
+    const second = await createShareKey('take-0000000002', 1000);
+    limitShareKey('take-0000000002', 0, 1000);
+    await expect(
+      openSharedEntry(
+        'take-0000000002',
+        await boardEncrypt(second.pub, 'take-0000000002', blob()),
+        1001,
+      ),
+    ).rejects.toThrow(/no key/);
+    const third = await createShareKey('take-0000000003', 1000);
+    limitShareKey('take-0000000003', 60_000, 1000);
+    await expect(
+      openSharedEntry(
+        'take-0000000003',
+        await boardEncrypt(third.pub, 'take-0000000003', blob()),
+        2000,
+      ),
+    ).resolves.toBeTruthy();
+  });
+});
 
 describe('importShared', () => {
   test('writes the cookies and keeps a marker without values', async () => {

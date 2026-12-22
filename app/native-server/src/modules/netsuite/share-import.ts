@@ -23,6 +23,8 @@ export interface PendingTake {
   account: string;
   user: string;
   expires_at?: number | string | null;
+  /** Milliseconds this take still lives, counted from the answer; the extension drops its key by it. */
+  expires_in_ms?: number;
   /** The person confirmed on the board: the entry may be fetched. */
   ready?: boolean;
 }
@@ -61,6 +63,11 @@ function cleanPending(raw: any): PendingTake | null {
     account: account.account,
     user: raw.user.trim().toLowerCase(),
     expires_at: raw.expires_at ?? null,
+    ...(typeof raw.expires_in_ms === 'number' &&
+    Number.isFinite(raw.expires_in_ms) &&
+    raw.expires_in_ms >= 0
+      ? { expires_in_ms: Math.floor(raw.expires_in_ms) }
+      : {}),
     ready: raw.ready === true,
   };
 }
@@ -76,6 +83,23 @@ export function boardClosed(answer: { kind: string; status?: number; code?: stri
     (answer.kind === 'error' &&
       (answer.status === 410 || (answer.status === 404 && answer.code === 'none')))
   );
+}
+
+/**
+ * The session store counts takes of this borrow the report did not name: a 409 `open_takes` with
+ * their ids. Anything else is not that (a 409 `share_off` is temporary, and is handled as such).
+ */
+export function openTakesOf(answer: {
+  kind: string;
+  status?: number;
+  code?: string;
+  body?: any;
+}): string[] | null {
+  if (answer.kind !== 'error' || answer.status !== 409 || answer.code !== 'open_takes') return null;
+  const open = answer.body?.open;
+  if (!Array.isArray(open)) return null;
+  const ids = open.filter((id: unknown): id is string => typeof id === 'string' && ID.test(id));
+  return ids.length > 0 ? ids : null;
 }
 
 /** The generation goes into a report only when it is known: the board refuses `gen: null` (400). */
@@ -96,6 +120,8 @@ export class ShareImport {
   /** Until when a profile is polled every 5 s: after its popup looked, or a key was sent. */
   private readonly watchUntil = new Map<string, number>();
   private readonly idleUntil = new Map<string, number>();
+  /** Takes whose entry is being imported now: a report must not name them as open. */
+  private readonly importing = new Set<string>();
   /** `not_imported` reports the board has not taken yet, sent again on the next poll. */
   private readonly unreported = new Map<
     string,
@@ -181,7 +207,21 @@ export class ShareImport {
     return tried;
   }
 
+  /** Whether any of these takes is being imported by this bridge now. */
+  isImporting(ids: readonly string[]): boolean {
+    return ids.some((id) => this.importing.has(id));
+  }
+
   private async importOne(profile: string, take: PendingTake): Promise<void> {
+    this.importing.add(take.take_id);
+    try {
+      await this.importOneNow(profile, take);
+    } finally {
+      this.importing.delete(take.take_id);
+    }
+  }
+
+  private async importOneNow(profile: string, take: PendingTake): Promise<void> {
     const host = normalizeAccountOrHost(take.account)?.host;
     if (!host) return;
     const entry = await this.deps.store.request('POST', '/shared/entry', {
@@ -301,18 +341,33 @@ export class ShareImport {
     if (!account) return { erased: 'unknown', reported: false };
     const out = await this.eraseOnly(profile, account.host);
     if (!out.grant_id) return { erased: out.erased, reported: false };
-    const answer = await this.deps.store.request('POST', '/shared/return', {
-      body: {
-        grant_id: out.grant_id,
-        // The board looks a lease up by one take id: the newest one.
-        ...(out.take_ids?.length ? { take_id: out.take_ids[out.take_ids.length - 1] } : {}),
-        take_ids: out.take_ids,
-        ...genOf(out.gen),
-        reason,
-        erased: out.erased,
-      },
+    const report = (ids: string[] | undefined) => ({
+      grant_id: out.grant_id,
+      // The board looks a lease up by one take id: the newest one.
+      ...(ids?.length ? { take_id: ids[ids.length - 1] } : {}),
+      take_ids: ids,
+      ...genOf(out.gen),
+      reason,
+      erased: out.erased,
+    });
+    let answer = await this.deps.store.request('POST', '/shared/return', {
+      body: report(out.take_ids),
       profile,
     });
+    // The store counts takes of this borrow that the report did not name (an entry whose answer
+    // was lost): once more, erased again, naming ours and theirs, unless one of them is being
+    // imported just now.
+    const open = out.erased === 'yes' ? openTakesOf(answer) : null;
+    if (open && !this.isImporting(open)) {
+      const again = await this.eraseOnly(profile, account.host, out.grant_id);
+      if (again.erased === 'yes') {
+        const ids = [...new Set([...(out.take_ids ?? []), ...open])];
+        answer = await this.deps.store.request('POST', '/shared/return', {
+          body: report(ids),
+          profile,
+        });
+      }
+    }
     const reported = answer.kind === 'ok';
     if (out.erased === 'yes' && boardClosed(answer)) {
       await this.acknowledge(profile, account.host, out.grant_id, out.take_ids ?? []);

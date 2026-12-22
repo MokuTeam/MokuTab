@@ -178,6 +178,7 @@ function ensureSharePoller(): void {
     }),
     ack: (profile, host, grantId, takeIds) =>
       shareImport().acknowledge(profile, host, grantId, takeIds),
+    importing: (ids) => shareImport().isImporting(ids),
   });
   shareTimer = setInterval(() => {
     if (shareBusy || !moduleSwitch.isEnabled(NETSUITE_MODULE.id)) return;

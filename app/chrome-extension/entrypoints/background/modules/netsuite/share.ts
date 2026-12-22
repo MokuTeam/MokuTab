@@ -49,6 +49,8 @@ interface OneTimeKey {
   privateKey: CryptoKey;
   pub: string;
   created: number;
+  /** The session store said the take ends then: the key goes with it. */
+  expires?: number;
 }
 
 const keys = new Map<string, OneTimeKey>();
@@ -58,6 +60,15 @@ export function forgetShareKeys(): void {
 }
 
 /** The key of one take is dropped (the board did not take its public half). */
+/** The take lives `ms` more at the session store: the key (and with it the code) ends then. */
+export function limitShareKey(takeId: string, ms: number, now: number = Date.now()): void {
+  const key = keys.get(takeId);
+  if (!key || !Number.isFinite(ms)) return;
+  const end = now + Math.max(0, ms);
+  key.expires = key.expires === undefined ? end : Math.min(key.expires, end);
+  if (key.expires <= now) keys.delete(takeId);
+}
+
 export function dropShareKey(takeId: string): void {
   keys.delete(takeId);
 }
@@ -136,7 +147,9 @@ export async function openSharedEntry(
 ): Promise<SharedBlob> {
   const key = keys.get(takeId);
   keys.delete(takeId);
-  if (!key || now - key.created > KEY_TTL_MS) throw new Error('no key for this take');
+  if (!key || now - key.created > KEY_TTL_MS || (key.expires !== undefined && now > key.expires)) {
+    throw new Error('no key for this take');
+  }
   if (!cipher || (cipher.v !== undefined && cipher.v !== 1)) throw new Error('unknown cipher');
   const epk = await crypto.subtle.importKey(
     'raw',
