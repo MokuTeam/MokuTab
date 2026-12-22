@@ -433,12 +433,10 @@ async function importNow(payload: ShareImportPayload): Promise<ShareImportResult
     }
   }
 
-  // The ids of an erased lease are not carried over: its report was made (or is made by its own
-  // return), and a later `yes` naming them again would be refused by the board as unknown.
-  const take_ids =
-    marker && marker.grant_id === payload.grant_id && marker.erased !== true
-      ? [...marker.take_ids]
-      : [];
+  // The ids of the same grant are carried over, an erased lease included: its report may not have
+  // reached the board (503, timeout, sharing off), and a `yes` for a later take has to close the
+  // whole borrow. The board drops ids it already closed.
+  const take_ids = marker && marker.grant_id === payload.grant_id ? [...marker.take_ids] : [];
   // The marker is kept first: a write that dies half way still has a trace to erase by.
   markers[host] = {
     account: payload.account.trim().toUpperCase(),

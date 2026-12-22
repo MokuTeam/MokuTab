@@ -469,7 +469,7 @@ describe('an erased lease whose report is still outstanding', () => {
     expect(((store[SHARE_MARKER_KEY] as any)[HOST] as any).take_ids).toEqual([TAKE]);
   });
 
-  test('a new import into a clean profile starts from its own take id and clears the flag', async () => {
+  test('a new import into a clean profile keeps the take ids of the lease and clears the flag', async () => {
     await erasedAndUnreported();
     const key = await createShareKey('take-0000000002');
     const out = await importShared({
@@ -482,8 +482,26 @@ describe('an erased lease whose report is still outstanding', () => {
     });
     expect(out).toEqual({ imported: true });
     const now = (await shareMarkers())[0] as any;
-    expect(now.take_ids).toEqual(['take-0000000002']);
+    expect(now.take_ids).toEqual([TAKE, 'take-0000000002']);
     expect(now.erased).toBeUndefined();
+  });
+
+  test('the report did not arrive, a new Take comes: the next yes closes the whole borrow', async () => {
+    await erasedAndUnreported();
+    const key = await createShareKey('take-0000000002');
+    expect(
+      await importShared({
+        host: HOST,
+        take_id: 'take-0000000002',
+        grant_id: GRANT,
+        account: '1234567',
+        user: 'user@example.com',
+        cipher: await boardEncrypt(key.pub, 'take-0000000002', blob()),
+      }),
+    ).toEqual({ imported: true });
+    const out: any = await eraseShared({ host: HOST });
+    expect(out).toMatchObject({ erased: 'yes', grant_id: GRANT });
+    expect(out.take_ids).toEqual([TAKE, 'take-0000000002']);
   });
 
   test('a failed write that erased is remembered the same way', async () => {
@@ -567,7 +585,7 @@ describe('work at the same time', () => {
     await erasing;
     expect(await importing).toEqual({ imported: true });
     const now = (store[SHARE_MARKER_KEY] as any)[HOST];
-    expect(now.take_ids).toEqual(['take-0000000002']);
+    expect(now.take_ids).toEqual([TAKE, 'take-0000000002']);
     expect(now.erased).toBeUndefined();
     expect(jar.some((c) => c.name === 'JSESSIONID')).toBe(true);
   });
