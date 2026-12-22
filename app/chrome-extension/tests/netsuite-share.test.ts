@@ -385,6 +385,103 @@ describe('importShared', () => {
   });
 });
 
+describe('an erased lease whose report is still outstanding', () => {
+  const marker = {
+    [HOST]: {
+      account: '1234567',
+      user: 'user@example.com',
+      grant_id: GRANT,
+      take_ids: [TAKE],
+      gen: 3,
+    },
+  };
+
+  async function erasedAndUnreported() {
+    store[SHARE_MARKER_KEY] = { ...marker };
+    jar = [cookie('JSESSIONID', SECRET)];
+    expect((await eraseShared({ host: HOST })).erased).toBe('yes');
+    expect(((store[SHARE_MARKER_KEY] as any)[HOST] as any).erased).toBe(true);
+  }
+
+  test('a person who logged in afterwards as the same user is never erased by a repeat return', async () => {
+    await erasedAndUnreported();
+    jar = [cookie('JSESSIONID', 'persons-own-login')];
+    expect(await eraseShared({ host: HOST })).toEqual({
+      erased: 'yes',
+      grant_id: GRANT,
+      take_ids: [TAKE],
+      gen: 3,
+    });
+    expect(jar.map((c) => c.value)).toEqual(['persons-own-login']);
+  });
+
+  test('the lost yes can still be sent when somebody else logged in', async () => {
+    await erasedAndUnreported();
+    jar = [cookie('JSESSIONID', 'someone-else')];
+    (globalThis.fetch as any).mockImplementation(async () => ({
+      ok: true,
+      status: 200,
+      url: `https://${HOST}/app/center/card.nl`,
+      body: null,
+      text: async () => `<!-- user: other@example.com -->`,
+    }));
+    expect((await eraseShared({ host: HOST })).erased).toBe('yes');
+    expect(jar).toHaveLength(1);
+  });
+
+  test('a new Take does not take a login since the erase for its own import', async () => {
+    await erasedAndUnreported();
+    jar = [cookie('JSESSIONID', 'persons-own-login')];
+    const key = await createShareKey('take-0000000002');
+    const out = await importShared({
+      host: HOST,
+      take_id: 'take-0000000002',
+      grant_id: GRANT,
+      account: '1234567',
+      user: 'user@example.com',
+      cipher: await boardEncrypt(key.pub, 'take-0000000002', blob()),
+    });
+    expect(out).toMatchObject({ imported: false, reason: 'foreign_session' });
+    expect(jar.map((c) => c.value)).toEqual(['persons-own-login']);
+    expect(((store[SHARE_MARKER_KEY] as any)[HOST] as any).take_ids).toEqual([TAKE]);
+  });
+
+  test('a new import into a clean profile keeps the take ids and clears the flag', async () => {
+    await erasedAndUnreported();
+    const key = await createShareKey('take-0000000002');
+    const out = await importShared({
+      host: HOST,
+      take_id: 'take-0000000002',
+      grant_id: GRANT,
+      account: '1234567',
+      user: 'user@example.com',
+      cipher: await boardEncrypt(key.pub, 'take-0000000002', blob()),
+    });
+    expect(out).toEqual({ imported: true });
+    const now = (await shareMarkers())[0] as any;
+    expect(now.take_ids).toEqual([TAKE, 'take-0000000002']);
+    expect(now.erased).toBeUndefined();
+  });
+
+  test('a failed write that erased is remembered the same way', async () => {
+    setFails = true;
+    const key = await createShareKey(TAKE);
+    const out: any = await importShared({
+      host: HOST,
+      take_id: TAKE,
+      grant_id: GRANT,
+      account: '1234567',
+      user: 'user@example.com',
+      cipher: await boardEncrypt(key.pub, TAKE, blob()),
+    });
+    expect(out).toMatchObject({ reason: 'write_failed', erased: 'yes' });
+    expect(((store[SHARE_MARKER_KEY] as any)[HOST] as any).erased).toBe(true);
+    jar = [cookie('JSESSIONID', 'persons-own-login')];
+    expect((await eraseShared({ host: HOST })).erased).toBe('yes');
+    expect(jar).toHaveLength(1);
+  });
+});
+
 describe('the lease', () => {
   test('caps a later date, keeps an earlier one, and gives a session cookie the end of the lease', () => {
     const out = limitToLease(
@@ -473,11 +570,20 @@ describe('erasing', () => {
       cleared: false,
     });
     expect(await shareMarkers()).toHaveLength(1);
-    expect(await ackShared({ host: HOST, grant_id: GRANT })).toEqual({ cleared: true });
+    // The same grant with another list of take ids is not the report the marker waits for.
+    for (const take_ids of [undefined, [], ['other-take-0001'], [TAKE, 'take-0000000002']]) {
+      expect(await ackShared({ host: HOST, grant_id: GRANT, take_ids })).toEqual({
+        cleared: false,
+      });
+    }
+    expect(await shareMarkers()).toHaveLength(1);
+    expect(await ackShared({ host: HOST, grant_id: GRANT, take_ids: [TAKE] })).toEqual({
+      cleared: true,
+    });
     expect(await shareMarkers()).toEqual([]);
-    await expect(ackShared({ host: 'evil.com', grant_id: GRANT })).rejects.toThrow(
-      /not a NetSuite/,
-    );
+    await expect(
+      ackShared({ host: 'evil.com', grant_id: GRANT, take_ids: [TAKE] }),
+    ).rejects.toThrow(/not a NetSuite/);
   });
 
   test('no keeps the marker so the answer survives a restart', async () => {

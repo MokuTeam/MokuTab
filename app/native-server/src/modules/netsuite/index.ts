@@ -120,8 +120,12 @@ function shareImport(): ShareImport {
       importEntry: (profile, payload) =>
         ask(profile, NativeMessageType.NS_SHARE_IMPORT, payload, 30_000),
       erase: (profile, host) => ask(profile, NativeMessageType.NS_SHARE_ERASE, { host }, 30_000),
-      ack: (profile, host, grantId) =>
-        ask(profile, NativeMessageType.NS_SHARE_ACK, { host, grant_id: grantId }),
+      ack: (profile, host, grantId, takeIds) =>
+        ask(profile, NativeMessageType.NS_SHARE_ACK, {
+          host,
+          grant_id: grantId,
+          take_ids: takeIds,
+        }),
       markers: async (profile) => {
         const data = await ask(profile, NativeMessageType.NS_SHARE_MARKERS, {});
         return Array.isArray(data?.markers) ? data.markers : [];
@@ -155,7 +159,8 @@ function ensureSharePoller(): void {
     tryCopy: (host, cookies) => tryCopyAgainstNetSuite(host, cookies),
     connectedProfiles: () => profileRegistry.getConnectedProfiles(),
     erase: async (profile, host) => ({ ...(await shareImport().eraseOnly(profile, host)) }),
-    ack: (profile, host, grantId) => shareImport().acknowledge(profile, host, grantId),
+    ack: (profile, host, grantId, takeIds) =>
+      shareImport().acknowledge(profile, host, grantId, takeIds),
   });
   shareTimer = setInterval(() => {
     if (shareBusy || !moduleSwitch.isEnabled(NETSUITE_MODULE.id)) return;

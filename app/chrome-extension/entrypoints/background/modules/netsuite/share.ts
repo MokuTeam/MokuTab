@@ -32,6 +32,8 @@ export interface ShareMarker {
   grant_id: string;
   take_ids: string[];
   gen: number | string;
+  /** Everything of this lease was erased here; the board has not confirmed the report yet. */
+  erased?: true;
 }
 
 interface OneTimeKey {
@@ -227,19 +229,44 @@ async function currentSession(
  */
 export async function eraseShared(payload: any): Promise<EraseResult> {
   const host = accountHost(payload);
-  const marker = (await readMarkers())[host];
+  const markers = await readMarkers();
+  const marker = markers[host];
   if (!marker) return { erased: 'unknown' };
   const meta = { grant_id: marker.grant_id, take_ids: marker.take_ids, gen: marker.gen };
+  // Already erased and only the report is outstanding: whatever is in the profile now is
+  // somebody's own session (a person who logged in since), so it is not touched.
+  if (marker.erased === true) return { erased: 'yes', ...meta };
   const session = await currentSession(host, marker);
   if (session === 'other' || session === 'unknown') return { erased: 'unknown', ...meta };
-  return { erased: await eraseHostCookies(host), ...meta };
+  const erased = await eraseHostCookies(host);
+  if (erased === 'yes') await rememberErased(markers, host);
+  return { erased, ...meta };
 }
 
-/** ns_share_ack {host, grant_id}: the board has the report, the marker of that grant can go. */
+/** The lease's cookies are gone: remember it, so a later login is never mistaken for them. */
+async function rememberErased(markers: Record<string, ShareMarker>, host: string): Promise<void> {
+  if (!markers[host]) return;
+  markers[host] = { ...markers[host], erased: true };
+  await writeMarkers(markers);
+}
+
+/**
+ * ns_share_ack {host, grant_id, take_ids}: the board has the report of exactly this lease, so
+ * the marker can go. A different grant or a different list of take ids keeps it.
+ */
 export async function ackShared(payload: any): Promise<{ cleared: boolean }> {
   const host = accountHost(payload);
   const markers = await readMarkers();
-  if (!markers[host] || markers[host].grant_id !== payload?.grant_id) return { cleared: false };
+  const marker = markers[host];
+  if (!marker || marker.grant_id !== payload?.grant_id) return { cleared: false };
+  const given = Array.isArray(payload?.take_ids) ? payload.take_ids.map(String) : null;
+  if (
+    !given ||
+    given.length !== marker.take_ids.length ||
+    !marker.take_ids.every((id) => given.includes(id))
+  ) {
+    return { cleared: false };
+  }
   delete markers[host];
   await writeMarkers(markers);
   return { cleared: true };
@@ -344,7 +371,11 @@ export async function importShared(payload: ShareImportPayload): Promise<ShareIm
   const marker = markers[host];
   const present = (await chrome.cookies.getAll({ domain: host })).filter((c) => ofHost(c, host));
   if (present.length) {
-    const own = marker && marker.grant_id === payload.grant_id && same(marker.user, payload.user);
+    const own =
+      marker &&
+      marker.erased !== true &&
+      marker.grant_id === payload.grant_id &&
+      same(marker.user, payload.user);
     if (!own) {
       // A session that is not our earlier import: not touched.
       return { imported: false, reason: 'foreign_session', erased: 'not_written' };
@@ -381,6 +412,7 @@ export async function importShared(payload: ShareImportPayload): Promise<ShareIm
     // A half written session is not left behind: erase it and say how that went. The marker
     // stays, with every take id of the lease, until the board has the report (ns_share_ack).
     const erased = await eraseHostCookies(host);
+    if (erased === 'yes') await rememberErased(markers, host);
     return { imported: false, reason: 'write_failed', erased, ...traceOf(markers[host]) };
   }
   return { imported: true };

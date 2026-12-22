@@ -300,16 +300,19 @@ describe('pollOnce', () => {
     const acks: string[] = [];
     const erase = async () => ({ erased: 'yes', grant_id: 'g1', take_ids: ['t1'], gen: 3 });
     const ok = build(
-      { erase, ack: async (_p, host, grant) => void acks.push(`${host} ${grant}`) },
+      {
+        erase,
+        ack: async (_p, host, grant, ids) => void acks.push(`${host} ${grant} ${ids.join(',')}`),
+      },
       { actions: [{ id: 'e1', type: 'erase', account: '1234567' }] },
     );
     await ok.actions.pollOnce('work');
-    expect(acks).toEqual([`${HOST} g1`]);
+    expect(acks).toEqual([`${HOST} g1 t1`]);
 
     acks.length = 0;
     const lost = build({
       erase,
-      ack: async (_p, host, grant) => void acks.push(`${host} ${grant}`),
+      ack: async (_p, host, grant, ids) => void acks.push(`${host} ${grant} ${ids.join(',')}`),
       store: {
         request: async (_m: string, route: string) =>
           route === '/shared/actions'

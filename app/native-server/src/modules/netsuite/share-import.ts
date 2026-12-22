@@ -36,7 +36,7 @@ export interface ShareImportDeps {
   /** ns_share_erase to the profile's extension. */
   erase(profile: string, host: string): Promise<any>;
   /** ns_share_ack: the board has the report of this grant, the extension may drop its marker. */
-  ack?(profile: string, host: string, grantId: string): Promise<unknown>;
+  ack?(profile: string, host: string, grantId: string, takeIds: string[]): Promise<unknown>;
   /** ns_share_markers: what is borrowed into the profile (no values). */
   markers?(profile: string): Promise<Array<Record<string, unknown>>>;
   connectedProfiles(): string[];
@@ -170,13 +170,19 @@ export class ShareImport {
       profile,
     });
     // The marker goes only once the board has a `yes` for it.
-    if (erased === 'yes' && answer.kind === 'ok') await this.acknowledge(profile, host, grantId);
+    if (erased === 'yes' && answer.kind === 'ok')
+      await this.acknowledge(profile, host, grantId, takeIds);
   }
 
   /** Tell the extension the report arrived (never throws). */
-  async acknowledge(profile: string, host: string, grantId: string): Promise<void> {
+  async acknowledge(
+    profile: string,
+    host: string,
+    grantId: string,
+    takeIds: string[],
+  ): Promise<void> {
     try {
-      await this.deps.ack?.(profile, host, grantId);
+      await this.deps.ack?.(profile, host, grantId, takeIds);
     } catch {
       /* the marker stays, the next return sends the report again */
     }
@@ -203,8 +209,9 @@ export class ShareImport {
       profile,
     });
     const reported = answer.kind === 'ok';
-    if (reported && out.erased === 'yes')
-      await this.acknowledge(profile, account.host, out.grant_id);
+    if (reported && out.erased === 'yes') {
+      await this.acknowledge(profile, account.host, out.grant_id, out.take_ids ?? []);
+    }
     return { erased: out.erased, reported };
   }
 

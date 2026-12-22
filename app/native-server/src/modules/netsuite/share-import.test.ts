@@ -227,9 +227,9 @@ describe('an entry answer that did not arrive', () => {
 });
 
 describe('the marker and the report', () => {
-  const acks: Array<[string, string, string]> = [];
-  const ackDep = async (profile: string, host: string, grantId: string) => {
-    acks.push([profile, host, grantId]);
+  const acks: Array<[string, string, string, string[]]> = [];
+  const ackDep = async (profile: string, host: string, grantId: string, takeIds: string[]) => {
+    acks.push([profile, host, grantId, takeIds]);
   };
   const failing = (kind: 'ok' | 'no_store') => ({
     store: {
@@ -269,7 +269,7 @@ describe('the marker and the report', () => {
     acks.length = 0;
     const { share } = build({ ack: ackDep });
     expect(await share.returnShared('work', '1234567')).toEqual({ erased: 'yes', reported: true });
-    expect(acks).toEqual([['work', '1234567.app.netsuite.com', GRANT]]);
+    expect(acks).toEqual([['work', '1234567.app.netsuite.com', GRANT, [TAKE]]]);
   });
 
   test('a return the board did not get is not acknowledged: the next one sends it again', async () => {

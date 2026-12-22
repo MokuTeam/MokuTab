@@ -47,7 +47,7 @@ export interface ShareActionDeps {
   erase?(profile: string, host: string): Promise<Record<string, unknown>>;
   now?(): number;
   /** The board has the result of an erase job: the extension may drop its marker. */
-  ack?(profile: string, host: string, grantId: string): Promise<unknown>;
+  ack?(profile: string, host: string, grantId: string, takeIds: string[]): Promise<unknown>;
   /** Test seam: whether the rejection sign is verified (COPY_CHECK_VERIFIED). */
   copyCheckVerified?: boolean;
 }
@@ -108,7 +108,10 @@ export class ShareActions {
         typeof result.grant_id === 'string'
       ) {
         const host = normalizeAccountOrHost(job.account)?.host;
-        if (host) await this.deps.ack?.(profile, host, result.grant_id).catch(() => undefined);
+        if (host) {
+          const takeIds = Array.isArray(result.take_ids) ? result.take_ids.map(String) : [];
+          await this.deps.ack?.(profile, host, result.grant_id, takeIds).catch(() => undefined);
+        }
       }
       ran += 1;
     }
