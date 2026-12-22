@@ -296,6 +296,35 @@ describe('pollOnce', () => {
     expect(erased).toEqual([HOST]);
   });
 
+  test('an erase the board has a yes for is acknowledged, one it did not get is not', async () => {
+    const acks: string[] = [];
+    const erase = async () => ({ erased: 'yes', grant_id: 'g1', take_ids: ['t1'], gen: 3 });
+    const ok = build(
+      { erase, ack: async (_p, host, grant) => void acks.push(`${host} ${grant}`) },
+      { actions: [{ id: 'e1', type: 'erase', account: '1234567' }] },
+    );
+    await ok.actions.pollOnce('work');
+    expect(acks).toEqual([`${HOST} g1`]);
+
+    acks.length = 0;
+    const lost = build({
+      erase,
+      ack: async (_p, host, grant) => void acks.push(`${host} ${grant}`),
+      store: {
+        request: async (_m: string, route: string) =>
+          route === '/shared/actions'
+            ? {
+                kind: 'ok',
+                status: 200,
+                body: { actions: [{ id: 'e1', type: 'erase', account: '1234567' }] },
+              }
+            : { kind: 'no_store', reason: 'x' },
+      } as any,
+    });
+    await lost.actions.pollOnce('work');
+    expect(acks).toEqual([]);
+  });
+
   test('an erase that throws is unknown, and without the dependency it is refused', async () => {
     const thrower = build({
       erase: async () => {

@@ -46,6 +46,8 @@ export interface ShareActionDeps {
   /** Erase a borrowed session (recipient side, share-import.ts); the extension decides what is ours. */
   erase?(profile: string, host: string): Promise<Record<string, unknown>>;
   now?(): number;
+  /** The board has the result of an erase job: the extension may drop its marker. */
+  ack?(profile: string, host: string, grantId: string): Promise<unknown>;
   /** Test seam: whether the rejection sign is verified (COPY_CHECK_VERIFIED). */
   copyCheckVerified?: boolean;
 }
@@ -94,7 +96,20 @@ export class ShareActions {
     for (const job of jobs.slice(0, 8)) {
       if (!job || typeof job.id !== 'string' || typeof job.type !== 'string') continue;
       const result = await this.run(profile, job);
-      await this.deps.store.request('POST', '/shared/actions/result', { body: result, profile });
+      const posted = await this.deps.store.request('POST', '/shared/actions/result', {
+        body: result,
+        profile,
+      });
+      // An erase the board has a `yes` for is done: the marker can go.
+      if (
+        job.type === 'erase' &&
+        posted.kind === 'ok' &&
+        result.erased === 'yes' &&
+        typeof result.grant_id === 'string'
+      ) {
+        const host = normalizeAccountOrHost(job.account)?.host;
+        if (host) await this.deps.ack?.(profile, host, result.grant_id).catch(() => undefined);
+      }
       ran += 1;
     }
     return ran;

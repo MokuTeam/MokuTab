@@ -203,31 +203,46 @@ export interface EraseResult {
 }
 
 /**
+ * Whether the session now in the profile is the borrowed user's. `none`: no session cookie;
+ * `ours`: dead, or alive as the marker's user; `other`: alive as somebody else; `unknown`: not told.
+ */
+async function currentSession(
+  host: string,
+  marker: ShareMarker,
+): Promise<'none' | 'ours' | 'other' | 'unknown'> {
+  const present = (await chrome.cookies.getAll({ domain: host })).filter((c) => ofHost(c, host));
+  if (!present.some((c) => /^JSESSIONID$/i.test(c.name))) return 'none';
+  const probe = await probeNsSession({ host }).catch(() => ({ state: 'unknown' as const }));
+  if (probe.state === 'unknown') return 'unknown';
+  if (probe.state === 'alive' && !same((probe as any).identity?.user, marker.user)) return 'other';
+  return 'ours';
+}
+
+/**
  * ns_share_erase {host}: end a borrowed session in this profile. `yes` only
  * when the host's cookies are gone and a re-read found none. Another user's live
  * session, or a profile that cannot be checked, is `unknown` and is not touched.
+ * The marker stays after `yes` until the board has the report (ns_share_ack), so a
+ * report that did not get through can be sent again with every take id.
  */
 export async function eraseShared(payload: any): Promise<EraseResult> {
   const host = accountHost(payload);
-  const markers = await readMarkers();
-  const marker = markers[host];
+  const marker = (await readMarkers())[host];
   if (!marker) return { erased: 'unknown' };
   const meta = { grant_id: marker.grant_id, take_ids: marker.take_ids, gen: marker.gen };
-  const present = (await chrome.cookies.getAll({ domain: host })).filter((c) => ofHost(c, host));
-  if (present.some((c) => /^JSESSIONID$/i.test(c.name))) {
-    const probe = await probeNsSession({ host }).catch(() => ({ state: 'unknown' as const }));
-    // Only the borrowed user's session is ours to erase; anything else stays.
-    if (probe.state === 'unknown') return { erased: 'unknown', ...meta };
-    if (probe.state === 'alive' && !same((probe as any).identity?.user, marker.user)) {
-      return { erased: 'unknown', ...meta };
-    }
-  }
-  const erased = await eraseHostCookies(host);
-  if (erased === 'yes') {
-    delete markers[host];
-    await writeMarkers(markers);
-  }
-  return { erased, ...meta };
+  const session = await currentSession(host, marker);
+  if (session === 'other' || session === 'unknown') return { erased: 'unknown', ...meta };
+  return { erased: await eraseHostCookies(host), ...meta };
+}
+
+/** ns_share_ack {host, grant_id}: the board has the report, the marker of that grant can go. */
+export async function ackShared(payload: any): Promise<{ cleared: boolean }> {
+  const host = accountHost(payload);
+  const markers = await readMarkers();
+  if (!markers[host] || markers[host].grant_id !== payload?.grant_id) return { cleared: false };
+  delete markers[host];
+  await writeMarkers(markers);
+  return { cleared: true };
 }
 
 // --- import ---------------------------------------------------------------
@@ -244,7 +259,19 @@ export interface ShareImportPayload {
 
 export type ShareImportResult =
   | { imported: true }
-  | { imported: false; reason: string; erased: Erased };
+  | {
+      imported: false;
+      reason: string;
+      erased: Erased;
+      /** With a marker: the lease's take ids, so a `yes` can close them all. */
+      grant_id?: string;
+      take_ids?: string[];
+      gen?: number | string;
+    };
+
+function traceOf(marker: ShareMarker) {
+  return { grant_id: marker.grant_id, take_ids: marker.take_ids, gen: marker.gen };
+}
 
 function same(a: unknown, b: unknown): boolean {
   return (
@@ -255,19 +282,31 @@ function same(a: unknown, b: unknown): boolean {
   );
 }
 
-/** No imported cookie outlives the lease: expirationDate is capped to now + lease_s (seconds). */
+/** The longest lease the board hands out (design 2.3: 10 hours). */
+export const MAX_LEASE_S = 10 * 3600;
+
+/** A usable lease: a finite positive number of seconds, at most MAX_LEASE_S. */
+export function validLease(leaseS: unknown): number | null {
+  return typeof leaseS === 'number' && Number.isFinite(leaseS) && leaseS > 0
+    ? Math.min(leaseS, MAX_LEASE_S)
+    : null;
+}
+
+/**
+ * No imported cookie outlives the lease: every cookie gets an expirationDate of at most
+ * now + lease_s, a session cookie (no date) included, so the browser drops it at the end.
+ */
 export function limitToLease(
   cookies: NsCookie[],
-  leaseS: unknown,
+  leaseS: number,
   nowS: number = Date.now() / 1000,
 ): NsCookie[] {
-  if (typeof leaseS !== 'number' || !Number.isFinite(leaseS) || leaseS <= 0) return cookies;
   const cap = nowS + leaseS;
-  return cookies.map((c) =>
-    typeof c.expirationDate === 'number' && c.expirationDate > cap
-      ? { ...c, expirationDate: cap }
-      : c,
-  );
+  return cookies.map((c) => ({
+    ...c,
+    expirationDate:
+      typeof c.expirationDate === 'number' && c.expirationDate < cap ? c.expirationDate : cap,
+  }));
 }
 
 /**
@@ -292,6 +331,10 @@ export async function importShared(payload: ShareImportPayload): Promise<ShareIm
     return { imported: false, reason: 'mismatch', erased: 'not_written' };
   }
 
+  // No lease, no import: the session must have an end the browser enforces.
+  const lease = validLease(blob.lease_s);
+  if (lease === null) return { imported: false, reason: 'bad_lease', erased: 'not_written' };
+
   // A cookie of another host, or a malformed one, refuses the whole entry before anything changes.
   if (!cookies.every((c) => typeof c?.domain === 'string' && ofHost(c, host))) {
     return { imported: false, reason: 'bad_cookies', erased: 'not_written' };
@@ -306,8 +349,16 @@ export async function importShared(payload: ShareImportPayload): Promise<ShareIm
       // A session that is not our earlier import: not touched.
       return { imported: false, reason: 'foreign_session', erased: 'not_written' };
     }
+    // Our import of this grant, but is it still the session that is there? A person who logged in
+    // since, or a profile that cannot be checked, is left alone.
+    const session = await currentSession(host, marker);
+    if (session === 'other' || session === 'unknown') {
+      return { imported: false, reason: 'foreign_session', erased: 'unknown', ...traceOf(marker) };
+    }
     const erased = await eraseHostCookies(host);
-    if (erased !== 'yes') return { imported: false, reason: 'erase_failed', erased };
+    if (erased !== 'yes') {
+      return { imported: false, reason: 'erase_failed', erased, ...traceOf(marker) };
+    }
   }
 
   const take_ids = marker && marker.grant_id === payload.grant_id ? [...marker.take_ids] : [];
@@ -322,19 +373,15 @@ export async function importShared(payload: ShareImportPayload): Promise<ShareIm
   await writeMarkers(markers);
   let written = 0;
   try {
-    written = (await writeNsCookies({ host, cookies: limitToLease(cookies, blob.lease_s) }))
-      .written;
+    written = (await writeNsCookies({ host, cookies: limitToLease(cookies, lease) })).written;
   } catch {
     written = 0;
   }
   if (written !== cookies.length) {
-    // A half written session is not left behind: erase it and say how that went.
+    // A half written session is not left behind: erase it and say how that went. The marker
+    // stays, with every take id of the lease, until the board has the report (ns_share_ack).
     const erased = await eraseHostCookies(host);
-    if (erased === 'yes') {
-      delete markers[host];
-      await writeMarkers(markers);
-    }
-    return { imported: false, reason: 'write_failed', erased };
+    return { imported: false, reason: 'write_failed', erased, ...traceOf(markers[host]) };
   }
   return { imported: true };
 }

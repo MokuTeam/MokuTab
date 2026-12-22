@@ -64,6 +64,7 @@ export enum NativeMessageType {
   NS_SHARE_PENDING = 'ns_share_pending',
   NS_SHARE_RETURN = 'ns_share_return',
   NS_SHARE_MARKERS = 'ns_share_markers',
+  NS_SHARE_ACK = 'ns_share_ack',
   // Extension -> bridge, NetSuite module transparent mode. Each carries only a
   // host (plus a tab id, a target path or a reason), never a cookie value.
   NS_SESSION_CHANGED = 'ns_session_changed',

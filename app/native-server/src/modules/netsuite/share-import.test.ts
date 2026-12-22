@@ -226,6 +226,129 @@ describe('an entry answer that did not arrive', () => {
   });
 });
 
+describe('the marker and the report', () => {
+  const acks: Array<[string, string, string]> = [];
+  const ackDep = async (profile: string, host: string, grantId: string) => {
+    acks.push([profile, host, grantId]);
+  };
+  const failing = (kind: 'ok' | 'no_store') => ({
+    store: {
+      request: async (_m: string, route: string) => {
+        if (route === '/shared/pending') {
+          return {
+            kind: 'ok',
+            status: 200,
+            body: {
+              pending: [
+                {
+                  take_id: TAKE,
+                  grant_id: GRANT,
+                  account: '1234567',
+                  user: 'u@example.com',
+                  ready: true,
+                },
+              ],
+            },
+          };
+        }
+        if (route === '/shared/entry') {
+          return {
+            kind: 'ok',
+            status: 200,
+            body: { cipher: { v: 1, epk: 'e', iv: 'i', ct: 'c' }, gen: 3 },
+          };
+        }
+        return kind === 'ok'
+          ? { kind: 'ok', status: 200, body: {} }
+          : { kind: 'no_store', reason: 'x' };
+      },
+    } as any,
+  });
+
+  test('a return the board has with yes is acknowledged, so the extension can drop its marker', async () => {
+    acks.length = 0;
+    const { share } = build({ ack: ackDep });
+    expect(await share.returnShared('work', '1234567')).toEqual({ erased: 'yes', reported: true });
+    expect(acks).toEqual([['work', '1234567.app.netsuite.com', GRANT]]);
+  });
+
+  test('a return the board did not get is not acknowledged: the next one sends it again', async () => {
+    acks.length = 0;
+    const { share } = build({ ...failing('no_store'), ack: ackDep });
+    expect(await share.returnShared('work', '1234567')).toEqual({ erased: 'yes', reported: false });
+    expect(acks).toEqual([]);
+  });
+
+  test('only yes is acknowledged', async () => {
+    acks.length = 0;
+    const { share } = build({
+      ack: ackDep,
+      erase: async () => ({ erased: 'no', grant_id: GRANT, take_ids: [TAKE], gen: 3 }),
+    });
+    await share.returnShared('work', '1234567');
+    expect(acks).toEqual([]);
+  });
+
+  test('a refused import that erased reports every take id of the lease and is acknowledged', async () => {
+    acks.length = 0;
+    const calls: any[] = [];
+    const base = failing('ok');
+    const { share } = build({
+      ...base,
+      store: {
+        request: async (m: string, route: string, o: any) => {
+          calls.push({ route, body: o?.body });
+          return (base.store as any).request(m, route, o);
+        },
+      } as any,
+      ack: ackDep,
+      importEntry: async () => ({
+        imported: false,
+        reason: 'write_failed',
+        erased: 'yes',
+        grant_id: GRANT,
+        take_ids: ['take-0000000000', TAKE],
+        gen: 3,
+      }),
+    });
+    await share.pollOnce('work');
+    expect(calls.find((c) => c.route === '/shared/return').body).toMatchObject({
+      grant_id: GRANT,
+      take_id: TAKE,
+      take_ids: ['take-0000000000', TAKE],
+      reason: 'not_imported',
+      erased: 'yes',
+    });
+    expect(acks).toHaveLength(1);
+  });
+
+  test('a refused import whose report failed is not acknowledged', async () => {
+    acks.length = 0;
+    const { share } = build({
+      ...failing('no_store'),
+      ack: ackDep,
+      importEntry: async () => ({
+        imported: false,
+        reason: 'write_failed',
+        erased: 'yes',
+        grant_id: GRANT,
+        take_ids: [TAKE],
+      }),
+    });
+    await share.pollOnce('work');
+    expect(acks).toEqual([]);
+  });
+
+  test('an acknowledgement the extension cannot take is not an error', async () => {
+    const { share } = build({
+      ack: async () => {
+        throw new Error('gone');
+      },
+    });
+    expect(await share.returnShared('work', '1234567')).toEqual({ erased: 'yes', reported: true });
+  });
+});
+
 describe('returnShared', () => {
   test('erases and reports yes with every take id of the lease', async () => {
     const { share, calls } = build();

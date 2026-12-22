@@ -35,6 +35,8 @@ export interface ShareImportDeps {
   importEntry(profile: string, payload: Record<string, unknown>): Promise<any>;
   /** ns_share_erase to the profile's extension. */
   erase(profile: string, host: string): Promise<any>;
+  /** ns_share_ack: the board has the report of this grant, the extension may drop its marker. */
+  ack?(profile: string, host: string, grantId: string): Promise<unknown>;
   /** ns_share_markers: what is borrowed into the profile (no values). */
   markers?(profile: string): Promise<Array<Record<string, unknown>>>;
   connectedProfiles(): string[];
@@ -152,16 +154,32 @@ export class ShareImport {
     }
     if (result?.imported === true) return;
     const erased: ErasedAnswer = ERASED.has(result?.erased) ? result.erased : 'unknown';
-    await this.deps.store.request('POST', '/shared/return', {
+    // A `yes` closes every take id of the lease that reached an import, not only this one.
+    const takeIds: string[] =
+      erased === 'yes' && Array.isArray(result?.take_ids) ? result.take_ids.map(String) : [];
+    const grantId = typeof result?.grant_id === 'string' ? result.grant_id : take.grant_id;
+    const answer = await this.deps.store.request('POST', '/shared/return', {
       body: {
-        grant_id: take.grant_id,
+        grant_id: grantId,
         take_id: take.take_id,
-        gen: bodyOf(entry)?.gen ?? null,
+        ...(takeIds.length ? { take_ids: takeIds } : {}),
+        gen: result?.gen ?? bodyOf(entry)?.gen ?? null,
         reason: 'not_imported',
         erased,
       },
       profile,
     });
+    // The marker goes only once the board has a `yes` for it.
+    if (erased === 'yes' && answer.kind === 'ok') await this.acknowledge(profile, host, grantId);
+  }
+
+  /** Tell the extension the report arrived (never throws). */
+  async acknowledge(profile: string, host: string, grantId: string): Promise<void> {
+    try {
+      await this.deps.ack?.(profile, host, grantId);
+    } catch {
+      /* the marker stays, the next return sends the report again */
+    }
   }
 
   /** End a borrowed session in this profile: the extension erases and the board is told. */
@@ -184,7 +202,10 @@ export class ShareImport {
       },
       profile,
     });
-    return { erased: out.erased, reported: answer.kind === 'ok' };
+    const reported = answer.kind === 'ok';
+    if (reported && out.erased === 'yes')
+      await this.acknowledge(profile, account.host, out.grant_id);
+    return { erased: out.erased, reported };
   }
 
   /** What is borrowed into this profile: account, user and grant, never a value. */

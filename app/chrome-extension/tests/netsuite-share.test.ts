@@ -11,7 +11,9 @@ import {
   eraseShared,
   forgetShareKeys,
   importShared,
+  ackShared,
   limitToLease,
+  validLease,
   KEY_TTL_MS,
   openSharedEntry,
   SHARE_MARKER_KEY,
@@ -285,12 +287,56 @@ describe('importShared', () => {
     });
   });
 
-  test('a write that fails leaves nothing behind and reports how the erase went', async () => {
+  test('a write that fails leaves no cookie behind but keeps the trace until the board has the report', async () => {
     setFails = true;
     expect(await importShared(await payload())).toMatchObject({
       imported: false,
       reason: 'write_failed',
       erased: 'yes',
+      grant_id: GRANT,
+      take_ids: [TAKE],
+    });
+    expect(jar).toEqual([]);
+    expect((await shareMarkers())[0].take_ids).toEqual([TAKE]);
+  });
+
+  test('a failed retry still reports the take ids of the earlier import', async () => {
+    expect(await importShared(await payload())).toEqual({ imported: true });
+    setFails = true;
+    const out: any = await importShared(await payload({}, blob(), 'take-0000000002'));
+    expect(out).toMatchObject({ reason: 'write_failed', erased: 'yes' });
+    expect(out.take_ids).toEqual([TAKE, 'take-0000000002']);
+  });
+
+  test('a retry never erases a session that another user logged in since', async () => {
+    expect(await importShared(await payload())).toEqual({ imported: true });
+    jar = [cookie('JSESSIONID', 'persons-own-session')];
+    (globalThis.fetch as any).mockImplementation(async () => ({
+      ok: true,
+      status: 200,
+      url: `https://${HOST}/app/center/card.nl`,
+      body: null,
+      text: async () => `<!-- user: other@example.com -->`,
+    }));
+    const out: any = await importShared(await payload({}, blob(), 'take-0000000002'));
+    expect(out).toMatchObject({ imported: false, reason: 'foreign_session', erased: 'unknown' });
+    expect(jar.map((c) => c.value)).toEqual(['persons-own-session']);
+  });
+
+  test('a retry with a profile that cannot be checked erases nothing', async () => {
+    expect(await importShared(await payload())).toEqual({ imported: true });
+    fetchState = 'unknown';
+    expect(await importShared(await payload({}, blob(), 'take-0000000002'))).toMatchObject({
+      imported: false,
+      erased: 'unknown',
+    });
+    expect(jar.length).toBeGreaterThan(0);
+  });
+
+  test.each([undefined, 0, -1, 'x', NaN])('a lease of %s imports nothing', async (lease) => {
+    expect(await importShared(await payload({}, blob({ lease_s: lease })))).toMatchObject({
+      reason: 'bad_lease',
+      erased: 'not_written',
     });
     expect(jar).toEqual([]);
     expect(await shareMarkers()).toEqual([]);
@@ -340,7 +386,7 @@ describe('importShared', () => {
 });
 
 describe('the lease', () => {
-  test('caps a later expirationDate, leaves earlier ones and session cookies alone', () => {
+  test('caps a later date, keeps an earlier one, and gives a session cookie the end of the lease', () => {
     const out = limitToLease(
       [
         { ...cookie('A', 'v'), expirationDate: 5000 },
@@ -350,12 +396,16 @@ describe('the lease', () => {
       1000,
       1000,
     );
-    expect(out.map((c) => c.expirationDate)).toEqual([2000, 100, undefined]);
+    expect(out.map((c) => c.expirationDate)).toEqual([2000, 100, 2000]);
   });
 
-  test.each([undefined, 0, -5, NaN, '3600'])('a lease of %s changes nothing', (lease) => {
-    const input = [{ ...cookie('A', 'v'), expirationDate: 5000 }];
-    expect(limitToLease(input, lease as any, 1000)).toEqual(input);
+  test.each([undefined, 0, -5, NaN, '3600', Infinity])('a lease of %s is not valid', (lease) => {
+    expect(validLease(lease)).toBeNull();
+  });
+
+  test('a lease is valid up to ten hours and no further', () => {
+    expect(validLease(3600)).toBe(3600);
+    expect(validLease(100 * 3600)).toBe(10 * 3600);
   });
 
   test('an import writes the capped cookies', async () => {
@@ -363,7 +413,10 @@ describe('the lease', () => {
     const key = await createShareKey(TAKE);
     const b = blob({
       lease_s: 3600,
-      cookies: [{ ...cookie('JSESSIONID', SECRET), expirationDate: far }],
+      cookies: [
+        { ...cookie('JSESSIONID', SECRET), expirationDate: far },
+        cookie('NS_ROUTING', 'r'),
+      ],
     });
     const set = (globalThis as any).chrome.cookies.set;
     await importShared({
@@ -375,6 +428,8 @@ describe('the lease', () => {
       cipher: await boardEncrypt(key.pub, TAKE, b),
     });
     expect(set.mock.calls[0][0].expirationDate).toBeLessThan(Date.now() / 1000 + 3700);
+    // The cookie without a date (a session cookie) ends with the lease too.
+    expect(set.mock.calls[1][0].expirationDate).toBeLessThan(Date.now() / 1000 + 3700);
   });
 });
 
@@ -397,7 +452,7 @@ describe('erasing', () => {
     expect(await eraseHostCookies(HOST)).toBe('no');
   });
 
-  test('yes clears the marker and reports every take id of the lease', async () => {
+  test('yes reports every take id of the lease and keeps the marker until the board has it', async () => {
     store[SHARE_MARKER_KEY] = { ...marker };
     jar = [cookie('JSESSIONID', SECRET)];
     expect(await eraseShared({ host: HOST })).toEqual({
@@ -407,7 +462,22 @@ describe('erasing', () => {
       gen: 3,
     });
     expect(jar).toEqual([]);
+    expect(await shareMarkers()).toHaveLength(1);
+    // A report that did not get through can be sent again, still with every take id.
+    expect(await eraseShared({ host: HOST })).toMatchObject({ erased: 'yes', take_ids: [TAKE] });
+  });
+
+  test('the marker goes on the board acknowledgement, of that grant only', async () => {
+    store[SHARE_MARKER_KEY] = { ...marker };
+    expect(await ackShared({ host: HOST, grant_id: 'grant-other-0001' })).toEqual({
+      cleared: false,
+    });
+    expect(await shareMarkers()).toHaveLength(1);
+    expect(await ackShared({ host: HOST, grant_id: GRANT })).toEqual({ cleared: true });
     expect(await shareMarkers()).toEqual([]);
+    await expect(ackShared({ host: 'evil.com', grant_id: GRANT })).rejects.toThrow(
+      /not a NetSuite/,
+    );
   });
 
   test('no keeps the marker so the answer survives a restart', async () => {
