@@ -109,8 +109,9 @@ let shareBusy = false;
 
 /**
  * Team sharing jobs (whoami, confirmed logout) come from the board's store by
- * polling. Started on the first NetSuite call or event of this bridge; a
- * profile with no opt-in in `netsuite.team_share` costs no request.
+ * polling. Started when an extension connects (the module state push calls
+ * `settings`), so it also runs after a bridge restart, and on the first
+ * NetSuite call of this bridge.
  */
 function ensureSharePoller(): void {
   if (shareTimer) return;

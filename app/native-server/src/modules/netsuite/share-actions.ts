@@ -21,7 +21,7 @@ export const COPY_CHECK_PATH = '/app/center/card.nl';
 export const COPY_CHECK_VERIFIED = false;
 export const COPY_CHECK_TIMEOUT_MS = 10_000;
 /** The role chooser: the session is alive and only needs a role, so it is never a rejection. */
-const CHOOSER_PATH = /chooserole\.nl/i;
+const CHOOSER_PATH = /\/chooserole\.nl$/i;
 /** A redirect to a login page of the account, not to the role chooser, rejects the copy. */
 const LOGIN_REDIRECT =
   /\/app\/login\/(?:login|loginrouter|nllogin|enterpriselogin)|\/pages\/customerlogin|loginchallenge/i;
@@ -163,6 +163,16 @@ export class ShareActions {
  * followed, through this process (not a browser tool that would write a network
  * log). Rejected = a redirect to a login page, or a login form in the answer.
  */
+/** The path of a redirect target on the account host, or null for anything else (another host, bad URL). */
+function redirectPath(location: string, host: string): string | null {
+  try {
+    const url = new URL(location, `https://${host}`);
+    return url.hostname === host ? url.pathname : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function tryCopyAgainstNetSuite(
   host: string,
   cookies: NsCookie[],
@@ -185,8 +195,10 @@ export async function tryCopyAgainstNetSuite(
     });
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers.get('location') ?? '';
-      if (CHOOSER_PATH.test(location)) return 'accepted';
-      return LOGIN_REDIRECT.test(location) ? 'rejected' : 'unknown';
+      const path = redirectPath(location, host);
+      if (path === null) return 'unknown';
+      if (CHOOSER_PATH.test(path)) return 'accepted';
+      return LOGIN_REDIRECT.test(path) ? 'rejected' : 'unknown';
     }
     if (response.status !== 200) return 'unknown';
     const text = (await response.text()).slice(0, BODY_LIMIT);
