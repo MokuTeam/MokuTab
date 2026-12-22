@@ -1,6 +1,7 @@
 import { fingerprint } from './account';
 import {
   COPY_CHECK_PATH,
+  IDLE_POLL_MS,
   POLL_BACKOFF_MS,
   ShareActions,
   tryCopyAgainstNetSuite,
@@ -208,6 +209,23 @@ describe('logout', () => {
     await actions.pollOnce('work');
     expect(posts).toBe(2);
     expect(logouts).toHaveLength(1);
+  });
+
+  test('a profile with no opt-in is asked every 30 s, one with an opt-in every time', async () => {
+    let clock = 1000;
+    const idle = build({ now: () => clock, policy: () => policy({ allow: [] }) });
+    await idle.actions.pollOnce('work');
+    clock += 5_000;
+    await idle.actions.pollOnce('work');
+    expect(idle.requests.filter((r) => r.route === '/shared/actions')).toHaveLength(1);
+    clock += IDLE_POLL_MS;
+    await idle.actions.pollOnce('work');
+    expect(idle.requests.filter((r) => r.route === '/shared/actions')).toHaveLength(2);
+    const opted = build({ now: () => clock });
+    await opted.actions.pollOnce('work');
+    clock += 5_000;
+    await opted.actions.pollOnce('work');
+    expect(opted.requests.filter((r) => r.route === '/shared/actions')).toHaveLength(2);
   });
 
   test('a profile outside MOKUTAB_AGENT_PROFILES is not polled at all', async () => {

@@ -12,6 +12,7 @@
  *    answer (`yes`, `no`, `unknown`, `not_written`) goes back to the board.
  */
 
+import { isProfileAllowed as agentProfileAllowed } from '../../server/profile-policy';
 import { isAccountAllowed, isProfileAllowed, type NsPolicy } from './config';
 import { normalizeAccountOrHost } from './account';
 import type { NsStoreClient } from './store-client';
@@ -83,10 +84,30 @@ function genOf(gen: unknown): { gen?: number } {
   return typeof n === 'number' && Number.isInteger(n) && n >= 1 ? { gen: n } : {};
 }
 
+/** How long a profile is polled every 5 s after its popup looked or a key was sent. */
+export const WATCH_MS = 10 * 60_000;
+/** Without that, once a minute. */
+export const IDLE_POLL_MS = 60_000;
+
 export class ShareImport {
   /** Takes handed to the extension once: a repeat poll must not fetch the entry again. */
   private readonly fetched = new Set<string>();
   private readonly quietUntil = new Map<string, number>();
+  /** Until when a profile is polled every 5 s: after its popup looked, or a key was sent. */
+  private readonly watchUntil = new Map<string, number>();
+  private readonly idleUntil = new Map<string, number>();
+  /** `not_imported` reports the board has not taken yet, sent again on the next poll. */
+  private readonly unreported = new Map<
+    string,
+    {
+      profile: string;
+      host: string;
+      grantId: string;
+      takeIds: string[];
+      erased: ErasedAnswer;
+      body: Record<string, unknown>;
+    }
+  >();
 
   constructor(private readonly deps: ShareImportDeps) {}
 
@@ -97,6 +118,8 @@ export class ShareImport {
 
   /** The takes waiting for this profile, without key or code. */
   async pending(profile: string): Promise<PendingTake[]> {
+    if (!agentProfileAllowed(profile)) return [];
+    this.watch(profile);
     return (await this.fetchPending(profile)).takes;
   }
 
@@ -114,18 +137,37 @@ export class ShareImport {
 
   /** The extension's one-time public key for a take, to the board. */
   async sendKey(profile: string, payload: { take_id?: unknown; pub?: unknown }): Promise<boolean> {
+    // The bridge's timer cannot reach a profile MOKUTAB_AGENT_PROFILES excludes, so a key made
+    // there would be spent on an import that is refused.
+    if (!agentProfileAllowed(profile)) return false;
     if (!ID.test(String(payload?.take_id)) || typeof payload?.pub !== 'string') return false;
     const answer = await this.deps.store.request('POST', '/shared/key', {
       body: { take_id: payload.take_id, pub: payload.pub },
       profile,
     });
+    if (answer.kind === 'ok') this.watch(profile);
     return answer.kind === 'ok';
+  }
+
+  /** Poll this profile every 5 s for a while: a person is dealing with an offer. */
+  private watch(profile: string): void {
+    this.watchUntil.set(profile, (this.deps.now ?? Date.now)() + WATCH_MS);
   }
 
   /** Fetch and import every confirmed take of this profile; returns how many were tried. */
   async pollOnce(profile: string): Promise<number> {
+    if (!agentProfileAllowed(profile)) return 0;
     const now = (this.deps.now ?? Date.now)();
     if (now < (this.quietUntil.get(profile) ?? 0)) return 0;
+    // Nobody is dealing with an offer: once a minute is enough to find one.
+    const busy =
+      now < (this.watchUntil.get(profile) ?? 0) ||
+      [...this.unreported.values()].some((r) => r.profile === profile);
+    if (!busy) {
+      if (now < (this.idleUntil.get(profile) ?? 0)) return 0;
+      this.idleUntil.set(profile, now + IDLE_POLL_MS);
+    }
+    await this.resendReports(profile);
     const { ok, takes } = await this.fetchPending(profile);
     // A board without the route (or not answering) is not asked again for a minute.
     if (!ok) this.quietUntil.set(profile, now + 60_000);
@@ -176,45 +218,61 @@ export class ShareImport {
     const takeIds: string[] =
       erased === 'yes' && Array.isArray(result?.take_ids) ? result.take_ids.map(String) : [];
     const grantId = typeof result?.grant_id === 'string' ? result.grant_id : take.grant_id;
-    const answer = await this.deps.store.request('POST', '/shared/return', {
-      body: {
-        grant_id: grantId,
-        take_id: take.take_id,
-        ...(takeIds.length ? { take_ids: takeIds } : {}),
-        ...genOf(result?.gen ?? bodyOf(entry)?.gen),
-        reason: 'not_imported',
-        erased,
-      },
-      profile,
-    });
+    const body = {
+      grant_id: grantId,
+      take_id: take.take_id,
+      ...(takeIds.length ? { take_ids: takeIds } : {}),
+      ...genOf(result?.gen ?? bodyOf(entry)?.gen),
+      reason: 'not_imported',
+      erased,
+    };
+    const answer = await this.deps.store.request('POST', '/shared/return', { body, profile });
     // The marker goes only once the board has a `yes` for it.
     if (erased === 'yes' && boardClosed(answer))
       await this.acknowledge(profile, host, grantId, takeIds);
+    // A report that did not get through is sent again: this take is not asked for twice.
+    if (!boardClosed(answer)) {
+      this.unreported.set(take.take_id, { profile, host, grantId, takeIds, erased, body });
+    }
+  }
+
+  private async resendReports(profile: string): Promise<void> {
+    for (const [takeId, report] of [...this.unreported]) {
+      if (report.profile !== profile) continue;
+      const answer = await this.deps.store.request('POST', '/shared/return', {
+        body: report.body,
+        profile,
+      });
+      if (!boardClosed(answer)) return;
+      this.unreported.delete(takeId);
+      if (report.erased === 'yes') {
+        await this.acknowledge(profile, report.host, report.grantId, report.takeIds);
+      }
+    }
   }
 
   /**
    * No cipher came back. `not_written` closes the take at the board, so it is said only when the
    * extension has no trace of this take (a bridge restart forgets what it fetched, and a take
    * that was already imported must not be reported as nothing written). A take the extension
-   * knows, or markers that cannot be read, are `unknown`, as is an answer that never arrived.
+   * knows, or markers that cannot be read, are `unknown`.
    */
-  private async noEntry(profile: string, take: PendingTake, entry: { kind: string }) {
-    const lost = entry.kind === 'no_store' || entry.kind === 'unconfigured';
-    let erased: ErasedAnswer = lost ? 'unknown' : 'not_written';
-    if (!lost) {
-      try {
-        if (!this.deps.markers) {
-          erased = 'unknown';
-        } else {
-          const markers = await this.deps.markers(profile);
-          const traced = markers.some(
-            (m) => Array.isArray(m?.take_ids) && (m.take_ids as unknown[]).includes(take.take_id),
-          );
-          if (traced) erased = 'unknown';
-        }
-      } catch {
+  private async noEntry(profile: string, take: PendingTake, _entry: { kind: string }) {
+    // Whether the answer was refused or never arrived, no cipher reached the extension, so nothing
+    // was written for this take. Said as `unknown`, a take with no marker would be held for good.
+    let erased: ErasedAnswer = 'not_written';
+    try {
+      if (!this.deps.markers) {
         erased = 'unknown';
+      } else {
+        const markers = await this.deps.markers(profile);
+        const traced = markers.some(
+          (m) => Array.isArray(m?.take_ids) && (m.take_ids as unknown[]).includes(take.take_id),
+        );
+        if (traced) erased = 'unknown';
       }
+    } catch {
+      erased = 'unknown';
     }
     return { imported: false, reason: 'no_entry', erased };
   }

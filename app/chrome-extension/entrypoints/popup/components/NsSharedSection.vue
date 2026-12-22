@@ -60,7 +60,7 @@
  *
  * The code on screen comes from the one-time key this popup asked for with a
  * click; it is not copyable on purpose (no button), the person compares it by
- * eye with the board and confirms there. Metadata only: no cookie value ever
+ * eye with the confirmation page and confirms there. Metadata only: no cookie value ever
  * reaches this page.
  */
 import { onBeforeUnmount, onMounted, ref } from 'vue';
@@ -117,7 +117,7 @@ async function giveBack(account: string): Promise<void> {
   busy.value = account;
   try {
     const reply = await chrome.runtime.sendMessage({ type: 'ns_share_return', account });
-    // "Erased" is not "reported": the owner keeps the hold until the board has the answer.
+    // "Erased" is not "reported": the owner keeps the hold until the session store has the answer.
     const key =
       reply?.ok !== true || reply.erased === 'unknown'
         ? 'nsSharedReturnUnknown'

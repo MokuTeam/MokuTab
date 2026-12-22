@@ -228,6 +228,20 @@ describe('store client', () => {
     expect(touched).not.toContain('writeCookies');
   });
 
+  test('the two polls log only when they fail', async () => {
+    const { fetchFn } = fakeStore({
+      'GET /shared/actions': () => ({ status: 200, body: { actions: [] } }),
+      'GET /shared/pending': () => ({ status: 503, body: {} }),
+      'GET /list': () => ({ status: 200, body: { ok: true, entries: [] } }),
+    });
+    const { client, logs } = clientWith(fetchFn);
+    await client.request('GET', '/shared/actions');
+    await client.request('GET', '/list');
+    expect(logs).toEqual([expect.stringMatching(/^\[ns-store\] GET \/list 200 /)]);
+    await client.request('GET', '/shared/pending');
+    expect(logs[1]).toMatch(/GET \/shared\/pending 503/);
+  });
+
   test('4xx answers keep their code; logs carry method, path, status and time only', async () => {
     const { fetchFn } = fakeStore({
       'POST /entry': () => ({ status: 409, body: { ok: false, code: 'dead_fp', message: 'x' } }),

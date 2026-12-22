@@ -265,8 +265,7 @@ export const netsuiteModule: BridgeModule = {
     if (!OWNED.has(name)) return undefined;
     ensureSharePoller();
     if (name === 'netsuite_session_shared') {
-      const profile = ctx.profile ?? profileRegistry.getConnectedProfiles()[0] ?? null;
-      return shareTool(shareImport(), args, profile);
+      return shareTool(shareImport(), args, ctx.profile, profileRegistry.getConnectedProfiles());
     }
     return liveTools().call(name, args, ctx.profile);
   },

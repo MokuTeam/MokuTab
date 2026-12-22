@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { NativeMessageType } from '@mokuhub/mokutab-shared';
 import { forgetShareKeys, SHARE_MARKER_KEY } from '@/entrypoints/background/modules/netsuite/share';
 import {
+  KEY_TIMEOUT_MS,
   LIST_TIMEOUT_MS,
   NS_POPUP_LIST_MESSAGE,
   NS_POPUP_OPEN_MESSAGE,
@@ -219,6 +220,9 @@ describe('popup team sharing requests', () => {
     expect(out.code).toMatch(/^\d{4} \d{4}$/);
     expect(h.asked).toHaveLength(1);
     expect(h.asked[0].type).toBe(NativeMessageType.NS_SHARE_KEY);
+    // Longer than the store's own 4 s limit, so a key that got through is not given up on.
+    expect(h.asked[0].timeoutMs).toBe(KEY_TIMEOUT_MS);
+    expect(KEY_TIMEOUT_MS).toBeGreaterThan(4_000);
     expect(Object.keys(h.asked[0].payload).sort()).toEqual(['pub', 'take_id']);
     // The code itself never goes to the bridge.
     expect(JSON.stringify(h.asked)).not.toContain(out.code);

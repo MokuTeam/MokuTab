@@ -26,6 +26,11 @@ export const NS_POPUP_SHARE_RETURN_MESSAGE = 'ns_share_return';
 /** The popup waits 3 s for the list; the bridge gets a little less. */
 export const LIST_TIMEOUT_MS = 2_800;
 /**
+ * Sending the key: the bridge's store call may take 4 s, and a key that is given up on while the
+ * store already has it would make a retry send a second one for the same take.
+ */
+export const KEY_TIMEOUT_MS = 8_000;
+/**
  * An open may read the profile's cookies, probe its session (up to 12 s) and
  * import the store's copy; the popup waits a little longer than this.
  */
@@ -172,7 +177,7 @@ async function handleShareMessage(
     const sent = await env.ask(
       NativeMessageType.NS_SHARE_KEY,
       { take_id: made.take_id, pub: made.pub },
-      LIST_TIMEOUT_MS,
+      KEY_TIMEOUT_MS,
     );
     if (sent?.ok === true) return { ok: true, code: made.code };
     // The board did not take it: a retry may make a fresh one.

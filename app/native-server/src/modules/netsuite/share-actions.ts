@@ -59,6 +59,8 @@ export interface ShareActionDeps {
 
 /** After the board did not answer a poll (an older board has no such route) this profile waits a while. */
 export const POLL_BACKOFF_MS = 60_000;
+/** A profile with no opt-in has no job to wait for but an erase: it is asked less often. */
+export const IDLE_POLL_MS = 30_000;
 
 export interface ShareJob {
   id: string;
@@ -83,6 +85,7 @@ function bodyOf(answer: { kind: string; body?: any }): any {
 
 export class ShareActions {
   private readonly quietUntil = new Map<string, number>();
+  private readonly idleUntil = new Map<string, number>();
   private readonly answered = new Map<string, ShareResult>();
 
   constructor(private readonly deps: ShareActionDeps) {}
@@ -91,6 +94,10 @@ export class ShareActions {
   async pollOnce(profile: string): Promise<number> {
     const now = (this.deps.now ?? Date.now)();
     if (now < (this.quietUntil.get(profile) ?? 0)) return 0;
+    if (this.deps.policy().allow.every((pair) => pair.profile !== profile)) {
+      if (now < (this.idleUntil.get(profile) ?? 0)) return 0;
+      this.idleUntil.set(profile, now + IDLE_POLL_MS);
+    }
     // The bridge's timer is not an agent, but it cannot reach a profile the allowlist excludes.
     if (!isProfileAllowed(profile)) return 0;
     const answer = await this.deps.store.request('GET', '/shared/actions', {

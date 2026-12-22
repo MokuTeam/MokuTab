@@ -17,8 +17,20 @@ const reply = (body: Record<string, unknown>, isError = false): CallToolResult =
 export async function shareTool(
   share: ShareImport,
   args: Record<string, any>,
-  profile: string | null,
+  named: string | null,
+  connected: string[],
 ): Promise<CallToolResult> {
+  // Like the other session tools: with several profiles connected and none named, refuse.
+  const profile = named ?? (connected.length === 1 ? connected[0] : null);
+  if (!profile && connected.length > 1) {
+    return reply(
+      {
+        error: 'ProfileRequired',
+        message: `${connected.length} Chrome profiles are connected (${connected.join(', ')}): pass profile`,
+      },
+      true,
+    );
+  }
   if (!profile)
     return reply({ error: 'NoProfile', message: 'no Chrome profile is connected' }, true);
   if (args?.action === 'list') {

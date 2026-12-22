@@ -330,7 +330,7 @@
     "description": "Button: make the one-time key for a shared session"
   },
   "nsSharedCodeHint": {
-    "message": "Compare this code with the one on the board, then confirm there. If they differ, do not confirm.",
+    "message": "Compare this code with the one on the confirmation page, then confirm there. If they differ, do not confirm.",
     "description": "Shown with the short code after a key was created"
   },
   "nsSharedKeyFailed": {
@@ -359,6 +359,6 @@
   },
   "nsSharedReturnNotReported": {
     "message": "Erased here, but the owner has not been told yet. Press Return again.",
-    "description": "Result of returning a borrowed session when the board did not get the report"
+    "description": "Result of returning a borrowed session when the session store did not get the report"
   }
 }

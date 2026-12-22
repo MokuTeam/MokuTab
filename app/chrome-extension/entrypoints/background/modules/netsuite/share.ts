@@ -26,7 +26,8 @@ import {
 import type { NsCookie } from './cookies';
 
 export const SHARE_MARKER_KEY = 'nsShareMarkers';
-export const KEY_TTL_MS = 5 * 60_000;
+/** As long as a take lives at the session store (2 minutes): a code on screen is never a dead one. */
+export const KEY_TTL_MS = 2 * 60_000;
 const CONTEXT = 'ns-share-v1';
 const MAX_ACCOUNT_COOKIES = 64;
 

@@ -1,4 +1,4 @@
-import { ShareImport, type ShareImportDeps } from './share-import';
+import { IDLE_POLL_MS, WATCH_MS, ShareImport, type ShareImportDeps } from './share-import';
 import { DEFAULT_NS_POLICY, type NsPolicy } from './config';
 
 const TAKE = 'take-0000000001';
@@ -215,10 +215,21 @@ describe('an entry answer that did not arrive', () => {
     return { share, calls };
   };
 
-  test('a lost answer is unknown: the board may already count the cookies as given', async () => {
-    const { share, calls } = lost({ kind: 'no_store', reason: 'timeout' });
+  test('a lost answer reached nothing: not_written, so the board does not hold the take for good', async () => {
+    const { share, calls } = lost({ kind: 'no_store', reason: 'timeout' }, async () => []);
     await share.pollOnce('work');
-    expect(calls.find((c) => c.route === '/shared/return')?.body.erased).toBe('unknown');
+    expect(calls.find((c) => c.route === '/shared/return')?.body.erased).toBe('not_written');
+  });
+
+  test('a lost answer for a take the extension has a trace of, or cannot be asked about, is unknown', async () => {
+    const traced = lost({ kind: 'no_store', reason: 'timeout' }, async () => [
+      { take_ids: [TAKE] },
+    ]);
+    await traced.share.pollOnce('work');
+    expect(traced.calls.find((c) => c.route === '/shared/return')?.body.erased).toBe('unknown');
+    const blind = lost({ kind: 'no_store', reason: 'timeout' });
+    await blind.share.pollOnce('work');
+    expect(blind.calls.find((c) => c.route === '/shared/return')?.body.erased).toBe('unknown');
   });
 
   describe('after a bridge restart the take may already be imported', () => {
@@ -605,6 +616,128 @@ describe('only a whole generation from 1 is sent', () => {
     });
     await share.returnShared('work', '1234567');
     expect('gen' in reports[0]).toBe(false);
+  });
+});
+
+describe('a not_imported report the board did not take', () => {
+  test('is sent again on the next poll until it is accepted, and then acknowledged once', async () => {
+    const reports: any[] = [];
+    const acks: any[] = [];
+    let accept = false;
+    const { share } = build({
+      store: {
+        request: async (_m: string, route: string, options: any = {}) => {
+          if (route === '/shared/pending')
+            return {
+              kind: 'ok',
+              status: 200,
+              body: {
+                pending: [
+                  {
+                    take_id: TAKE,
+                    grant_id: GRANT,
+                    account: '1234567',
+                    user: 'u@example.com',
+                    ready: true,
+                  },
+                ],
+              },
+            };
+          if (route === '/shared/entry')
+            return {
+              kind: 'ok',
+              status: 200,
+              body: { cipher: { v: 1, epk: 'e', iv: 'i', ct: 'c' } },
+            };
+          if (route === '/shared/return') {
+            reports.push(options.body);
+            return accept
+              ? { kind: 'ok', status: 200, body: {} }
+              : { kind: 'no_store', reason: 'down' };
+          }
+          return { kind: 'ok', status: 200, body: {} };
+        },
+      } as any,
+      importEntry: async () => ({
+        imported: false,
+        reason: 'write_failed',
+        erased: 'yes',
+        grant_id: GRANT,
+        take_ids: [TAKE],
+        gen: 3,
+      }),
+      ack: async (...args: any[]) => void acks.push(args),
+    });
+    await share.pollOnce('work');
+    expect(reports).toHaveLength(1);
+    expect(acks).toEqual([]);
+    await share.pollOnce('work');
+    expect(reports).toHaveLength(2);
+    accept = true;
+    await share.pollOnce('work');
+    expect(reports).toHaveLength(3);
+    expect(acks).toHaveLength(1);
+    await share.pollOnce('work');
+    expect(reports).toHaveLength(3);
+    expect(acks).toHaveLength(1);
+  });
+});
+
+describe('how often a profile is polled', () => {
+  const polled = (clock: { now: number }) => {
+    const calls: string[] = [];
+    const { share } = build({
+      now: () => clock.now,
+      store: {
+        request: async (_m: string, route: string) => {
+          calls.push(route);
+          return { kind: 'ok', status: 200, body: { pending: [] } };
+        },
+      } as any,
+    });
+    return { share, calls };
+  };
+
+  test('once a minute while nobody looks, every time after the popup looked or a key was sent', async () => {
+    const clock = { now: 1_000_000 };
+    const { share, calls } = polled(clock);
+    await share.pollOnce('work');
+    clock.now += 5_000;
+    await share.pollOnce('work');
+    expect(calls).toHaveLength(1);
+    clock.now += IDLE_POLL_MS;
+    await share.pollOnce('work');
+    expect(calls).toHaveLength(2);
+    await share.pending('work');
+    const before = calls.length;
+    clock.now += 5_000;
+    await share.pollOnce('work');
+    clock.now += 5_000;
+    await share.pollOnce('work');
+    expect(calls.length).toBe(before + 2);
+    clock.now += WATCH_MS + 1;
+    await share.pollOnce('work');
+    clock.now += 5_000;
+    await share.pollOnce('work');
+    expect(calls.length).toBe(before + 3);
+  });
+});
+
+describe('a profile outside MOKUTAB_AGENT_PROFILES', () => {
+  test('is offered nothing, makes no key and fetches no entry', async () => {
+    const before = process.env.MOKUTAB_AGENT_PROFILES;
+    try {
+      process.env.MOKUTAB_AGENT_PROFILES = 'agent';
+      const { share, calls, imports } = build();
+      expect(await share.pending('work')).toEqual([]);
+      expect(await share.sendKey('work', { take_id: TAKE, pub: 'abc' })).toBe(false);
+      expect(await share.pollOnce('work')).toBe(0);
+      expect(calls).toEqual([]);
+      expect(imports).toEqual([]);
+    } finally {
+      if (before === undefined) delete process.env.MOKUTAB_AGENT_PROFILES;
+      else process.env.MOKUTAB_AGENT_PROFILES = before;
+    }
   });
 });
 

@@ -169,7 +169,7 @@ export const NETSUITE_TOOL_SCHEMAS: Tool[] = [
       'profile and tell the owner; returns erased yes (every cookie of the account host is gone ' +
       'and a re-read found none), no, unknown (nothing borrowed here, another user is logged in ' +
       'or the profile could not be checked: nothing was touched) and reported. Taking a session ' +
-      'is not a tool: a person creates the one-time key in the popup and confirms on the board. ' +
+      'is not a tool: a person creates the one-time key in the popup and confirms on the confirmation page. ' +
       'Never returns a cookie value.',
     inputSchema: {
       type: 'object',

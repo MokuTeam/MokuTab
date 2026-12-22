@@ -75,6 +75,8 @@ export function parseTokenFile(text: string): { token: string; base?: string } |
   return { token: lines[0], ...(base ? { base } : {}) };
 }
 
+const QUIET_POLLS = new Set(['/shared/actions', '/shared/pending']);
+
 export class NsStoreClient {
   private cached: { mtime: number; config: StoreConfig | null } | null = null;
   private backoffUntil = 0;
@@ -197,7 +199,11 @@ export class NsStoreClient {
       );
     } finally {
       clearTimeout(timer);
-      this.io.log(`[ns-store] ${method} ${route} ${status || '-'} ${this.io.now() - started}ms`);
+      // The two polls run every few seconds per profile: only a failure of them is worth a line.
+      const quietPoll = method === 'GET' && QUIET_POLLS.has(route) && status >= 200 && status < 300;
+      if (!quietPoll) {
+        this.io.log(`[ns-store] ${method} ${route} ${status || '-'} ${this.io.now() - started}ms`);
+      }
     }
   }
 

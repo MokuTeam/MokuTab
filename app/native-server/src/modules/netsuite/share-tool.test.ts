@@ -49,7 +49,7 @@ const body = (r: any) => JSON.parse(r.content[0].text);
 
 describe('netsuite_session_shared', () => {
   test('list shows metadata only: no key, no code, no take ids of a borrowed lease', async () => {
-    const out = await shareTool(build().share, { action: 'list' }, 'work');
+    const out = await shareTool(build().share, { action: 'list' }, 'work', ['work']);
     expect(body(out)).toEqual({
       profile: 'work',
       offered: [{ take_id: TAKE, account: '1234567', user: 'u@example.com', ready: true }],
@@ -62,7 +62,7 @@ describe('netsuite_session_shared', () => {
   test('return erases and reports', async () => {
     const { share, calls } = build();
     expect(
-      body(await shareTool(share, { action: 'return', account: '1234567_sb1' }, 'work')),
+      body(await shareTool(share, { action: 'return', account: '1234567_sb1' }, 'work', ['work'])),
     ).toEqual({
       account: '1234567_SB1',
       erased: 'yes',
@@ -79,7 +79,7 @@ describe('netsuite_session_shared', () => {
       { action: 'return', account: 'x y' },
       {},
     ]) {
-      const out = await shareTool(share, args, 'work');
+      const out = await shareTool(share, args, 'work', ['work']);
       expect(out.isError).toBe(true);
     }
     expect(calls).toEqual([]);
@@ -87,7 +87,7 @@ describe('netsuite_session_shared', () => {
 
   test('without a profile nothing is asked', async () => {
     const { share, calls } = build();
-    expect((await shareTool(share, { action: 'list' }, null)).isError).toBe(true);
+    expect((await shareTool(share, { action: 'list' }, null, [])).isError).toBe(true);
     expect(calls).toEqual([]);
   });
 
@@ -98,7 +98,17 @@ describe('netsuite_session_shared', () => {
       }).share,
       { action: 'return', account: '1234567' },
       'work',
+      ['work'],
     );
     expect(body(out)).toMatchObject({ erased: 'unknown', reported: false });
+  });
+
+  test('with several profiles connected and none named it refuses, like the other session tools', async () => {
+    const { share, calls } = build();
+    const out = await shareTool(share, { action: 'list' }, null, ['work', 'agent']);
+    expect(out.isError).toBe(true);
+    expect(body(out).error).toBe('ProfileRequired');
+    expect(calls).toEqual([]);
+    expect(body(await shareTool(share, { action: 'list' }, null, ['work'])).profile).toBe('work');
   });
 });
