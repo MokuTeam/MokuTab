@@ -476,6 +476,60 @@ describe('an erased lease the board no longer knows', () => {
   });
 });
 
+describe('a report without a known generation', () => {
+  test('never carries gen: null, which the board answers with 400', async () => {
+    const reports: any[] = [];
+    const { share } = build(
+      {
+        store: {
+          request: async (_m: string, route: string, options: any = {}) => {
+            if (route === '/shared/return') reports.push(options.body);
+            if (route === '/shared/pending')
+              return {
+                kind: 'ok',
+                status: 200,
+                body: {
+                  pending: [
+                    {
+                      take_id: TAKE,
+                      grant_id: GRANT,
+                      account: '1234567',
+                      user: 'user@example.com',
+                      ready: true,
+                    },
+                  ],
+                },
+              };
+            if (route === '/shared/entry')
+              return { kind: 'error', status: 409, code: 'x', body: {} };
+            return { kind: 'ok', status: 200, body: {} };
+          },
+        } as any,
+        erase: async () => ({ erased: 'yes', grant_id: GRANT, take_ids: [TAKE] }),
+      },
+      [],
+    );
+    await share.pollOnce('work');
+    await share.returnShared('work', '1234567');
+    expect(reports.length).toBeGreaterThanOrEqual(1);
+    for (const body of reports) expect('gen' in body).toBe(false);
+  });
+
+  test('a numeric generation is still sent', async () => {
+    const reports: any[] = [];
+    const { share } = build({
+      store: {
+        request: async (_m: string, route: string, options: any = {}) => {
+          if (route === '/shared/return') reports.push(options.body);
+          return { kind: 'ok', status: 200, body: {} };
+        },
+      } as any,
+    });
+    await share.returnShared('work', '1234567');
+    expect(reports[0].gen).toBe(3);
+  });
+});
+
 describe('returnShared', () => {
   test('erases and reports yes with every take id of the lease', async () => {
     const { share, calls } = build();

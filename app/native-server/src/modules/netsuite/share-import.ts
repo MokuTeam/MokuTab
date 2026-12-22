@@ -77,6 +77,12 @@ export function boardClosed(answer: { kind: string; status?: number; code?: stri
   );
 }
 
+/** The generation goes into a report only when it is known: the board refuses `gen: null` (400). */
+function genOf(gen: unknown): { gen?: number } {
+  const n = typeof gen === 'string' && gen.trim() !== '' ? Number(gen) : gen;
+  return typeof n === 'number' && Number.isFinite(n) ? { gen: n } : {};
+}
+
 export class ShareImport {
   /** Takes handed to the extension once: a repeat poll must not fetch the entry again. */
   private readonly fetched = new Set<string>();
@@ -173,7 +179,7 @@ export class ShareImport {
         grant_id: grantId,
         take_id: take.take_id,
         ...(takeIds.length ? { take_ids: takeIds } : {}),
-        gen: result?.gen ?? bodyOf(entry)?.gen ?? null,
+        ...genOf(result?.gen ?? bodyOf(entry)?.gen),
         reason: 'not_imported',
         erased,
       },
@@ -241,7 +247,7 @@ export class ShareImport {
         // The board looks a lease up by one take id: the newest one.
         ...(out.take_ids?.length ? { take_id: out.take_ids[out.take_ids.length - 1] } : {}),
         take_ids: out.take_ids,
-        gen: out.gen ?? null,
+        ...genOf(out.gen),
         reason,
         erased: out.erased,
       },
