@@ -179,6 +179,30 @@ describe('store client', () => {
     expect(answer).toEqual({ kind: 'no_store', reason: 'the store did not answer in 4 s' });
   });
 
+  test('a team sharing route that answers 503 does not pause the rest of the store', async () => {
+    for (const answer of [{ status: 503, body: { code: 'store_unavailable' } }, { status: 500 }]) {
+      const { fetchFn, calls } = fakeStore({
+        'GET /shared/actions': () => answer,
+        'POST /shared/actions/result': () => answer,
+        'GET /list': () => ({ status: 200, body: { ok: true, entries: [] } }),
+      });
+      const { client } = clientWith(fetchFn);
+      expect((await client.request('GET', '/shared/actions')).kind).toBe('no_store');
+      expect((await client.request('POST', '/shared/actions/result', { body: {} })).kind).toBe(
+        'no_store',
+      );
+      // Every other call still goes out, and each shared call is tried again at once.
+      expect((await client.request('GET', '/list')).kind).toBe('ok');
+      await client.request('GET', '/shared/actions');
+      expect(calls.map((c) => `${c.method} ${c.route}`)).toEqual([
+        'GET /shared/actions',
+        'POST /shared/actions/result',
+        'GET /list',
+        'GET /shared/actions',
+      ]);
+    }
+  });
+
   test('4xx answers keep their code; logs carry method, path, status and time only', async () => {
     const { fetchFn } = fakeStore({
       'POST /entry': () => ({ status: 409, body: { ok: false, code: 'dead_fp', message: 'x' } }),

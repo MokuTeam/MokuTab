@@ -147,6 +147,7 @@ export class NsStoreClient {
       .filter(([, v]) => v !== undefined && v !== '')
       .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
       .join('&');
+    const soft = route.startsWith('/shared/');
     const url = `${config.base}${route}${query ? `?${query}` : ''}`;
     const started = this.io.now();
     const controller = new AbortController();
@@ -169,13 +170,14 @@ export class NsStoreClient {
       });
       status = response.status;
       const text = await response.text();
-      if (status === 503 || status >= 500) return this.noStore(`the store answered ${status}`);
+      if (status === 503 || status >= 500)
+        return this.noStore(`the store answered ${status}`, soft);
       let body: any = null;
       if (text.trim() !== '') {
         try {
           body = JSON.parse(text);
         } catch {
-          return this.noStore(`the store answered ${status} without JSON`);
+          return this.noStore(`the store answered ${status} without JSON`, soft);
         }
       }
       if (status >= 200 && status < 300) return { kind: 'ok', status, body };
@@ -191,6 +193,7 @@ export class NsStoreClient {
         err?.name === 'AbortError'
           ? 'the store did not answer in 4 s'
           : 'the store is not reachable',
+        soft,
       );
     } finally {
       clearTimeout(timer);
@@ -198,8 +201,10 @@ export class NsStoreClient {
     }
   }
 
-  private noStore(reason: string): StoreAnswer {
-    this.backoffUntil = this.io.now() + NS_STORE_BACKOFF_MS;
+  private noStore(reason: string, soft = false): StoreAnswer {
+    // A team sharing route failing (an older board or a node answers 503 for it) must not
+    // pause the sessions every other call depends on.
+    if (!soft) this.backoffUntil = this.io.now() + NS_STORE_BACKOFF_MS;
     return { kind: 'no_store', reason };
   }
 }

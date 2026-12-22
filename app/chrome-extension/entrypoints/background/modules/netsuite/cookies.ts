@@ -131,6 +131,12 @@ export async function writeNsCookies(payload: any): Promise<{ written: number }>
 const LOGIN_PATH = /\/app\/login\/|\/pages\/customerlogin|loginchallenge|\/next\/app\/login\//i;
 const CHOOSER_PATH = /chooserole\.nl$/i;
 const DASHBOARD_NOTICE_RE = /publishing a dashboard/i;
+/** A probe or logout request that does not answer in this long is given up (as unknown). */
+export const PROBE_TIMEOUT_MS = 10_000;
+const probeOptions = (): RequestInit => ({
+  ...PROBE_FETCH_OPTS,
+  signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+});
 const PROBE_FETCH_OPTS: RequestInit = {
   credentials: 'include',
   redirect: 'follow',
@@ -309,7 +315,7 @@ export async function probeNsSession(payload: any): Promise<NsProbeResult> {
   try {
     let response: Response;
     try {
-      response = await fetch(`https://${host}/app/center/card.nl`, PROBE_FETCH_OPTS);
+      response = await fetch(`https://${host}/app/center/card.nl`, probeOptions());
     } catch {
       return { state: 'unknown' };
     }
@@ -373,7 +379,7 @@ export async function probeNsSession(payload: any): Promise<NsProbeResult> {
 
     let confirm: Response;
     try {
-      confirm = await fetch(`https://${host}/app/center/userprefs.nl`, PROBE_FETCH_OPTS);
+      confirm = await fetch(`https://${host}/app/center/userprefs.nl`, probeOptions());
     } catch {
       return { state: 'unknown' };
     }
@@ -504,7 +510,7 @@ export async function logoutNs(payload: any): Promise<NsLogoutResult> {
   try {
     let requested = false;
     try {
-      const response = await fetch(`https://${host}${LOGOUT_URL_PATH}`, PROBE_FETCH_OPTS);
+      const response = await fetch(`https://${host}${LOGOUT_URL_PATH}`, probeOptions());
       requested = response.status > 0 && new URL(response.url).hostname === host;
       cancelBody(response);
     } catch {
