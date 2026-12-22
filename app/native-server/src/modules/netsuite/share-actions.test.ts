@@ -104,6 +104,10 @@ describe('whoami', () => {
     ).toMatchObject({
       error: 'no_session',
     });
+    const empty = build({ readCookies: async () => [cookie('')] });
+    expect(
+      await empty.actions.run('work', { id: 'w', type: 'whoami', account: '1234567' }),
+    ).toMatchObject({ error: 'no_session' });
     const dead = build({ sessionState: async () => ({ state: 'dead' }) });
     expect(
       await dead.actions.run('work', { id: 'w', type: 'whoami', account: '1234567' }),

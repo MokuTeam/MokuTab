@@ -116,7 +116,9 @@ export class ShareActions {
   async whoami(profile: string, account: { account: string; host: string }) {
     const cookies = await this.deps.readCookies(profile, account.host);
     const session = sessionCookie(cookies, account.host);
-    if (!session || typeof session.value !== 'string') return { error: 'no_session' };
+    if (!session || typeof session.value !== 'string' || session.value === '') {
+      return { error: 'no_session' };
+    }
     const probe = await this.deps.sessionState(profile, account.host);
     const identity = typeof probe === 'string' ? undefined : probe.identity;
     const state = typeof probe === 'string' ? probe : probe.state;
