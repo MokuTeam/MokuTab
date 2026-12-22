@@ -7,6 +7,7 @@
  * as a tool the router could forward, and between this process and the store.
  */
 
+import { fileReportStore } from './share-reports';
 import * as os from 'os';
 import { NETSUITE_MODULE, NativeMessageType } from '@mokuhub/mokutab-shared';
 import type { BridgeModule } from '../../mcp/module-api';
@@ -142,6 +143,7 @@ function shareImport(): ShareImport {
         return Array.isArray(data?.markers) ? data.markers : [];
       },
       connectedProfiles: () => profileRegistry.getConnectedProfiles(),
+      reports: fileReportStore(),
     });
   }
   return shareImportInstance;

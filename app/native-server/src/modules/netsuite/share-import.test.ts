@@ -762,6 +762,57 @@ describe('a profile outside MOKUTAB_AGENT_PROFILES', () => {
   });
 });
 
+describe('an unsent report across a bridge restart', () => {
+  test('is kept in the store and sent by the next bridge until the board takes it', async () => {
+    let saved: any[] = [];
+    const reports = {
+      load: () => saved.map((r) => ({ ...r })),
+      save: (l: any[]) => void (saved = l),
+    };
+    const posts: any[] = [];
+    let accept = false;
+    const store = {
+      request: async (_m: string, route: string, options: any = {}) => {
+        if (route === '/shared/pending')
+          return {
+            kind: 'ok',
+            status: 200,
+            body: {
+              pending: [
+                {
+                  take_id: TAKE,
+                  grant_id: GRANT,
+                  account: '1234567',
+                  user: 'u@example.com',
+                  ready: true,
+                },
+              ],
+            },
+          };
+        if (route === '/shared/entry') return { kind: 'error', status: 500, code: 'x', body: {} };
+        if (route === '/shared/return') {
+          posts.push(options.body);
+          return accept
+            ? { kind: 'ok', status: 200, body: {} }
+            : { kind: 'no_store', reason: 'down' };
+        }
+        return { kind: 'ok', status: 200, body: {} };
+      },
+    } as any;
+    const first = build({ store, reports, markers: async () => [] }).share;
+    await first.pollOnce('work');
+    expect(saved).toHaveLength(1);
+    expect(saved[0].body).toMatchObject({ reason: 'not_imported', erased: 'not_written' });
+    expect(JSON.stringify(saved)).not.toMatch(/cookie|value|key/i);
+    // The bridge restarts: a new one reads the store and sends the report.
+    accept = true;
+    const second = build({ store, reports, markers: async () => [] }).share;
+    await second.pollOnce('work');
+    expect(posts.filter((b) => b.reason === 'not_imported').length).toBeGreaterThanOrEqual(2);
+    expect(saved).toEqual([]);
+  });
+});
+
 describe('a not_imported report answered with open takes', () => {
   test('is erased again and sent once more naming the open takes, and acknowledged for ours', async () => {
     const OPEN = 'take-0000000009';

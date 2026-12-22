@@ -12,6 +12,7 @@
  *    answer (`yes`, `no`, `unknown`, `not_written`) goes back to the board.
  */
 
+import type { ReportStore } from './share-reports';
 import { isProfileAllowed as agentProfileAllowed } from '../../server/profile-policy';
 import { isAccountAllowed, isProfileAllowed, type NsPolicy } from './config';
 import { normalizeAccountOrHost } from './account';
@@ -41,6 +42,8 @@ export interface ShareImportDeps {
   /** ns_share_ack: the board has the report of this grant, the extension may drop its marker. */
   ack?(profile: string, host: string, grantId: string, takeIds: string[]): Promise<unknown>;
   /** ns_share_markers: what is borrowed into the profile (no values). */
+  /** Where unsent reports are kept across a restart (none: memory only). */
+  reports?: ReportStore;
   markers?(profile: string): Promise<Array<Record<string, unknown>>>;
   connectedProfiles(): string[];
   now?(): number;
@@ -138,7 +141,24 @@ export class ShareImport {
     }
   >();
 
-  constructor(private readonly deps: ShareImportDeps) {}
+  constructor(private readonly deps: ShareImportDeps) {
+    for (const r of deps.reports?.load() ?? []) {
+      this.unreported.set(r.take_id, {
+        profile: r.profile,
+        host: r.host,
+        grantId: r.grantId,
+        takeIds: r.takeIds,
+        erased: r.erased as ErasedAnswer,
+        body: r.body,
+      });
+    }
+  }
+
+  private persistReports(): void {
+    this.deps.reports?.save(
+      [...this.unreported].map(([take_id, r]) => ({ take_id, ...r, erased: r.erased })),
+    );
+  }
 
   private allowed(profile: string, account: string): boolean {
     const policy = this.deps.policy();
@@ -289,6 +309,7 @@ export class ShareImport {
         erased,
         body: sent.body,
       });
+      this.persistReports();
     }
   }
 
@@ -329,8 +350,12 @@ export class ShareImport {
         report.erased,
       );
       report.body = sent.body;
-      if (!boardClosed(sent.answer)) return;
+      if (!boardClosed(sent.answer)) {
+        this.persistReports();
+        return;
+      }
       this.unreported.delete(takeId);
+      this.persistReports();
       if (report.erased === 'yes') {
         await this.acknowledge(profile, report.host, report.grantId, report.takeIds);
       }
