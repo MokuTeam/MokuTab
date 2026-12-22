@@ -788,6 +788,45 @@ describe('logoutNs', () => {
     vi.unstubAllGlobals();
   });
 
+  describe('with the fingerprint of the session the caller checked', () => {
+    const fpOf = async (value: string) => {
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+      return Array.from(new Uint8Array(digest).slice(0, 4), (b) =>
+        b.toString(16).padStart(2, '0'),
+      ).join('');
+    };
+
+    test('the same session is logged out', async () => {
+      const fetchMock = vi.fn(async () => {
+        jar = jar.filter((c) => c.name !== 'JSESSIONID');
+        return { status: 200, url: `https://${HOST}/app/login/x`, body: null } as any;
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      expect(await logoutNs({ host: HOST, fp: await fpOf('v1') })).toEqual({
+        requested: true,
+        cleared: true,
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      vi.unstubAllGlobals();
+    });
+
+    test('a newer login of the owner, or no session, is left alone and nothing is sent', async () => {
+      const fetchMock = vi.fn();
+      vi.stubGlobal('fetch', fetchMock);
+      const stale = await fpOf('an-earlier-session');
+      expect(await logoutNs({ host: HOST, fp: stale })).toEqual({
+        requested: false,
+        cleared: false,
+        changed: true,
+      });
+      jar = jar.filter((c) => c.name !== 'JSESSIONID');
+      expect(await logoutNs({ host: HOST, fp: await fpOf('v1') })).toMatchObject({ changed: true });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(jar.length).toBeGreaterThan(0);
+      vi.unstubAllGlobals();
+    });
+  });
+
   test('says so when the session cookie is still there or the request failed', async () => {
     vi.stubGlobal(
       'fetch',

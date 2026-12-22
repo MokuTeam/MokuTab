@@ -494,6 +494,16 @@ export interface NsLogoutResult {
   requested: boolean;
   /** No cookie of the account host is left in this profile after it. */
   cleared: boolean;
+  /** The session is not the one the caller named by `fp`: nothing was sent. */
+  changed?: boolean;
+}
+
+/** The first 8 hex of the SHA-256 of a session value: how the two sides name a session. */
+async function sessionFp(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(digest).slice(0, 4), (b) =>
+    b.toString(16).padStart(2, '0'),
+  ).join('');
 }
 
 /**
@@ -505,6 +515,15 @@ export interface NsLogoutResult {
  */
 export async function logoutNs(payload: any): Promise<NsLogoutResult> {
   const host = accountHost(payload);
+  // The caller checked the session some seconds ago: end it only if it is still that one, or a
+  // login made since (the owner's own) would be logged out instead.
+  if (typeof payload?.fp === 'string') {
+    const live = (await chrome.cookies.getAll({ domain: host })).filter(
+      (c) => ofHost(c, host) && /^JSESSIONID$/i.test(c.name) && c.value,
+    );
+    const fps = await Promise.all(live.map((c) => sessionFp(c.value)));
+    if (!fps.includes(payload.fp)) return { requested: false, cleared: false, changed: true };
+  }
   // Our own logout is not a session change to publish.
   probing.set(host, (probing.get(host) ?? 0) + 1);
   try {

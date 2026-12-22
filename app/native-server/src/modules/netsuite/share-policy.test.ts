@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from '@jest/globals';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { withConfigLock } from '../../config-file-io';
 import { runNsShare } from './share-cli';
 import { changeSharePolicy, readSharePolicy, shareDecision } from './share-policy';
 
@@ -96,6 +97,94 @@ describe('team share policy', () => {
     ).toThrow(/account_denied/);
     changeSharePolicy({ action: 'undeny', account: '1234567' }, file);
     expect(decide('work', '1234567')).toEqual({ allowed: false, reason: 'not_opted_in' });
+  });
+
+  test('an opt-in entry with an extra key shares nothing, like an unknown section key', () => {
+    write({
+      netsuite: {
+        team_share: { allow: [{ profile: 'work', account: '1234567', enabled: false }] },
+      },
+    });
+    const policy = readSharePolicy(file);
+    expect(policy.problem).toMatch(/unknown key: enabled/);
+    expect(decide('work', '1234567').allowed).toBe(false);
+  });
+
+  test('revoke and undeny that match nothing are errors and leave the file alone', () => {
+    changeSharePolicy({ action: 'allow', profile: 'work', account: '1234567' }, file);
+    const before = fs.readFileSync(file, 'utf8');
+    expect(() =>
+      changeSharePolicy({ action: 'revoke', profile: 'Work', account: '1234567' }, file),
+    ).toThrow(/nothing to revoke/);
+    expect(() =>
+      changeSharePolicy({ action: 'revoke', profile: 'other', account: '1234567' }, file),
+    ).toThrow(/nothing to revoke/);
+    expect(() => changeSharePolicy({ action: 'undeny', account: '1234567' }, file)).toThrow(
+      /nothing to remove/,
+    );
+    expect(fs.readFileSync(file, 'utf8')).toBe(before);
+    expect(decide('work', '1234567')).toEqual({ allowed: true });
+  });
+
+  test('the cli exits 1 when a revoke matches nothing', () => {
+    const lines: string[] = [];
+    const code = runNsShare({
+      action: 'revoke',
+      account: '1234567',
+      profile: 'work',
+      file,
+      out: (l) => lines.push(l),
+      err: (l) => lines.push(l),
+    });
+    expect(code).toBe(1);
+    expect(lines.join('\n')).toMatch(/Nothing changed/);
+  });
+
+  test('a rewrite keeps the file mode and writes through a symlink', () => {
+    const real = path.join(dir, 'real.json');
+    fs.writeFileSync(real, JSON.stringify({ modules: { netsuite: true } }), { mode: 0o600 });
+    fs.chmodSync(real, 0o600);
+    fs.symlinkSync(real, file);
+    changeSharePolicy({ action: 'allow', profile: 'work', account: '1234567' }, file);
+    expect(fs.lstatSync(file).isSymbolicLink()).toBe(true);
+    expect(fs.statSync(real).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(fs.readFileSync(real, 'utf8')).netsuite.team_share.allow).toHaveLength(1);
+  });
+
+  test('a live lock keeps a second writer out, and the lock is released after the job', () => {
+    write({});
+    fs.mkdirSync(`${file}.lock`);
+    expect(() => withConfigLock(file, () => 'x', 60)).toThrow(/another process/);
+    fs.rmdirSync(`${file}.lock`);
+    expect(withConfigLock(file, () => 'x', 60)).toBe('x');
+    expect(fs.existsSync(`${file}.lock`)).toBe(false);
+  });
+
+  test('a writer waits for the lock, and a lock left by a dead process is taken over', () => {
+    write({});
+    fs.mkdirSync(`${file}.lock`);
+    const old = new Date(Date.now() - 60_000);
+    fs.utimesSync(`${file}.lock`, old, old);
+    changeSharePolicy({ action: 'allow', profile: 'work', account: '1234567' }, file);
+    expect(decide('work', '1234567')).toEqual({ allowed: true });
+    expect(fs.existsSync(`${file}.lock`)).toBe(false);
+  });
+
+  test('a profile outside MOKUTAB_AGENT_PROFILES cannot be shared or opted in', () => {
+    const before = process.env.MOKUTAB_AGENT_PROFILES;
+    try {
+      process.env.MOKUTAB_AGENT_PROFILES = 'agent';
+      write({ netsuite: { team_share: { allow: opted } } });
+      expect(decide('work', '1234567')).toEqual({ allowed: false, reason: 'profile_excluded' });
+      expect(() =>
+        changeSharePolicy({ action: 'allow', profile: 'work', account: '7654321' }, file),
+      ).toThrow(/profile_excluded/);
+      process.env.MOKUTAB_AGENT_PROFILES = 'work,agent';
+      expect(decide('work', '1234567')).toEqual({ allowed: true });
+    } finally {
+      if (before === undefined) delete process.env.MOKUTAB_AGENT_PROFILES;
+      else process.env.MOKUTAB_AGENT_PROFILES = before;
+    }
   });
 
   test('a file that cannot be understood is left untouched', () => {
