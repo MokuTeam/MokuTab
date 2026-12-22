@@ -276,6 +276,37 @@ describe('pollOnce', () => {
     expect(asked).toHaveLength(2);
   });
 
+  test('a result the board did not take pauses the profile and leaves the other jobs for later', async () => {
+    let clock = 1000;
+    const posts: string[] = [];
+    const jobs = {
+      actions: [
+        { id: 'w1', type: 'whoami', account: '1234567' },
+        { id: 'w2', type: 'whoami', account: '1234567' },
+      ],
+    };
+    const { actions } = build({
+      now: () => clock,
+      store: {
+        request: async (method: string, route: string, options: any = {}) => {
+          if (route === '/shared/actions') return { kind: 'ok', status: 200, body: jobs };
+          if (route === '/shared/actions/result') {
+            posts.push(options.body.id);
+            return { kind: 'no_store', reason: 'down' };
+          }
+          return { kind: 'ok', status: 200, body: {} };
+        },
+      } as any,
+    });
+    await actions.pollOnce('work');
+    expect(posts).toEqual(['w1']);
+    await actions.pollOnce('work');
+    expect(posts).toEqual(['w1']);
+    clock += POLL_BACKOFF_MS + 1;
+    await actions.pollOnce('work');
+    expect(posts).toEqual(['w1', 'w1']);
+  });
+
   test("an erase job runs without an opt-in, because the offer policy is not the recipient's", async () => {
     const erased: string[] = [];
     const { actions } = build({

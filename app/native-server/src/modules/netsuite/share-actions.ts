@@ -76,6 +76,14 @@ function bodyOf(answer: { kind: string; body?: any }): any {
   return answer.kind === 'ok' ? answer.body : null;
 }
 
+/** The board has nothing to close, or took the answer: nothing is waiting on this report. */
+function boardClosed(answer: { kind: string; status?: number }): boolean {
+  return (
+    answer.kind === 'ok' ||
+    (answer.kind === 'error' && [404, 409, 410].includes(Number(answer.status)))
+  );
+}
+
 export class ShareActions {
   private readonly quietUntil = new Map<string, number>();
 
@@ -102,10 +110,10 @@ export class ShareActions {
         body: result,
         profile,
       });
-      // An erase the board has a `yes` for is done: the marker can go.
+      // An erase the board has a `yes` for, or no lease to close, is done: the marker can go.
       if (
         job.type === 'erase' &&
-        posted.kind === 'ok' &&
+        boardClosed(posted) &&
         result.erased === 'yes' &&
         typeof result.grant_id === 'string'
       ) {
@@ -114,6 +122,11 @@ export class ShareActions {
           const takeIds = Array.isArray(result.take_ids) ? result.take_ids.map(String) : [];
           await this.deps.ack?.(profile, host, result.grant_id, takeIds).catch(() => undefined);
         }
+      }
+      if (posted.kind !== 'ok') {
+        // The board did not take the result: leave it alone for a while, the job comes again.
+        this.quietUntil.set(profile, now + POLL_BACKOFF_MS);
+        break;
       }
       ran += 1;
     }

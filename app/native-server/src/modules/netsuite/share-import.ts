@@ -64,6 +64,18 @@ function cleanPending(raw: any): PendingTake | null {
   };
 }
 
+/**
+ * The board has no lease to close (it answered "no such borrow" and the like). For a session that
+ * is already erased here that is final: waiting for an `ok` would keep the marker, and with it
+ * every later grant of this account, out for good. A busy or absent board (503, timeout) is not.
+ */
+export function boardClosed(answer: { kind: string; status?: number }): boolean {
+  return (
+    answer.kind === 'ok' ||
+    (answer.kind === 'error' && [404, 409, 410].includes(Number(answer.status)))
+  );
+}
+
 export class ShareImport {
   /** Takes handed to the extension once: a repeat poll must not fetch the entry again. */
   private readonly fetched = new Set<string>();
@@ -130,16 +142,21 @@ export class ShareImport {
     const cipher = bodyOf(entry)?.cipher;
     let result: any;
     try {
-      result = cipher
-        ? await this.deps.importEntry(profile, {
-            host,
-            take_id: take.take_id,
-            grant_id: take.grant_id,
-            account: take.account,
-            user: take.user,
-            cipher,
-          })
-        : await this.noEntry(profile, take, entry);
+      const send = () =>
+        this.deps.importEntry(profile, {
+          host,
+          take_id: take.take_id,
+          grant_id: take.grant_id,
+          account: take.account,
+          user: take.user,
+          cipher,
+        });
+      result = cipher ? await send() : await this.noEntry(profile, take, entry);
+      if (cipher && result?.reason === 'older_lease_open') {
+        // An erased lease of an older grant still waits for its report: send it, then try once more.
+        await this.returnShared(profile, take.account);
+        result = await send();
+      }
     } catch {
       // The extension may have written before it failed: that is not known.
       result = { imported: false, reason: 'failed', erased: 'unknown' };
@@ -162,7 +179,7 @@ export class ShareImport {
       profile,
     });
     // The marker goes only once the board has a `yes` for it.
-    if (erased === 'yes' && answer.kind === 'ok')
+    if (erased === 'yes' && boardClosed(answer))
       await this.acknowledge(profile, host, grantId, takeIds);
   }
 
@@ -220,6 +237,8 @@ export class ShareImport {
     const answer = await this.deps.store.request('POST', '/shared/return', {
       body: {
         grant_id: out.grant_id,
+        // The board looks a lease up by one take id: the newest one.
+        ...(out.take_ids?.length ? { take_id: out.take_ids[out.take_ids.length - 1] } : {}),
         take_ids: out.take_ids,
         gen: out.gen ?? null,
         reason,
@@ -228,7 +247,7 @@ export class ShareImport {
       profile,
     });
     const reported = answer.kind === 'ok';
-    if (reported && out.erased === 'yes') {
+    if (out.erased === 'yes' && boardClosed(answer)) {
       await this.acknowledge(profile, account.host, out.grant_id, out.take_ids ?? []);
     }
     return { erased: out.erased, reported };

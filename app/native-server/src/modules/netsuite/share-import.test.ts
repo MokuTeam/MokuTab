@@ -385,6 +385,95 @@ describe('the marker and the report', () => {
   });
 });
 
+describe('an erased lease the board no longer knows', () => {
+  const storeAnswering = (returnAnswer: any, calls: any[]) =>
+    ({
+      request: async (method: string, route: string, options: any = {}) => {
+        calls.push({ method, route, body: options.body });
+        if (route === '/shared/return') return returnAnswer;
+        if (route === '/shared/pending') return { kind: 'ok', status: 200, body: { pending: [] } };
+        return { kind: 'ok', status: 200, body: {} };
+      },
+    }) as any;
+
+  test('a refusal "no such borrow" is final: the marker is acknowledged', async () => {
+    const calls: any[] = [];
+    const acks: any[] = [];
+    const { share } = build({
+      store: storeAnswering({ kind: 'error', status: 404, code: 'no_borrow', body: {} }, calls),
+      ack: async (...args: any[]) => void acks.push(args),
+    });
+    expect(await share.returnShared('work', '1234567')).toEqual({ erased: 'yes', reported: false });
+    expect(acks).toEqual([['work', '1234567.app.netsuite.com', GRANT, [TAKE]]]);
+  });
+
+  test('a busy or absent board is not final: the marker stays for the next try', async () => {
+    for (const answer of [
+      { kind: 'no_store', reason: 'down' },
+      { kind: 'error', status: 401, code: 'auth', body: {} },
+      { kind: 'error', status: 500, code: 'x', body: {} },
+    ]) {
+      const acks: any[] = [];
+      const { share } = build({
+        store: storeAnswering(answer, []),
+        ack: async (...args: any[]) => void acks.push(args),
+      });
+      await share.returnShared('work', '1234567');
+      expect(acks).toEqual([]);
+    }
+  });
+
+  test('a new grant blocked by it reports the old lease, then imports', async () => {
+    const calls: any[] = [];
+    const sent: any[] = [];
+    let blocked = true;
+    const { share } = build({
+      store: {
+        request: async (method: string, route: string, options: any = {}) => {
+          calls.push({ route, body: options.body });
+          if (route === '/shared/pending')
+            return {
+              kind: 'ok',
+              status: 200,
+              body: {
+                pending: [
+                  {
+                    take_id: 'take-0000000002',
+                    grant_id: 'grant-0000000002',
+                    account: '1234567',
+                    user: 'user@example.com',
+                    ready: true,
+                  },
+                ],
+              },
+            };
+          if (route === '/shared/entry')
+            return {
+              kind: 'ok',
+              status: 200,
+              body: { cipher: { v: 1, epk: 'e', iv: 'i', ct: 'c' }, gen: 4 },
+            };
+          if (route === '/shared/return') {
+            blocked = false;
+            return { kind: 'error', status: 404, code: 'no_borrow', body: {} };
+          }
+          return { kind: 'ok', status: 200, body: {} };
+        },
+      } as any,
+      importEntry: async (_p, payload) => {
+        sent.push(payload.take_id);
+        return blocked
+          ? { imported: false, reason: 'older_lease_open', erased: 'not_written' }
+          : { imported: true };
+      },
+    });
+    await share.pollOnce('work');
+    expect(sent).toEqual(['take-0000000002', 'take-0000000002']);
+    expect(calls.filter((c) => c.route === '/shared/return')).toHaveLength(1);
+    expect(calls.find((c) => c.route === '/shared/return')!.body.grant_id).toBe(GRANT);
+  });
+});
+
 describe('returnShared', () => {
   test('erases and reports yes with every take id of the lease', async () => {
     const { share, calls } = build();
@@ -392,7 +481,14 @@ describe('returnShared', () => {
     expect(calls[0]).toEqual({
       method: 'POST',
       route: '/shared/return',
-      body: { grant_id: GRANT, take_ids: [TAKE], gen: 3, reason: 'returned', erased: 'yes' },
+      body: {
+        grant_id: GRANT,
+        take_id: TAKE,
+        take_ids: [TAKE],
+        gen: 3,
+        reason: 'returned',
+        erased: 'yes',
+      },
     });
   });
 
