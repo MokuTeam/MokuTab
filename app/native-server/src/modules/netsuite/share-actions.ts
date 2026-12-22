@@ -44,7 +44,7 @@ export interface ShareActionDeps {
   tryCopy(host: string, cookies: NsCookie[]): Promise<CopyVerdict>;
   connectedProfiles(): string[];
   /** Erase a borrowed session (recipient side, share-import.ts); the extension decides what is ours. */
-  erase?(profile: string, host: string): Promise<Record<string, unknown>>;
+  erase?(profile: string, host: string, grantId?: string): Promise<Record<string, unknown>>;
   now?(): number;
   /** The board has the result of an erase job: the extension may drop its marker. */
   ack?(profile: string, host: string, grantId: string, takeIds: string[]): Promise<unknown>;
@@ -62,6 +62,8 @@ export interface ShareJob {
   user?: string;
   fp?: string;
   gen?: number | string;
+  /** An erase job may name the lease it is for; a newer lease is then left alone. */
+  grant_id?: string;
 }
 
 export interface ShareResult {
@@ -126,7 +128,14 @@ export class ShareActions {
     if (job.type === 'erase') {
       if (!this.deps.erase) return { ...base, error: 'failed', reason: 'unknown_type' };
       try {
-        return { ...base, ...(await this.deps.erase(profile, account.host)) };
+        return {
+          ...base,
+          ...(await this.deps.erase(
+            profile,
+            account.host,
+            typeof job.grant_id === 'string' ? job.grant_id : undefined,
+          )),
+        };
       } catch {
         return { ...base, erased: 'unknown' };
       }

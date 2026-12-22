@@ -135,6 +135,8 @@ The bridge announces what it can do in the `X-NS-Store-Caps` header. No answer c
 3. A marker without values (`account`, `user`, `grant_id`, `take_ids`, `gen`) stays in `chrome.storage.local` while the import is in the profile.
 4. Return (the popup button, `netsuite_session_shared` action `return`, or the board's `erase` job) removes every cookie of the account host and reads again: `yes` only when none is left, `no` when some remain, `unknown` when another user is logged in or the profile cannot be checked (nothing is touched), then the board is told (`POST /shared/return`). After a `yes` the marker is kept, flagged as erased, and is dropped only when the board has acknowledged exactly that lease (`ns_share_ack` with the grant and every take id), so a report that did not get through is sent again with every take id of the lease, and a flagged marker is never taken for a session in the profile (a person who logged in as the same user since is not erased by a repeat return or Take); a failed import reports the lease's take ids the same way.
 
+Import, erase and acknowledge run one after the other in the extension, and the markers are read again before a flag is written, so two of them at once never overwrite each other's marker. A board `erase` job may name its `grant_id`: a newer lease in the profile is then left alone (`unknown`); a job without it applies to whatever lease the marker holds.
+
 `netsuite_session_shared` has `list` and `return`; there is no `take`. Taking needs a person.
 
 No MCP tool changes the policy. It is an opt-in, not a boundary against agents of your own OS user, which can run the command or edit the file.

@@ -119,7 +119,13 @@ function shareImport(): ShareImport {
       policy: () => nsConfig.read(),
       importEntry: (profile, payload) =>
         ask(profile, NativeMessageType.NS_SHARE_IMPORT, payload, 30_000),
-      erase: (profile, host) => ask(profile, NativeMessageType.NS_SHARE_ERASE, { host }, 30_000),
+      erase: (profile, host, grantId) =>
+        ask(
+          profile,
+          NativeMessageType.NS_SHARE_ERASE,
+          { host, ...(grantId ? { grant_id: grantId } : {}) },
+          30_000,
+        ),
       ack: (profile, host, grantId, takeIds) =>
         ask(profile, NativeMessageType.NS_SHARE_ACK, {
           host,
@@ -158,7 +164,9 @@ function ensureSharePoller(): void {
     },
     tryCopy: (host, cookies) => tryCopyAgainstNetSuite(host, cookies),
     connectedProfiles: () => profileRegistry.getConnectedProfiles(),
-    erase: async (profile, host) => ({ ...(await shareImport().eraseOnly(profile, host)) }),
+    erase: async (profile, host, grantId) => ({
+      ...(await shareImport().eraseOnly(profile, host, grantId)),
+    }),
     ack: (profile, host, grantId, takeIds) =>
       shareImport().acknowledge(profile, host, grantId, takeIds),
   });

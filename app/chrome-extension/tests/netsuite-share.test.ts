@@ -102,6 +102,8 @@ let removeFails: boolean;
 let setFails: boolean;
 let fetchState: 'alive' | 'dead' | 'unknown';
 let fetchUser: string;
+let probeGate: Promise<void> | null;
+let storageSlow: boolean;
 
 beforeEach(() => {
   forgetShareKeys();
@@ -112,17 +114,23 @@ beforeEach(() => {
   setFails = false;
   fetchState = 'dead';
   fetchUser = 'user@example.com';
+  probeGate = null;
+  storageSlow = false;
   (globalThis as any).chrome = {
     ...(globalThis as any).chrome,
     cookies: {
-      getAll: vi.fn(async () => jar.map((c) => ({ ...c }))),
+      getAll: vi.fn(async (q: any = {}) =>
+        jar
+          .filter((c) => !q.domain || c.domain === q.domain || c.domain === `.${q.domain}`)
+          .map((c) => ({ ...c })),
+      ),
       set: vi.fn(async (details: any) => {
         if (setFails) return null;
         jar.push({
           ...base,
           name: details.name,
           value: details.value,
-          domain: HOST,
+          domain: new URL(details.url).hostname,
           hostOnly: true,
         });
         return details;
@@ -134,14 +142,22 @@ beforeEach(() => {
     },
     storage: {
       local: {
-        get: vi.fn(async (keys: string[]) => Object.fromEntries(keys.map((k) => [k, store[k]]))),
-        set: vi.fn(async (o: Record<string, unknown>) => Object.assign(store, o)),
+        get: vi.fn(async (keys: string[]) => {
+          const seen = Object.fromEntries(keys.map((k) => [k, structuredClone(store[k])]));
+          if (storageSlow) await new Promise((r) => setTimeout(r, 5));
+          return seen;
+        }),
+        set: vi.fn(async (o: Record<string, unknown>) => {
+          if (storageSlow) await new Promise((r) => setTimeout(r, 5));
+          return Object.assign(store, o);
+        }),
       },
     },
   };
   vi.stubGlobal(
     'fetch',
     vi.fn(async (url: string) => {
+      if (probeGate) await probeGate;
       if (fetchState === 'dead')
         return { ok: true, status: 200, url: `https://${HOST}/app/login/login.nl`, body: null };
       if (fetchState === 'unknown') throw new Error('offline');
@@ -479,6 +495,135 @@ describe('an erased lease whose report is still outstanding', () => {
     jar = [cookie('JSESSIONID', 'persons-own-login')];
     expect((await eraseShared({ host: HOST })).erased).toBe('yes');
     expect(jar).toHaveLength(1);
+  });
+});
+
+describe('work at the same time', () => {
+  const HOST_B = '7654321.app.netsuite.com';
+  const marker = (account: string, takeId: string) => ({
+    account,
+    user: 'user@example.com',
+    grant_id: GRANT,
+    take_ids: [takeId],
+    gen: 3,
+  });
+  const gate = () => {
+    let release!: () => void;
+    probeGate = new Promise<void>((resolve) => (release = resolve));
+    return release;
+  };
+
+  test('an import of another account while an erase probes does not lose either marker', async () => {
+    store[SHARE_MARKER_KEY] = { [HOST]: marker('1234567', TAKE) };
+    jar = [cookie('JSESSIONID', SECRET)];
+    const release = gate();
+    const erasing = eraseShared({ host: HOST });
+    const key = await createShareKey('take-0000000002');
+    const importing = importShared({
+      host: HOST_B,
+      take_id: 'take-0000000002',
+      grant_id: 'grant-0000000002',
+      account: '7654321',
+      user: 'user@example.com',
+      cipher: await boardEncrypt(
+        key.pub,
+        'take-0000000002',
+        blob({
+          account: '7654321',
+          cookies: [{ ...cookie('JSESSIONID', SECRET), domain: HOST_B }],
+        }),
+      ),
+    });
+    release();
+    expect((await erasing).erased).toBe('yes');
+    expect(await importing).toEqual({ imported: true });
+    const markers = store[SHARE_MARKER_KEY] as any;
+    expect(markers[HOST].erased).toBe(true);
+    expect(markers[HOST_B].take_ids).toEqual(['take-0000000002']);
+  });
+
+  test('a new Take on the same account queues behind an erase and is not flagged as erased', async () => {
+    store[SHARE_MARKER_KEY] = { [HOST]: marker('1234567', TAKE) };
+    jar = [cookie('JSESSIONID', SECRET)];
+    const release = gate();
+    const erasing = eraseShared({ host: HOST });
+    const key = await createShareKey('take-0000000002');
+    const importing = importShared({
+      host: HOST,
+      take_id: 'take-0000000002',
+      grant_id: GRANT,
+      account: '1234567',
+      user: 'user@example.com',
+      cipher: await boardEncrypt(key.pub, 'take-0000000002', blob()),
+    });
+    release();
+    await erasing;
+    expect(await importing).toEqual({ imported: true });
+    const now = (store[SHARE_MARKER_KEY] as any)[HOST];
+    expect(now.take_ids).toEqual([TAKE, 'take-0000000002']);
+    expect(now.erased).toBeUndefined();
+    expect(jar.some((c) => c.name === 'JSESSIONID')).toBe(true);
+  });
+
+  test('two imports of different accounts at once keep both markers', async () => {
+    const make = async (n: string, host: string, account: string) => {
+      const key = await createShareKey(n);
+      const cipher = await boardEncrypt(
+        key.pub,
+        n,
+        blob({ account, cookies: [{ ...cookie('JSESSIONID', SECRET), domain: host }] }),
+      );
+      return {
+        host,
+        take_id: n,
+        grant_id: `grant-${n}`,
+        account,
+        user: 'user@example.com',
+        cipher,
+      };
+    };
+    storageSlow = true;
+    const a = await make('take-00000000a1', HOST, '1234567');
+    const b = await make('take-00000000b1', '7654321.app.netsuite.com', '7654321');
+    const [ra, rb] = await Promise.all([importShared(a), importShared(b)]);
+    expect([ra, rb]).toEqual([{ imported: true }, { imported: true }]);
+    expect(Object.keys(store[SHARE_MARKER_KEY] as any).sort()).toEqual(
+      [HOST, '7654321.app.netsuite.com'].sort(),
+    );
+  });
+
+  test('an acknowledgement and an erase of the same host run one after the other', async () => {
+    store[SHARE_MARKER_KEY] = { [HOST]: { ...marker('1234567', TAKE), erased: true } };
+    const [ack, again] = await Promise.all([
+      ackShared({ host: HOST, grant_id: GRANT, take_ids: [TAKE] }),
+      eraseShared({ host: HOST }),
+    ]);
+    expect(ack).toEqual({ cleared: true });
+    // The erase ran first on the flagged marker, or found nothing after the ack: never a crash.
+    expect(['yes', 'unknown']).toContain(again.erased);
+  });
+
+  test('a flag is not written onto a marker that became another lease meanwhile', async () => {
+    store[SHARE_MARKER_KEY] = { [HOST]: marker('1234567', TAKE) };
+    jar = [cookie('JSESSIONID', SECRET)];
+    const release = gate();
+    const erasing = eraseShared({ host: HOST });
+    // A writer outside the queue replaces the marker while the erase probes.
+    await vi.waitFor(() => expect((globalThis.fetch as any).mock.calls.length).toBeGreaterThan(0));
+    store[SHARE_MARKER_KEY] = { [HOST]: marker('1234567', 'take-0000000009') };
+    release();
+    await erasing;
+    expect(((store[SHARE_MARKER_KEY] as any)[HOST] as any).erased).toBeUndefined();
+  });
+
+  test('an erase job that names another grant leaves a newer lease alone', async () => {
+    store[SHARE_MARKER_KEY] = { [HOST]: marker('1234567', TAKE) };
+    jar = [cookie('JSESSIONID', SECRET)];
+    expect(await eraseShared({ host: HOST, grant_id: 'grant-older-0001' })).toEqual({
+      erased: 'unknown',
+    });
+    expect(jar).toHaveLength(1);
+    expect((await eraseShared({ host: HOST, grant_id: GRANT })).erased).toBe('yes');
   });
 });
 

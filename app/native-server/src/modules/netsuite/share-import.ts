@@ -34,7 +34,7 @@ export interface ShareImportDeps {
   /** ns_share_import to the profile's extension. */
   importEntry(profile: string, payload: Record<string, unknown>): Promise<any>;
   /** ns_share_erase to the profile's extension. */
-  erase(profile: string, host: string): Promise<any>;
+  erase(profile: string, host: string, grantId?: string): Promise<any>;
   /** ns_share_ack: the board has the report of this grant, the extension may drop its marker. */
   ack?(profile: string, host: string, grantId: string, takeIds: string[]): Promise<unknown>;
   /** ns_share_markers: what is borrowed into the profile (no values). */
@@ -237,9 +237,10 @@ export class ShareImport {
   async eraseOnly(
     profile: string,
     host: string,
+    grantId?: string,
   ): Promise<{ erased: ErasedAnswer; grant_id?: string; take_ids?: string[]; gen?: unknown }> {
     try {
-      const data = await this.deps.erase(profile, host);
+      const data = await this.deps.erase(profile, host, grantId);
       const erased: ErasedAnswer = ERASED.has(data?.erased) ? data.erased : 'unknown';
       return {
         erased,
