@@ -340,6 +340,8 @@ describe('writes to config.json', () => {
     const before = fs.readFileSync(file, 'utf8');
     const lines: string[] = [];
     expect(recordModuleDefaults(file, ['workato'], true, 'test', (m) => lines.push(m))).toEqual([]);
+    // The first wait took 5 s: keep the lock fresh, a lock older than 10 s counts as left behind.
+    fs.utimesSync(`${file}.lock`, new Date(), new Date());
     expect(() => switches.set('workato', true)).toThrow();
     expect(fs.readFileSync(file, 'utf8')).toBe(before);
     expect(lines.join('\n')).toMatch(/not recorded/);
