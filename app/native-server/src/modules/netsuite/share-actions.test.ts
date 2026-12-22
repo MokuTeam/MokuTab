@@ -380,6 +380,25 @@ describe('tryCopyAgainstNetSuite', () => {
     expect(await verdict(answer(302, { location: '/app/center/chooserole.nl' }))).toBe('accepted');
   });
 
+  test('only the path of a redirect on the account host counts, not its query or another host', async () => {
+    // A login page that merely mentions the chooser in a query is still a rejection.
+    expect(
+      await verdict(
+        answer(302, { location: '/app/login/login.nl?next=/app/login/secure/chooserole.nl' }),
+      ),
+    ).toBe('rejected');
+    // A chooser path on another host is nobody's session.
+    expect(await verdict(answer(302, { location: 'https://evil.example.com/chooserole.nl' }))).toBe(
+      'unknown',
+    );
+    expect(
+      await verdict(answer(302, { location: `https://evil.example.com/app/login/login.nl` })),
+    ).toBe('unknown');
+    expect(
+      await verdict(answer(302, { location: `https://${HOST}/app/login/secure/chooserole.nl` })),
+    ).toBe('accepted');
+  });
+
   test('a 200 rejects only with a login form that has a password field', async () => {
     const form =
       '<form action="/app/login/nllogin.nl"><input type="password" name="password"></form>';
