@@ -109,7 +109,7 @@ The `netsuite` module (off by default, switched on in the popup) is a client of 
 
 ### Team share policy
 
-Which sessions may be offered to teammates through MokuBoard's Team hub. **Off by default:** nothing is shareable until a Chrome profile and an account are opted in together, and transparent mode alone opts in nothing. The bridge does not yet publish or import anything for teammates ([#67](https://github.com/MokuTeam/MokuTab/issues/67)); it only answers the board's two jobs for opted-in pairs, described below.
+Which sessions may be offered to teammates through the session store. **Off by default:** nothing is shareable until a Chrome profile and an account are opted in together, and transparent mode alone opts in nothing. The bridge does not yet publish or import anything for teammates ([#67](https://github.com/MokuTeam/MokuTab/issues/67)); it only answers the session store's two jobs for opted-in pairs, described below.
 
 ```bash
 mokutab-bridge ns-share                               # show (--json for the raw policy)
@@ -119,7 +119,7 @@ mokutab-bridge ns-share deny 7654321                  # never shared; drops its 
 mokutab-bridge ns-share undeny 7654321                # does not bring opt-ins back
 ```
 
-It is kept as `netsuite.team_share` in `config.json`: `{"allow": [{"profile": "work", "account": "1234567"}], "deny_accounts": ["7654321"]}`. A deny in it or in `netsuite.deny_accounts` wins, and `netsuite.allow_accounts` and `netsuite.profiles` bound sharing as well. Accounts match exactly: a sandbox (`1234567_SB1`) is a different account from its production one. A file or section that cannot be understood (invalid JSON, an unknown key, a bad entry) shares nothing.
+It is kept as `netsuite.team_share` in `config.json`: `{"allow": [{"profile": "work", "account": "1234567"}], "deny_accounts": ["7654321"]}`. A deny in it or in `netsuite.deny_accounts` wins, and `netsuite.allow_accounts` and `netsuite.profiles` bound sharing as well. Accounts match exactly: a sandbox (`1234567_SB1`) is a different account from its production one. A file or section that cannot be understood (invalid JSON, an unknown key in the section or in an opt-in entry, a bad entry) shares nothing. `revoke` and `undeny` that match nothing (a profile name is case sensitive) exit 1 and change nothing. Changes are written under a lock together with the module switch, and the file keeps its mode and a symlink.
 
 **Board jobs.** For a profile with an opt-in, the bridge polls the board's store (`GET /shared/actions`, every 5 s, no request for a profile with no opt-in) and answers (`POST /shared/actions/result`) two jobs, (`whoami` only for an opted-in profile and account, anything else answers `policy`):
 
