@@ -301,27 +301,58 @@ export class FnRegistry {
     return registry && entry ? { registry, entry, shared: true } : null;
   }
 
+  /**
+   * Whether this folder's entry of the name may come from the shared one: its
+   * namespace folder or file is a link, or it lies inside the shared folder. A
+   * teammate's pull can change what such an entry holds. False with no shared
+   * folder.
+   */
+  mayBeShared(name: string): boolean {
+    const shared = this.shared();
+    if (!shared) return false;
+    const file = this.fileFor(name);
+    const folder = path.dirname(file);
+    const isLink = (p: string) => {
+      try {
+        return fs.lstatSync(p).isSymbolicLink();
+      } catch {
+        return false;
+      }
+    };
+    if (isLink(folder) || isLink(file)) return true;
+    const deepest = [file, folder, this.dir].find((p) => fs.existsSync(p));
+    return (
+      deepest !== undefined &&
+      (fs.realpathSync(deepest) + path.sep).startsWith(fs.realpathSync(shared.dir) + path.sep)
+    );
+  }
+
   /** list() of both folders; a shared entry hidden by a private one is left out. */
   listAll(): ListedEntry[] {
     const own: ListedEntry[] = this.list();
-    let theirs: RegistryEntry[] = [];
+    const shared = this.shared();
+    if (!shared) return own;
+    let theirs: ListedEntry[];
     try {
-      theirs = this.shared()?.list() ?? [];
-    } catch {
-      // An unreadable shared folder must not take the private functions with it.
+      theirs = shared.list().map((entry) => ({ ...entry, shared: true }));
+    } catch (err: any) {
+      // Reported as a broken entry: it must not take the private functions with it.
+      theirs = [{ name: shared.dir, file: shared.dir, error: err?.message, shared: true }];
     }
-    const byName = new Map(own.map((entry) => [entry.name, entry]));
-    for (const entry of theirs) {
-      const mine = byName.get(entry.name);
-      if (mine) mine.overridesShared = true;
-      else byName.set(entry.name, { ...entry, shared: true });
-    }
-    return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
+    const extra = theirs.filter((entry) => {
+      const mine = own.filter((other) => other.name === entry.name);
+      for (const other of mine) other.overridesShared = true;
+      return mine.length === 0;
+    });
+    return [...own, ...extra].sort((a, b) => a.name.localeCompare(b.name));
   }
 
-  /** chrome_fn_save never creates a private twin of a shared function on its own. */
+  /**
+   * chrome_fn_save never creates a private twin of a shared function on its
+   * own. Helpers are free to: they never cross folders.
+   */
   assertNotShared(name: string): void {
-    if (!isFunctionName(name) && !isHelperName(name)) return;
+    if (!isFunctionName(name)) return;
     if (!this.find(name)?.shared) return;
     throw new SaveRefused(
       `"${name}" is a shared function, which chrome_fn_save does not change. Change it by a pull ` +
@@ -424,6 +455,14 @@ export class FnRegistry {
         `functions that use focus or paste are never saved by chrome_fn_save. Write ` +
           `${this.fileFor(name)} by hand (bump version) and commit it yourself ` +
           `(git -C "${this.dir}" commit); only a person-made commit lets it run.`,
+      );
+    }
+
+    if (this.mayBeShared(name)) {
+      throw new SaveRefused(
+        `${this.fileFor(name)} is reached through a link or lies in the shared folder, where ` +
+          'chrome_fn_save never writes. Make it a real file in the private registry, or save under ' +
+          'another name.',
       );
     }
 
@@ -555,14 +594,6 @@ export class FnRegistry {
    * out_file) but cannot commit one.
    */
   async handCommitted(name: string): Promise<string | null> {
-    // git sees only a link: what it points at changes with a teammate's pull.
-    const shared = this.shared();
-    if (
-      shared &&
-      fs.realpathSync(this.fileFor(name)).startsWith(fs.realpathSync(shared.dir) + path.sep)
-    ) {
-      return `${this.rel(this.fileFor(name))} is a link into the shared folder`;
-    }
     if (!(await this.isClean(name))) {
       return `${this.rel(this.fileFor(name))} is not committed exactly as it is on disk`;
     }

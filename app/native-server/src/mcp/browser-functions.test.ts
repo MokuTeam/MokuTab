@@ -2537,7 +2537,11 @@ describe('shared functions folder', () => {
     expect(listed.functions[1]).not.toHaveProperty('source');
     expect(listed.shared_helpers).toEqual(['_helpers.dom']);
     expect(names((await list({ tag: 'team' })).functions)).toEqual(['acme.page.other']);
-    expect((await list({ include_drafts: false })).hidden_drafts).toBe(2);
+    const plain = await list({ include_drafts: false });
+    expect(plain.functions).toEqual([
+      expect.objectContaining({ name: 'acme.page.other', source: 'shared', draft: true }),
+    ]);
+    expect(plain.hidden_drafts).toBe(1);
   });
 
   test('get and run use the shared file, history and helpers', async () => {
@@ -2626,17 +2630,106 @@ describe('shared functions folder', () => {
     expect(open).not.toHaveBeenCalled();
   });
 
-  test('a private link into the shared folder does not pass as hand committed', async () => {
-    const def = { ...readFn, target: { url: 'https://acme.example.com/', focus: true } };
-    await pull(def.name, def);
-    const link = deps.registry.fileFor(def.name);
-    fs.mkdirSync(path.dirname(link), { recursive: true });
-    fs.symlinkSync(new FnRegistry(shared).fileFor(def.name), link);
+  const vault = {
+    vault: { account_password: { item: 'Acme', field: 'password' } },
+  };
+  const sessionTool = {
+    steps: [
+      {
+        id: 'lock',
+        type: 'tool',
+        tool: 'netsuite_session_lock',
+        args: { account: '1234567', vault_item: 'Acme' },
+      },
+    ],
+  };
+
+  async function commitPrivate() {
     await execGit(['init', '-q'], deps.registry.dir);
     await execGit(['add', '-A'], deps.registry.dir);
     await execGit([...who, 'commit', '-q', '-m', 'link'], deps.registry.dir);
-    const run = await call(FN_RUN_TOOL, { name: def.name, params: { id: 1 } });
-    expect(body(run)).toMatch(/link into the shared folder.*Nothing was run/);
+  }
+
+  async function expectLinkRefused() {
+    const open = jest.spyOn(browser.driver, 'openTab');
+    const run = await call(FN_RUN_TOOL, { name: readFn.name, params: { id: 1 } });
+    expect(body(run)).toMatch(/is a link.*must be a real file.*Nothing was run/);
+    expect(open).not.toHaveBeenCalled();
+  }
+
+  test.each([
+    ['file', 'vault', vault],
+    ['file', 'a session tool', sessionTool],
+    ['folder', 'vault', vault],
+    ['folder', 'a session tool', sessionTool],
+  ])('a private %s link into the shared folder gets no %s', async (kind, _, extra) => {
+    await pull(readFn.name, { ...readFn, ...extra });
+    const target = new FnRegistry(shared).fileFor(readFn.name);
+    const link = deps.registry.fileFor(readFn.name);
+    if (kind === 'file') {
+      fs.mkdirSync(path.dirname(link), { recursive: true });
+      fs.symlinkSync(target, link);
+      await commitPrivate();
+    } else {
+      fs.mkdirSync(deps.registry.dir);
+      fs.symlinkSync(path.dirname(target), path.dirname(link));
+    }
+    await expectLinkRefused();
+  });
+
+  test('a link stays refused after a pull points the shared file outside the folder', async () => {
+    const file = new FnRegistry(shared).fileFor(readFn.name);
+    await pull(readFn.name, readFn);
+    const link = deps.registry.fileFor(readFn.name);
+    fs.mkdirSync(path.dirname(link), { recursive: true });
+    fs.symlinkSync(file, link);
+    await commitPrivate();
+    const outside = path.join(dir, 'outside.yaml');
+    fs.writeFileSync(outside, toYaml({ ...readFn, ...vault } as FnDefinition));
+    fs.rmSync(file);
+    fs.symlinkSync(outside, file);
+    await expectLinkRefused();
+  });
+
+  test('chrome_fn_save writes nothing through a linked folder', async () => {
+    await pull(readFn.name, readFn);
+    fs.mkdirSync(deps.registry.dir);
+    fs.symlinkSync(path.join(shared, 'acme'), path.join(deps.registry.dir, 'acme'));
+    for (const name of [readFn.name, 'acme.page.fresh']) {
+      const result = await call(FN_SAVE_TOOL, {
+        name,
+        definition: { ...readFn, name },
+        changelog: 'x',
+      });
+      expect(body(result)).toMatch(/through a link.*never writes/);
+    }
+    expect(await execGit(['status', '--porcelain'], shared)).toBe('');
+  });
+
+  test('a private helper may share its name with a shared one', async () => {
+    const helper = { name: '_helpers.dom', description: 'd', code: 'x' };
+    await pull(helper.name, helper);
+    const saved = await call(FN_SAVE_TOOL, {
+      name: helper.name,
+      definition: helper,
+      changelog: 'x',
+    });
+    expect(saved.isError).toBeFalsy();
+  });
+
+  test('an unreadable shared subfolder is reported as broken', async () => {
+    await save(readFn);
+    await pull('acme.page.other', { ...readFn, name: 'acme.page.other' });
+    fs.chmodSync(path.join(shared, 'acme'), 0o000);
+    try {
+      const listed = await list();
+      expect(names(listed.functions)).toEqual([readFn.name]);
+      expect(listed.broken).toEqual([
+        expect.objectContaining({ source: 'shared', error: expect.stringMatching(/EACCES/) }),
+      ]);
+    } finally {
+      fs.chmodSync(path.join(shared, 'acme'), 0o755);
+    }
   });
 
   test('a shared file with tags that are not a list does not break the list', async () => {
@@ -2652,11 +2745,11 @@ describe('shared functions folder', () => {
     expect(preview).toMatchObject({ source: 'shared', status: 'preview' });
     await pull(sendFn.name, {
       ...sendFn,
-      steps: [{ id: 'otp', type: 'paste', selector: '#otp' }, ...sendFn.steps],
+      steps: [...sendFn.steps, { id: 'otp', type: 'paste', selector: '#otp' }],
     });
     const done = body(await call(FN_RUN_TOOL, { run_id: preview.run_id, confirm: true }));
     expect(done).toMatchObject({ source: 'shared', status: 'ok' });
-    expect(done.trace.map((t: any) => t.id)).not.toContain('otp');
+    expect(done.trace.map((t: any) => t.step)).not.toContain('otp');
   });
 
   test('chrome_fn_save refuses a shared name and writes nothing there', async () => {

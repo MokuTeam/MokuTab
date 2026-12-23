@@ -451,7 +451,8 @@ function handleList(args: Record<string, any>, deps: FnDeps): CallToolResult {
     if (tag && !tags.some((t) => t.toLowerCase() === tag)) continue;
     const runs = state[def.name];
     // Never ran successfully at all (not even a preview): hidden unless asked.
-    if (!runs?.last_ok_at && !includeDrafts) {
+    // Shared drafts show: a new teammate has run none of them.
+    if (!runs?.last_ok_at && !includeDrafts && !entry.shared) {
       hidden += 1;
       continue;
     }
@@ -948,20 +949,20 @@ async function handleRun(
         `${name} v${def.version} does not validate (edited by hand?):\n- ${problems.join('\n- ')}`,
       );
     }
-    // A teammate's commit passes handCommitted, so a shared function must never get that far:
-    // it could read this person's vault.
-    // The bridge tools are the NetSuite session ones: they read vault items by id and move logins.
-    if (
-      shared &&
-      (def.vault !== undefined ||
-        usesFocusOrPaste(def) ||
-        def.steps.some((s) =>
-          FN_BRIDGE_TOOL_ALLOWLIST.includes((s as { tool?: string }).tool ?? ''),
-        ))
-    ) {
+    // A teammate's commit passes handCommitted, so their file must never get that far: it could
+    // read this person's vault. The bridge tools are the NetSuite session ones: they read vault
+    // items by id and move logins.
+    const gated =
+      def.vault !== undefined ||
+      usesFocusOrPaste(def) ||
+      def.steps.some((s) => FN_BRIDGE_TOOL_ALLOWLIST.includes((s as { tool?: string }).tool ?? ''));
+    if (gated && (shared || deps.registry.mayBeShared(name))) {
+      const what = shared
+        ? `${name} is a shared function`
+        : `the private file of ${name} is a link (or lies in the shared folder) and must be a real file; it`;
       return errorResult(
-        `${name} is a shared function that uses vault, focus, paste or a session tool. Logins and ` +
-          `focus functions must be in the private registry (${deps.registry.dir}). Nothing was run.`,
+        `${what} that uses vault, focus, paste or a session tool. Logins and focus functions must ` +
+          `be in the private registry (${deps.registry.dir}). Nothing was run.`,
       );
     }
     // Functions that type vault values or use focus/paste run only as a person committed them.
