@@ -54,6 +54,17 @@ export enum NativeMessageType {
   NS_SESSION_PROBE = 'ns_session_probe',
   // Team sharing: log the profile out of one account host (no values in the reply).
   NS_LOGOUT = 'ns_logout',
+  // Team sharing, recipient side. Bridge -> extension: import an encrypted entry
+  // and erase an account host's cookies. Extension -> bridge: this profile's
+  // one-time public key for a take. The values travel only inside the
+  // ciphertext the extension itself can open.
+  NS_SHARE_IMPORT = 'ns_share_import',
+  NS_SHARE_ERASE = 'ns_share_erase',
+  NS_SHARE_KEY = 'ns_share_key',
+  NS_SHARE_PENDING = 'ns_share_pending',
+  NS_SHARE_RETURN = 'ns_share_return',
+  NS_SHARE_MARKERS = 'ns_share_markers',
+  NS_SHARE_ACK = 'ns_share_ack',
   // Extension -> bridge, NetSuite module transparent mode. Each carries only a
   // host (plus a tab id, a target path or a reason), never a cookie value.
   NS_SESSION_CHANGED = 'ns_session_changed',

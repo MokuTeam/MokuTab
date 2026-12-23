@@ -781,7 +781,7 @@ describe('logoutNs', () => {
     vi.stubGlobal('fetch', fetchMock);
     const out = await logoutNs({ host: HOST });
     expect(out).toEqual({ requested: true, cleared: true });
-    expect(fetchMock.mock.calls[0][0]).toBe(`https://${HOST}${LOGOUT_URL_PATH}`);
+    expect((fetchMock.mock.calls as any)[0][0]).toBe(`https://${HOST}${LOGOUT_URL_PATH}`);
     expect(JSON.stringify(out)).not.toContain('v1');
     // Its own cookie changes are not taken for a new session.
     expect(ownWriteRecent(HOST)).toBe(true);

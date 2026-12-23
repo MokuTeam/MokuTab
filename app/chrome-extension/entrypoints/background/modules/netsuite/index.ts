@@ -12,7 +12,9 @@ import {
 } from '@mokuhub/mokutab-shared';
 import type { ExtensionModule } from '../../extension-module';
 import { logoutNs, nsTabIdentity, probeNsSession, readNsCookies, writeNsCookies } from './cookies';
+import { startShareExpiry, ackShared, eraseShared, importShared, shareMarkersLive } from './share';
 import { startNsTransparent } from './transparent';
+import { startRotationWatch } from './rotation';
 import { startNsPopup } from './popup-requests';
 
 const DESCRIPTION_KEY = 'moduleDescription_netsuite';
@@ -37,10 +39,16 @@ export const netsuiteExtensionModule: ExtensionModule = {
     [NativeMessageType.NS_TAB_IDENTITY]: nsTabIdentity,
     [NativeMessageType.NS_SESSION_PROBE]: probeNsSession,
     [NativeMessageType.NS_LOGOUT]: logoutNs,
+    [NativeMessageType.NS_SHARE_IMPORT]: importShared,
+    [NativeMessageType.NS_SHARE_ERASE]: eraseShared,
+    [NativeMessageType.NS_SHARE_ACK]: ackShared,
+    [NativeMessageType.NS_SHARE_MARKERS]: async () => ({ markers: await shareMarkersLive() }),
   },
   // Transparent mode and the popup's sessions section: the listeners exist
   // always and act only while the module is on.
   start: () => {
+    startShareExpiry();
+    startRotationWatch();
     startNsTransparent();
     startNsPopup();
   },

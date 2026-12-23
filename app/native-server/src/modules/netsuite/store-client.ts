@@ -20,7 +20,7 @@ export const NS_STORE_TOKEN_FILE = 'ns-store-token';
 export const NS_STORE_URL_ENV = 'MOKUTAB_NS_STORE_URL';
 export const DEFAULT_NS_STORE_URL = 'http://127.0.0.1:12422/api/ns-sessions';
 /** What this MokuTab can do for team sharing, sent as X-NS-Store-Caps (the board checks it before a Take). */
-export const NS_STORE_CAPS = ['share-policy', 'whoami', 'logout-confirm'];
+export const NS_STORE_CAPS = ['share-policy', 'whoami', 'logout-confirm', 'erase', 'import'];
 export const NS_STORE_TIMEOUT_MS = 4_000;
 export const NS_STORE_BACKOFF_MS = 30_000;
 
@@ -74,6 +74,8 @@ export function parseTokenFile(text: string): { token: string; base?: string } |
   const base = lines[1] && LOOPBACK_URL.test(lines[1]) ? lines[1].replace(/\/+$/, '') : undefined;
   return { token: lines[0], ...(base ? { base } : {}) };
 }
+
+const QUIET_POLLS = new Set(['/shared/actions', '/shared/pending']);
 
 export class NsStoreClient {
   private cached: { mtime: number; config: StoreConfig | null } | null = null;
@@ -197,7 +199,11 @@ export class NsStoreClient {
       );
     } finally {
       clearTimeout(timer);
-      this.io.log(`[ns-store] ${method} ${route} ${status || '-'} ${this.io.now() - started}ms`);
+      // The two polls run every few seconds per profile: only a failure of them is worth a line.
+      const quietPoll = method === 'GET' && QUIET_POLLS.has(route) && status >= 200 && status < 300;
+      if (!quietPoll) {
+        this.io.log(`[ns-store] ${method} ${route} ${status || '-'} ${this.io.now() - started}ms`);
+      }
     }
   }
 

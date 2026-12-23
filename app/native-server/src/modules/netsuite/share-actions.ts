@@ -9,6 +9,7 @@
 
 import { isProfileAllowed } from '../../server/profile-policy';
 import { fingerprint, normalizeAccountOrHost } from './account';
+import { openTakesOf } from './share-import';
 import { shareDecision, type SharePolicy } from './share-policy';
 import { sessionCookie, type NsCookie, type SessionStateAnswer } from './session-tools';
 import type { NsStoreClient } from './store-client';
@@ -48,9 +49,25 @@ export interface ShareActionDeps {
   /** One GET with the copy to a page that needs a login, no redirects followed. */
   tryCopy(host: string, cookies: NsCookie[]): Promise<CopyVerdict>;
   connectedProfiles(): string[];
+  /** Erase a borrowed session (recipient side, share-import.ts); the extension decides what is ours. */
+  erase?(profile: string, host: string, grantId?: string): Promise<Record<string, unknown>>;
+  now?(): number;
+  /** The board has the result of an erase job: the extension may drop its marker. */
+  ack?(profile: string, host: string, grantId: string, takeIds: string[]): Promise<unknown>;
+  /** These takes are named in a `yes` just sent: none of them is imported afterwards. */
+  close?(ids: readonly string[]): void;
+  /** Whether any of these takes is being imported by this bridge now. */
+  importing?(ids: readonly string[]): boolean;
+  /** Check every connected profile before closing ids absent from the erase reply. */
+  closeMissing?(profile: string, ids: readonly string[]): Promise<boolean>;
   /** Test seam: whether the rejection sign is verified (COPY_CHECK_VERIFIED). */
   copyCheckVerified?: boolean;
 }
+
+/** After the board did not answer a poll (an older board has no such route) this profile waits a while. */
+export const POLL_BACKOFF_MS = 60_000;
+/** A profile with no opt-in has no job to wait for but an erase: it is asked less often. */
+export const IDLE_POLL_MS = 20_000;
 
 export interface ShareJob {
   id: string;
@@ -59,6 +76,8 @@ export interface ShareJob {
   user?: string;
   fp?: string;
   gen?: number | string;
+  /** An erase job may name the lease it is for; a newer lease is then left alone. */
+  grant_id?: string;
 }
 
 export interface ShareResult {
@@ -72,19 +91,30 @@ function bodyOf(answer: { kind: string; body?: any }): any {
 }
 
 export class ShareActions {
+  private readonly quietUntil = new Map<string, number>();
+  private readonly idleUntil = new Map<string, number>();
   private readonly answered = new Map<string, ShareResult>();
 
   constructor(private readonly deps: ShareActionDeps) {}
 
   /** One poll for one profile: fetch its jobs, run them, post each result. Returns how many ran. */
   async pollOnce(profile: string): Promise<number> {
+    const now = (this.deps.now ?? Date.now)();
+    if (now < (this.quietUntil.get(profile) ?? 0)) return 0;
+    if (this.deps.policy().allow.every((pair) => pair.profile !== profile)) {
+      if (now < (this.idleUntil.get(profile) ?? 0)) return 0;
+      this.idleUntil.set(profile, now + IDLE_POLL_MS);
+    }
     // The bridge's timer is not an agent, but it cannot reach a profile the allowlist excludes.
     if (!isProfileAllowed(profile)) return 0;
-    if (this.deps.policy().allow.every((pair) => pair.profile !== profile)) return 0;
     const answer = await this.deps.store.request('GET', '/shared/actions', {
       query: { profile },
       profile,
     });
+    if (answer.kind !== 'ok') {
+      this.quietUntil.set(profile, now + POLL_BACKOFF_MS);
+      return 0;
+    }
     const jobs: ShareJob[] = Array.isArray(bodyOf(answer)?.actions) ? bodyOf(answer).actions : [];
     let ran = 0;
     for (const job of jobs.slice(0, 8)) {
@@ -92,15 +122,60 @@ export class ShareActions {
       // A logout whose answer was lost comes again: it is answered with what it found the first
       // time, not run once more (the session it ended is gone, which would read as "changed").
       const result = this.answered.get(job.id) ?? (await this.run(profile, job));
-      const posted = await this.deps.store.request('POST', '/shared/actions/result', {
+      let posted = await this.deps.store.request('POST', '/shared/actions/result', {
         body: result,
         profile,
       });
+      // The store counts takes of this borrow the answer did not name (a 409 `open_takes`): once
+      // more, erased again, naming ours and theirs, unless one of them is being imported now.
+      const open = job.type === 'erase' && result.erased === 'yes' ? openTakesOf(posted) : null;
+      if (open && !this.deps.importing?.(open)) {
+        const again = await this.run(profile, job);
+        if (again.erased === 'yes' && (await this.deps.closeMissing?.(profile, open))) {
+          const ours = Array.isArray(result.take_ids) ? result.take_ids.map(String) : [];
+          const ids = [...new Set([...ours, ...open])];
+          this.deps.close?.(ids);
+          // The job is spent at the store: the repeat goes to the report route, which names the borrow.
+          posted = await this.deps.store.request('POST', '/shared/return', {
+            body: {
+              grant_id: again.grant_id,
+              take_id: ids[ids.length - 1],
+              take_ids: ids,
+              erased: 'yes',
+              reason: 'returned',
+            },
+            profile,
+          });
+        }
+      }
+      // An erase the board has a `yes` for is done (a refused result post says nothing about the lease): the marker can go.
+      if (
+        job.type === 'erase' &&
+        posted.kind === 'ok' &&
+        result.erased === 'yes' &&
+        typeof result.grant_id === 'string'
+      ) {
+        const host = normalizeAccountOrHost(job.account)?.host;
+        if (host) {
+          const takeIds = Array.isArray(result.take_ids) ? result.take_ids.map(String) : [];
+          await this.deps.ack?.(profile, host, result.grant_id, takeIds).catch(() => undefined);
+        }
+      }
+      // A late answer for one spent job must not delay the rest of the profile.
+      if (posted.kind === 'error' && posted.status === 404 && posted.code === 'none') {
+        this.answered.delete(job.id);
+        continue;
+      }
       if (job.type === 'logout' && posted.kind !== 'ok') {
         this.answered.set(job.id, result);
         if (this.answered.size > 32) this.answered.delete(this.answered.keys().next().value!);
       } else {
         this.answered.delete(job.id);
+      }
+      if (posted.kind !== 'ok') {
+        // The board did not take the result: leave it alone for a while, the job comes again.
+        this.quietUntil.set(profile, now + POLL_BACKOFF_MS);
+        break;
       }
       ran += 1;
     }
@@ -111,6 +186,22 @@ export class ShareActions {
     const base = { id: job.id, type: job.type };
     const account = normalizeAccountOrHost(job.account);
     if (!account) return { ...base, error: 'failed', reason: 'not_an_account' };
+    // Erasing a borrowed session is the recipient's own business: the offer policy does not apply.
+    if (job.type === 'erase') {
+      if (!this.deps.erase) return { ...base, error: 'failed', reason: 'unknown_type' };
+      try {
+        return {
+          ...base,
+          ...(await this.deps.erase(
+            profile,
+            account.host,
+            typeof job.grant_id === 'string' ? job.grant_id : undefined,
+          )),
+        };
+      } catch {
+        return { ...base, erased: 'unknown' };
+      }
+    }
     try {
       // Ending access is always allowed: a deny added after the grant must not keep a copy alive.
       if (job.type === 'logout') return { ...base, ...(await this.logout(profile, account, job)) };

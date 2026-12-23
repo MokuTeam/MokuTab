@@ -114,6 +114,7 @@ export default defineConfig({
       'bookmarks',
       'offscreen',
       'storage',
+      'alarms',
       // NetSuite module: the session store reads and sets one account host's
       // cookies (httpOnly included) without a tab or the debugger banner.
       'cookies',

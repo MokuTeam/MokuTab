@@ -8,6 +8,7 @@ export const NETSUITE_TOOL_NAMES = {
     PUBLISH: 'netsuite_session_publish',
     LOCK: 'netsuite_session_lock',
     UNLOCK: 'netsuite_session_unlock',
+    SHARED: 'netsuite_session_shared',
   },
 } as const;
 

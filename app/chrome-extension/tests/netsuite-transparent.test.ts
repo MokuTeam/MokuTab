@@ -117,6 +117,9 @@ function noValues(sent: Sent[]) {
   }
 }
 
+const loginSeen = vi.hoisted(() => vi.fn(async () => undefined));
+vi.mock('@/entrypoints/background/modules/netsuite/share', () => ({ noteLoginSeen: loginSeen }));
+
 describe('publish on a new JSESSIONID', () => {
   test('debounced 1 s per host, host only, after_login after a login step', async () => {
     const h = harness();
@@ -816,5 +819,23 @@ describe('heal after a lost race', () => {
       { tabId: 1, url: `https://${HOST}/app/center/card.nl?t=1` },
       { tabId: 2, url: `https://${HOST}/app/crm/support/supportcase.nl?id=2` },
     ]);
+  });
+});
+
+describe('a borrowed session learns of a login page', () => {
+  beforeEach(() => loginSeen.mockClear());
+
+  test.each([
+    ['the login page', '/app/login/secure/login.nl', true],
+    ['the customer login', '/pages/customerlogin.jsp', true],
+    ['the two-factor step', '/app/login/loginchallenge.nl', true],
+    ['the role chooser of a live session', '/app/login/secure/chooserole.nl', false],
+    ['the role switch', '/app/login/secure/changerole.nl', false],
+    ['the role step after a login', '/app/login/secure/authenticaterole.nl', true],
+    ['a page of the work', '/app/center/card.nl', false],
+  ])('%s', async (_name, path, seen) => {
+    const h = harness();
+    await h.watcher.onCommitted({ url: `https://${HOST}${path}`, frameId: 0, tabId: 3 });
+    expect(loginSeen.mock.calls.length > 0).toBe(seen);
   });
 });

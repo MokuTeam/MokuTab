@@ -160,4 +160,28 @@ export const NETSUITE_TOOL_SCHEMAS: Tool[] = [
       required: ['account'],
     },
   },
+  {
+    name: T.SHARED,
+    description:
+      'Sessions teammates share with this profile (team sharing). action list: what is offered ' +
+      '(take_id, account, user, ready) and what is borrowed into this profile (account, user, ' +
+      'grant_id), metadata only. action return: erase the borrowed session of account in this ' +
+      'profile and tell the owner; returns erased yes (the borrowed session is gone: every cookie of the account host ' +
+      'erased and a re-read found none, or nothing left of it because the person logged in since), no, not_written (no marker and no live session), unknown (ownership is unclear ' +
+      'or the profile could not be checked: nothing was touched) and reported. Taking a session ' +
+      'is not a tool: a person creates the one-time key in the popup and confirms on the confirmation page. ' +
+      'Never returns a cookie value.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'return'] },
+        account: {
+          type: 'string',
+          pattern: '^([0-9]+|[Tt][Dd][0-9]+|[Tt][Ss][Tt][Dd][Rr][Vv][0-9]+)([_-][A-Za-z0-9]+)?$',
+          description: 'NetSuite account id; required for return.',
+        },
+      },
+      required: ['action'],
+    },
+  },
 ];

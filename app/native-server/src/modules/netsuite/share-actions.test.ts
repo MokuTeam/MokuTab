@@ -1,6 +1,8 @@
 import { fingerprint } from './account';
 import {
   COPY_CHECK_PATH,
+  IDLE_POLL_MS,
+  POLL_BACKOFF_MS,
   ShareActions,
   tryCopyAgainstNetSuite,
   type ShareActionDeps,
@@ -179,8 +181,10 @@ describe('logout', () => {
 
   test('a logout whose answer was lost is answered again with the first result, not run twice', async () => {
     let posts = 0;
+    let clock = 1000;
     const jobs = { actions: [logoutJob] };
     const { actions, logouts } = build({
+      now: () => clock,
       store: {
         request: async (_m: string, route: string) => {
           if (route === '/shared/actions') return { kind: 'ok', status: 200, body: jobs };
@@ -201,9 +205,27 @@ describe('logout', () => {
       } as any,
     });
     await actions.pollOnce('work');
+    clock += POLL_BACKOFF_MS + 1;
     await actions.pollOnce('work');
     expect(posts).toBe(2);
     expect(logouts).toHaveLength(1);
+  });
+
+  test('a profile with no opt-in is asked every 20 s, one with an opt-in every time', async () => {
+    let clock = 1000;
+    const idle = build({ now: () => clock, policy: () => policy({ allow: [] }) });
+    await idle.actions.pollOnce('work');
+    clock += 5_000;
+    await idle.actions.pollOnce('work');
+    expect(idle.requests.filter((r) => r.route === '/shared/actions')).toHaveLength(1);
+    clock += IDLE_POLL_MS;
+    await idle.actions.pollOnce('work');
+    expect(idle.requests.filter((r) => r.route === '/shared/actions')).toHaveLength(2);
+    const opted = build({ now: () => clock });
+    await opted.actions.pollOnce('work');
+    clock += 5_000;
+    await opted.actions.pollOnce('work');
+    expect(opted.requests.filter((r) => r.route === '/shared/actions')).toHaveLength(2);
   });
 
   test('a profile outside MOKUTAB_AGENT_PROFILES is not polled at all', async () => {
@@ -314,10 +336,212 @@ describe('pollOnce', () => {
     expect(posts.map((p) => (p.body as any).id)).toEqual(['w1', 'a1']);
   });
 
-  test('a profile with no opt-in costs no request', async () => {
-    const { actions, requests } = build({ policy: () => policy({ allow: [] }) });
+  test('a board without the route is not asked again for a minute', async () => {
+    let clock = 1000;
+    const asked: string[] = [];
+    const { actions } = build({
+      now: () => clock,
+      store: {
+        request: async (_method: string, route: string) => {
+          asked.push(route);
+          return { kind: 'error', status: 404, code: 'http_404', body: null };
+        },
+      } as any,
+    });
     expect(await actions.pollOnce('work')).toBe(0);
-    expect(requests).toEqual([]);
+    expect(await actions.pollOnce('work')).toBe(0);
+    expect(asked).toHaveLength(1);
+    clock += POLL_BACKOFF_MS + 1;
+    await actions.pollOnce('work');
+    expect(asked).toHaveLength(2);
+  });
+
+  test('a result the board did not take pauses the profile and leaves the other jobs for later', async () => {
+    let clock = 1000;
+    const posts: string[] = [];
+    const jobs = {
+      actions: [
+        { id: 'w1', type: 'whoami', account: '1234567' },
+        { id: 'w2', type: 'whoami', account: '1234567' },
+      ],
+    };
+    const { actions } = build({
+      now: () => clock,
+      store: {
+        request: async (method: string, route: string, options: any = {}) => {
+          if (route === '/shared/actions') return { kind: 'ok', status: 200, body: jobs };
+          if (route === '/shared/actions/result') {
+            posts.push(options.body.id);
+            return { kind: 'no_store', reason: 'down' };
+          }
+          return { kind: 'ok', status: 200, body: {} };
+        },
+      } as any,
+    });
+    await actions.pollOnce('work');
+    expect(posts).toEqual(['w1']);
+    await actions.pollOnce('work');
+    expect(posts).toEqual(['w1']);
+    clock += POLL_BACKOFF_MS + 1;
+    await actions.pollOnce('work');
+    expect(posts).toEqual(['w1', 'w1']);
+  });
+
+  test("an erase job runs without an opt-in, because the offer policy is not the recipient's", async () => {
+    const erased: string[] = [];
+    const { actions } = build({
+      policy: () => policy({ allow: [] }),
+      erase: async (_profile, host) => {
+        erased.push(host);
+        return { erased: 'yes', grant_id: 'g', take_ids: ['t1'], gen: 3 };
+      },
+    });
+    expect(await actions.run('work', { id: 'e1', type: 'erase', account: '1234567' })).toEqual({
+      id: 'e1',
+      type: 'erase',
+      erased: 'yes',
+      grant_id: 'g',
+      take_ids: ['t1'],
+      gen: 3,
+    });
+    expect(erased).toEqual([HOST]);
+  });
+
+  test('an erase the board has a yes for is acknowledged, one it did not get is not', async () => {
+    const acks: string[] = [];
+    const erase = async () => ({ erased: 'yes', grant_id: 'g1', take_ids: ['t1'], gen: 3 });
+    const ok = build(
+      {
+        erase,
+        ack: async (_p, host, grant, ids) => void acks.push(`${host} ${grant} ${ids.join(',')}`),
+      },
+      { actions: [{ id: 'e1', type: 'erase', account: '1234567' }] },
+    );
+    await ok.actions.pollOnce('work');
+    expect(acks).toEqual([`${HOST} g1 t1`]);
+
+    acks.length = 0;
+    const lost = build({
+      erase,
+      ack: async (_p, host, grant, ids) => void acks.push(`${host} ${grant} ${ids.join(',')}`),
+      store: {
+        request: async (_m: string, route: string) =>
+          route === '/shared/actions'
+            ? {
+                kind: 'ok',
+                status: 200,
+                body: { actions: [{ id: 'e1', type: 'erase', account: '1234567' }] },
+              }
+            : { kind: 'no_store', reason: 'x' },
+      } as any,
+    });
+    await lost.actions.pollOnce('work');
+    expect(acks).toEqual([]);
+  });
+
+  test('a late 404 does not delay a second erase job', async () => {
+    const jobs = ['late', 'current'].map((id) => ({ id, type: 'erase', account: '1234567' }));
+    const posts: string[] = [];
+    const { actions } = build({
+      erase: async () => ({ erased: 'not_written' }),
+      store: {
+        request: async (_m: string, route: string, options: any) => {
+          if (route === '/shared/actions') return { kind: 'ok', body: { actions: jobs } };
+          posts.push(options.body.id);
+          return { kind: 'error', status: 404, code: 'none' };
+        },
+      } as any,
+    });
+    await actions.pollOnce('work');
+    expect(posts).toEqual(['late', 'current']);
+  });
+
+  test('an erase result answered with open takes is sent once more naming them, and acknowledged for ours', async () => {
+    const posts: any[] = [];
+    const results: any[] = [];
+    const closed: string[] = [];
+    const acks: any[] = [];
+    const open = 'take-0000000009';
+    const { actions } = build({
+      erase: async () => ({ erased: 'yes', grant_id: 'g1', take_ids: ['t1'], gen: 3 }),
+      ack: async (_p, _h, grant, ids) => void acks.push([grant, ids]),
+      closeMissing: async () => true,
+      close: (ids) => void closed.push(...ids),
+      store: {
+        request: async (_m: string, route: string, options: any = {}) => {
+          if (route === '/shared/actions')
+            return {
+              kind: 'ok',
+              status: 200,
+              body: { actions: [{ id: 'e1', type: 'erase', account: '1234567' }] },
+            };
+          if (route === '/shared/actions/result') {
+            results.push(options.body);
+            return {
+              kind: 'error',
+              status: 409,
+              code: 'open_takes',
+              body: { open_take_ids: [open] },
+            };
+          }
+          if (route === '/shared/return') {
+            posts.push(options.body);
+            return { kind: 'ok', status: 200, body: {} };
+          }
+          return { kind: 'ok', status: 200, body: {} };
+        },
+      } as any,
+    });
+    await actions.pollOnce('work');
+    // The spent job is not answered twice: the repeat goes to the report route.
+    expect(results).toHaveLength(1);
+    expect(posts).toEqual([
+      { grant_id: 'g1', take_id: open, take_ids: ['t1', open], erased: 'yes', reason: 'returned' },
+    ]);
+    expect(acks).toEqual([['g1', ['t1']]]);
+    // What the yes names is closed: its entry is never written later.
+    expect(closed).toEqual(['t1', open]);
+  });
+
+  test('a refused result post says nothing about the lease: 404 none keeps the marker', async () => {
+    const acks: string[] = [];
+    const refused = build({
+      erase: async () => ({ erased: 'yes', grant_id: 'g1', take_ids: ['t1'], gen: 3 }),
+      ack: async (_p, _host, grant) => void acks.push(grant),
+      store: {
+        request: async (_m: string, route: string) =>
+          route === '/shared/actions'
+            ? {
+                kind: 'ok',
+                status: 200,
+                body: { actions: [{ id: 'e1', type: 'erase', account: '1234567' }] },
+              }
+            : { kind: 'error', status: 404, code: 'none', body: {} },
+      } as any,
+    });
+    await refused.actions.pollOnce('work');
+    expect(acks).toEqual([]);
+  });
+
+  test('an erase that throws is unknown, and without the dependency it is refused', async () => {
+    const thrower = build({
+      erase: async () => {
+        throw new Error('no extension');
+      },
+    });
+    expect(
+      await thrower.actions.run('work', { id: 'e', type: 'erase', account: '1234567' }),
+    ).toEqual({
+      id: 'e',
+      type: 'erase',
+      erased: 'unknown',
+    });
+    const none = build();
+    expect(
+      await none.actions.run('work', { id: 'e', type: 'erase', account: '1234567' }),
+    ).toMatchObject({
+      error: 'failed',
+    });
   });
 
   test('an unknown job type is answered, not run', async () => {

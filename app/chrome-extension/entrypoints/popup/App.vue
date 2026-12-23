@@ -92,6 +92,9 @@
         @toggle-transparent="toggleNsTransparent"
       />
 
+      <!-- Sessions teammates offered to this profile (design: team sharing) -->
+      <NsSharedSection v-if="isNetsuiteEnabled" />
+
       <!-- Module switches: one per machine, kept in the bridge -->
       <section v-if="modules.length > 0" class="section">
         <div class="section-head">
@@ -201,6 +204,7 @@ import {
 import { getMessage } from '@/utils/i18n';
 import { RefreshIcon } from './components/icons';
 import NsSessionsSection from './components/NsSessionsSection.vue';
+import NsSharedSection from './components/NsSharedSection.vue';
 import SettingsSection from './components/SettingsSection.vue';
 import {
   bridgeTransparentDefault,

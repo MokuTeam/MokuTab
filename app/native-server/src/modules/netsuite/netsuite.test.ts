@@ -139,7 +139,9 @@ describe('store client', () => {
     await client.request('GET', '/list');
     expect(calls.map((c) => c.headers['X-NS-Store-Token'])).toEqual(['first', 'first', 'second']);
     expect(calls[0].headers['X-Board']).toBe('1');
-    expect(calls[0].headers['X-NS-Store-Caps']).toBe('share-policy,whoami,logout-confirm');
+    expect(calls[0].headers['X-NS-Store-Caps']).toBe(
+      'share-policy,whoami,logout-confirm,erase,import',
+    );
     expect(calls[0].headers['X-NS-Store-Client']).toBe('mokutab/9.9.9 laptop/-');
   });
 
@@ -203,6 +205,75 @@ describe('store client', () => {
     }
   });
 
+  test('a borrowed session is never published back, written over or touched', async () => {
+    const { tools, store, browser, touched } = toolsWith(
+      {
+        'POST /entry': () => ({ status: 200, body: { ok: true, stored: true, generation: 5 } }),
+        'GET /entry': () => ({ status: 404, body: { ok: false, code: 'none' } }),
+        'POST /touch': () => ({ status: 200, body: { ok: true, matched: true } }),
+      },
+      { cookies: [{ ...cookie('JSESSIONID', SECRET), hostOnly: true }] },
+      { borrowed: true },
+    );
+    const account = { account: '1234567_SB2', host: HOST } as any;
+    for (const name of ['netsuite_session_publish', 'netsuite_session_ensure']) {
+      const out = parse(await tools.call(name, { account: '1234567_SB2' }, 'work'));
+      expect(out.state).toBe('borrowed');
+      expect(JSON.stringify(out)).not.toContain(SECRET);
+    }
+    expect(await tools.publishChanged(account, 'work', false)).toMatchObject({ state: 'borrowed' });
+    expect(await tools.touch(account, 'work')).toBeNull();
+    expect(store.calls).toEqual([]);
+    expect(browser.written).toEqual([]);
+    expect(touched).not.toContain('writeCookies');
+  });
+
+  test('a borrowed check that does not answer is not "not borrowed": nothing is published', async () => {
+    const { tools, store, browser } = toolsWith(
+      {
+        'POST /entry': () => ({ status: 200, body: { ok: true, stored: true, generation: 5 } }),
+      },
+      { cookies: [{ ...cookie('JSESSIONID', SECRET), hostOnly: true }] },
+      { borrowed: 'timeout' },
+    );
+    const account = { account: '1234567_SB2', host: HOST } as any;
+    expect(await tools.publishChanged(account, 'work', false)).toMatchObject({ state: 'unknown' });
+    expect(store.calls).toEqual([]);
+    expect(browser.written).toEqual([]);
+  });
+
+  test('an extension that does not know the question holds no borrow, and a missing profile is an error', async () => {
+    const old = toolsWith(
+      { 'POST /entry': () => ({ status: 200, body: { ok: true, stored: true, generation: 5 } }) },
+      { cookies: [{ ...cookie('JSESSIONID', SECRET), hostOnly: true }] },
+      { borrowed: 'unknown request type ns_share_markers' },
+    );
+    const account = { account: '1234567_SB2', host: HOST } as any;
+    expect(await old.tools.publishChanged(account, 'work', false)).not.toMatchObject({
+      state: 'borrowed',
+    });
+    const away = toolsWith(
+      {},
+      { cookies: [{ ...cookie('JSESSIONID', SECRET), hostOnly: true }] },
+      { borrowed: 'Profile "work" is not connected' },
+    );
+    await expect(away.tools.touch(account, 'work')).rejects.toThrow(/not connected/);
+  });
+
+  test('the two polls log only when they fail', async () => {
+    const { fetchFn } = fakeStore({
+      'GET /shared/actions': () => ({ status: 200, body: { actions: [] } }),
+      'GET /shared/pending': () => ({ status: 503, body: {} }),
+      'GET /list': () => ({ status: 200, body: { ok: true, entries: [] } }),
+    });
+    const { client, logs } = clientWith(fetchFn);
+    await client.request('GET', '/shared/actions');
+    await client.request('GET', '/list');
+    expect(logs).toEqual([expect.stringMatching(/^\[ns-store\] GET \/list 200 /)]);
+    await client.request('GET', '/shared/pending');
+    expect(logs[1]).toMatch(/GET \/shared\/pending 503/);
+  });
+
   test('4xx answers keep their code; logs carry method, path, status and time only', async () => {
     const { fetchFn } = fakeStore({
       'POST /entry': () => ({ status: 409, body: { ok: false, code: 'dead_fp', message: 'x' } }),
@@ -238,6 +309,7 @@ function toolsWith(
     vaultUris?: string[];
     totp?: boolean | 'throw';
     policy?: NsPolicy;
+    borrowed?: boolean | string;
   } = {},
 ) {
   const store = fakeStore(routes);
@@ -258,6 +330,14 @@ function toolsWith(
       () => [],
     ),
     ...(opts.policy ? { config: () => opts.policy! } : {}),
+    ...(opts.borrowed
+      ? {
+          borrowed: async () => {
+            if (typeof opts.borrowed === 'string') throw new Error(opts.borrowed);
+            return true;
+          },
+        }
+      : {}),
     readCookies: async () => {
       touched.push('readCookies');
       return b.cookies;
