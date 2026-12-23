@@ -4,6 +4,16 @@ All notable changes to MokuTab, called WorkatoMCP before 2.0. Versions refer to 
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions. Dates are the commit dates of the corresponding release.
 
+## Unreleased
+
+### Changed
+
+- **Agent screenshots no longer fill the Downloads folder.** `chrome_screenshot` saved a PNG through Chrome's downloads by default even when the image already came back in the reply, so Chrome showed the person a download notice for every agent screenshot. `savePng` now defaults to true only when neither `storeBase64` nor `out_file` is set; an explicit `savePng` is followed as before. A caller that used `storeBase64:true` and also read the PNG from `fullPath` has to pass `savePng:true` now.
+
+### Fixed
+
+- **`chrome_screenshot` with only `out_file` writes the image.** Without `storeBase64:true` the file got the JSON metadata instead of the image, and the image went to Downloads. `out_file` now implies `storeBase64`; with an explicit `storeBase64:false` the image goes to the file only. Update the bridge and the extension together: with an older extension the PNG still lands in Downloads as well.
+
 ## bridge 2.15.0 · shared 2.15.0 (2026-12-23)
 
 ### Added
