@@ -317,7 +317,9 @@ export function prepareAutoFileCall(
   }
 
   const auto = readBoolean(rawArgs[AUTO_FILE_ARG], AUTO_FILE_ARG) ?? defaultsOn;
-  const noInline = readBoolean(rawArgs[NO_INLINE_ARG], NO_INLINE_ARG) ?? false;
+  // A screenshot asked for with storeBase64:false goes to its file only.
+  const imageUnwanted = name === SCREENSHOT_TOOL && rawArgs.storeBase64 === false;
+  const noInline = readBoolean(rawArgs[NO_INLINE_ARG], NO_INLINE_ARG) ?? imageUnwanted;
   const thresholdChars = readThreshold(rawArgs[AUTO_FILE_THRESHOLD_ARG]);
 
   const args = { ...rawArgs };
@@ -328,6 +330,8 @@ export function prepareAutoFileCall(
   delete args[NO_INLINE_ARG];
   // Unredacted output is only ever produced for a file the caller named.
   delete args[RAW_OUTPUT_ARG];
+  // The file is written from the image block, which only storeBase64 returns.
+  if (name === SCREENSHOT_TOOL && outFile !== undefined) args.storeBase64 = true;
   const raw = name === JAVASCRIPT_TOOL && outFile !== undefined;
   if (raw) args[RAW_OUTPUT_ARG] = true;
   const fileStem = rules.fileStem?.(name);
@@ -529,9 +533,7 @@ function writeImageResult(
     content_type: mimeType,
     ...describePayload(payload),
     image_returned: !plan.noInline,
-    note: plan.noInline
-      ? SUMMARY_NOTE
-      : 'image written to file and returned inline; open the file for the full-resolution copy',
+    note: plan.noInline ? SUMMARY_NOTE : 'image written to file and returned inline',
   };
   if (isRecord(payload)) summary.metadata = payload;
 
