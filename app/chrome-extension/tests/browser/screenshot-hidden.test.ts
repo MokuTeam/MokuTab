@@ -210,6 +210,50 @@ describe('chrome_screenshot of a hidden tab', () => {
     expect(asked.at(-1)).toBe(TOOL_MESSAGE_TYPES.SCREENSHOT_RESET_PAGE_AFTER_CAPTURE);
   });
 
+  it.each([
+    ['viewport', {}],
+    ['full page', { fullPage: true }],
+  ])('loads a discarded page again, in place, before a %s capture', async (_name, extra) => {
+    let page: 'discarded' | 'loading' | 'complete' = 'discarded';
+    const get = chromeAny.tabs.get;
+    chromeAny.tabs.get = vi.fn(async (id: number) => {
+      const status = page === 'discarded' ? 'unloaded' : page;
+      if (page === 'loading') page = 'complete';
+      return { ...(await get(id)), discarded: status === 'unloaded', status };
+    });
+    chromeAny.tabs.reload = vi.fn(async () => {
+      page = 'loading';
+    });
+    shots = [
+      () => {
+        if (page !== 'complete') throw new Error('No page to capture');
+        return { data: 'UE5H' };
+      },
+    ];
+
+    const result = await capture(extra);
+
+    expect(result.isError).toBe(false);
+    expect(chromeAny.tabs.reload).toHaveBeenCalledTimes(1);
+    expect(chromeAny.tabs.reload).toHaveBeenCalledWith(TAB);
+  });
+
+  it('wakes a frozen page in place before the capture', async () => {
+    let frozen = true;
+    const get = chromeAny.tabs.get;
+    chromeAny.tabs.get = vi.fn(async (id: number) => ({ ...(await get(id)), frozen }));
+    const send = chromeAny.debugger.sendCommand;
+    chromeAny.debugger.sendCommand = vi.fn(async (target: any, method: string, params: any) => {
+      if (method === 'Page.setWebLifecycleState') frozen = params.state !== 'active';
+      return send(target, method);
+    });
+    // A frozen page runs no script: its helper would never answer.
+    const answer = chromeAny.tabs.sendMessage;
+    chromeAny.tabs.sendMessage = vi.fn((...args: any[]) => (frozen ? never() : answer(...args)));
+
+    expect((await capture({ fullPage: true })).isError).toBe(false);
+  });
+
   it('captures an element in place, where it is after the page drew a frame', async () => {
     // The layout moves with the first frame that shows the element.
     const answer = chromeAny.tabs.sendMessage;

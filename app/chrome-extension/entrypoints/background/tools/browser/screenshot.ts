@@ -249,6 +249,38 @@ async function captureHiddenTab(tabId: number): Promise<ViewportShot> {
   );
 }
 
+/** How long a sleeping page may take to load again, or to answer that it runs. */
+const WAKE_TIMEOUT_MS = 15_000;
+const WAKE_CHECK_MS = 100;
+
+/**
+ * Chrome puts hidden tabs to sleep to save memory: it freezes the page or drops
+ * it. Showing the tab would wake it. This does the same, and the tab stays
+ * where it is. A capture that the page still does not answer reports it.
+ */
+async function wakeHiddenTab(tab: chrome.tabs.Tab): Promise<void> {
+  const tabId = tab.id!;
+  if (tab.discarded) {
+    await chrome.tabs.reload(tabId);
+    const deadline = Date.now() + WAKE_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, WAKE_CHECK_MS));
+      const { discarded, status } = await chrome.tabs.get(tabId);
+      if (!discarded && status === 'complete') return;
+    }
+  } else if (tab.frozen) {
+    const { cdpSessionManager } = await import('@/utils/cdp-session-manager');
+    await cdpSessionManager
+      .sendCommand(
+        tabId,
+        'Page.setWebLifecycleState',
+        { state: 'active' },
+        { timeoutMs: WAKE_TIMEOUT_MS },
+      )
+      .catch((error) => console.warn('Could not wake the frozen tab:', error));
+  }
+}
+
 /** How the helper path takes its pictures. */
 interface Camera {
   /** What the tab's viewport shows now, as a data URL. */
@@ -347,6 +379,8 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
     let endWatch: (() => Promise<void>) | undefined;
 
     try {
+      if (!targetVisible) await wakeHiddenTab(tab);
+
       const background = args.background === true || !targetVisible;
       // CDP path: background=true with simple viewport capture (no fullPage, no selector)
       const canUseCdpCapture = background && !fullPage && !selector;
