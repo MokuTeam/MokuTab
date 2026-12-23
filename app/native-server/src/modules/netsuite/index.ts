@@ -18,6 +18,8 @@ import { NsSessionTools, type NsCookie, type NsDeps, type TabIdentity } from './
 import { NsStoreClient } from './store-client';
 import { NsTransparent } from './transparent';
 import { accountFromHost } from './account';
+import { ShareActions, tryCopyAgainstNetSuite } from './share-actions';
+import { readSharePolicy } from './share-policy';
 import { serverVersion } from '../../mcp/server-identity';
 import { moduleSwitch } from '../../mcp/module-switch';
 
@@ -40,6 +42,7 @@ async function ask(
 }
 
 let toolsInstance: NsSessionTools | null = null;
+let depsInstance: NsDeps | null = null;
 const nsConfig = new NsConfigReader();
 
 /** The live tools; tests build their own NsSessionTools with fakes. */
@@ -94,9 +97,56 @@ function liveTools(): NsSessionTools {
       sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
       now: () => Date.now(),
     };
+    depsInstance = deps;
     toolsInstance = new NsSessionTools(deps);
   }
   return toolsInstance;
+}
+
+export const SHARE_POLL_MS = 5_000;
+let shareTimer: NodeJS.Timeout | null = null;
+let shareBusy = false;
+
+/**
+ * Team sharing jobs (whoami, confirmed logout) come from the board's store by
+ * polling. Started when an extension connects (the module state push calls
+ * `settings`), so it also runs after a bridge restart, and on the first
+ * NetSuite call of this bridge.
+ */
+function ensureSharePoller(): void {
+  if (shareTimer) return;
+  liveTools();
+  const live = depsInstance as NsDeps;
+  const actions = new ShareActions({
+    store: live.store,
+    policy: () => readSharePolicy(),
+    readCookies: live.readCookies,
+    sessionState: live.sessionState,
+    logout: async (profile, host, fp) => {
+      const data = await ask(profile, NativeMessageType.NS_LOGOUT, { host, fp }, 15_000);
+      return {
+        requested: data?.requested === true,
+        cleared: data?.cleared === true,
+        changed: data?.changed === true,
+      };
+    },
+    tryCopy: (host, cookies) => tryCopyAgainstNetSuite(host, cookies),
+    connectedProfiles: () => profileRegistry.getConnectedProfiles(),
+  });
+  shareTimer = setInterval(() => {
+    if (shareBusy || !moduleSwitch.isEnabled(NETSUITE_MODULE.id)) return;
+    shareBusy = true;
+    void (async () => {
+      try {
+        for (const profile of profileRegistry.getConnectedProfiles()) {
+          await actions.pollOnce(profile).catch(() => 0);
+        }
+      } finally {
+        shareBusy = false;
+      }
+    })();
+  }, SHARE_POLL_MS);
+  shareTimer.unref();
 }
 
 let transparentInstance: NsTransparent | null = null;
@@ -156,10 +206,15 @@ export const netsuiteModule: BridgeModule = {
   readOnlyTools: NETSUITE_MODULE.readOnlyTools,
   destructiveTools: NETSUITE_MODULE.destructiveTools,
   owns: (name) => OWNED.has(name),
-  settings: () => ({ transparent_default: nsConfig.read().transparentDefault }),
+  // Pushed whenever an extension connects, so this also starts the sharing poller after a bridge restart.
+  settings: () => {
+    ensureSharePoller();
+    return { transparent_default: nsConfig.read().transparentDefault };
+  },
   // Every tool runs here: the store is reached from this process only.
   handle(name, args, ctx) {
     if (!OWNED.has(name)) return undefined;
+    ensureSharePoller();
     return liveTools().call(name, args, ctx.profile);
   },
   // Transparent mode: the extension reports a host, the bridge acts.

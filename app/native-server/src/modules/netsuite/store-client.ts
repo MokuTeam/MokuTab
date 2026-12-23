@@ -19,6 +19,8 @@ import { updateStateDir } from '../../update-checker';
 export const NS_STORE_TOKEN_FILE = 'ns-store-token';
 export const NS_STORE_URL_ENV = 'MOKUTAB_NS_STORE_URL';
 export const DEFAULT_NS_STORE_URL = 'http://127.0.0.1:12422/api/ns-sessions';
+/** What this MokuTab can do for team sharing, sent as X-NS-Store-Caps (the board checks it before a Take). */
+export const NS_STORE_CAPS = ['share-policy', 'whoami', 'logout-confirm'];
 export const NS_STORE_TIMEOUT_MS = 4_000;
 export const NS_STORE_BACKOFF_MS = 30_000;
 
@@ -145,6 +147,7 @@ export class NsStoreClient {
       .filter(([, v]) => v !== undefined && v !== '')
       .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
       .join('&');
+    const soft = route.startsWith('/shared/');
     const url = `${config.base}${route}${query ? `?${query}` : ''}`;
     const started = this.io.now();
     const controller = new AbortController();
@@ -156,6 +159,7 @@ export class NsStoreClient {
         headers: {
           'X-NS-Store-Token': config.token,
           'X-Board': '1',
+          'X-NS-Store-Caps': NS_STORE_CAPS.join(','),
           'X-NS-Store-Client': `mokutab/${this.identity.version} ${this.identity.machine}/${options.profile || '-'}`,
           ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
         },
@@ -166,13 +170,14 @@ export class NsStoreClient {
       });
       status = response.status;
       const text = await response.text();
-      if (status === 503 || status >= 500) return this.noStore(`the store answered ${status}`);
+      if (status === 503 || status >= 500)
+        return this.noStore(`the store answered ${status}`, soft);
       let body: any = null;
       if (text.trim() !== '') {
         try {
           body = JSON.parse(text);
         } catch {
-          return this.noStore(`the store answered ${status} without JSON`);
+          return this.noStore(`the store answered ${status} without JSON`, soft);
         }
       }
       if (status >= 200 && status < 300) return { kind: 'ok', status, body };
@@ -188,6 +193,7 @@ export class NsStoreClient {
         err?.name === 'AbortError'
           ? 'the store did not answer in 4 s'
           : 'the store is not reachable',
+        soft,
       );
     } finally {
       clearTimeout(timer);
@@ -195,8 +201,10 @@ export class NsStoreClient {
     }
   }
 
-  private noStore(reason: string): StoreAnswer {
-    this.backoffUntil = this.io.now() + NS_STORE_BACKOFF_MS;
+  private noStore(reason: string, soft = false): StoreAnswer {
+    // A team sharing route failing (an older board or a node answers 503 for it) must not
+    // pause the sessions every other call depends on.
+    if (!soft) this.backoffUntil = this.io.now() + NS_STORE_BACKOFF_MS;
     return { kind: 'no_store', reason };
   }
 }

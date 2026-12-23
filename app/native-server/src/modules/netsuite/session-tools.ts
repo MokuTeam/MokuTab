@@ -197,7 +197,7 @@ export function untilMs(value: unknown): number {
   return NaN;
 }
 
-function sessionCookie(cookies: NsCookie[], host: string): NsCookie | undefined {
+export function sessionCookie(cookies: NsCookie[], host: string): NsCookie | undefined {
   const named = cookies.filter((c) => c.name === SESSION_COOKIE);
   return named.find((c) => c.domain === host) ?? named[0];
 }

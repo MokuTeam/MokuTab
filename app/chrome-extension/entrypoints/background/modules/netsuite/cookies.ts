@@ -131,6 +131,12 @@ export async function writeNsCookies(payload: any): Promise<{ written: number }>
 const LOGIN_PATH = /\/app\/login\/|\/pages\/customerlogin|loginchallenge|\/next\/app\/login\//i;
 const CHOOSER_PATH = /chooserole\.nl$/i;
 const DASHBOARD_NOTICE_RE = /publishing a dashboard/i;
+/** A probe or logout request that does not answer in this long is given up (as unknown). */
+export const PROBE_TIMEOUT_MS = 10_000;
+const probeOptions = (): RequestInit => ({
+  ...PROBE_FETCH_OPTS,
+  signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+});
 const PROBE_FETCH_OPTS: RequestInit = {
   credentials: 'include',
   redirect: 'follow',
@@ -309,7 +315,7 @@ export async function probeNsSession(payload: any): Promise<NsProbeResult> {
   try {
     let response: Response;
     try {
-      response = await fetch(`https://${host}/app/center/card.nl`, PROBE_FETCH_OPTS);
+      response = await fetch(`https://${host}/app/center/card.nl`, probeOptions());
     } catch {
       return { state: 'unknown' };
     }
@@ -373,7 +379,7 @@ export async function probeNsSession(payload: any): Promise<NsProbeResult> {
 
     let confirm: Response;
     try {
-      confirm = await fetch(`https://${host}/app/center/userprefs.nl`, PROBE_FETCH_OPTS);
+      confirm = await fetch(`https://${host}/app/center/userprefs.nl`, probeOptions());
     } catch {
       return { state: 'unknown' };
     }
@@ -478,4 +484,63 @@ export async function nsTabIdentity(payload: any): Promise<{
     }
   }
   return { identity: null };
+}
+
+/** The NetSuite logout page; the exact address is confirmed by the live check (design 7.1). */
+export const LOGOUT_URL_PATH = '/app/login/nllogoutnoback.jsp';
+
+export interface NsLogoutResult {
+  /** The logout request was answered by the account host. */
+  requested: boolean;
+  /** No cookie of the account host is left in this profile after it. */
+  cleared: boolean;
+  /** The session is not the one the caller named by `fp`: nothing was sent. */
+  changed?: boolean;
+}
+
+/** The first 8 hex of the SHA-256 of a session value: how the two sides name a session. */
+async function sessionFp(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(digest).slice(0, 4), (b) =>
+    b.toString(16).padStart(2, '0'),
+  ).join('');
+}
+
+/**
+ * ns_logout {host}: ask NetSuite to end this profile's session of the account,
+ * the same request the Log Out link makes. Whether the old cookies are really
+ * dead on the server is the bridge's question (it tries a copy); this only
+ * reports whether the request went out and the local cookies are gone. Nothing
+ * in the reply is a cookie value.
+ */
+export async function logoutNs(payload: any): Promise<NsLogoutResult> {
+  const host = accountHost(payload);
+  // The caller checked the session some seconds ago: end it only if it is still that one, or a
+  // login made since (the owner's own) would be logged out instead.
+  if (typeof payload?.fp === 'string') {
+    const live = (await chrome.cookies.getAll({ domain: host })).filter(
+      (c) => ofHost(c, host) && /^JSESSIONID$/i.test(c.name) && c.value,
+    );
+    const fps = await Promise.all(live.map((c) => sessionFp(c.value)));
+    if (!fps.includes(payload.fp)) return { requested: false, cleared: false, changed: true };
+  }
+  // Our own logout is not a session change to publish.
+  probing.set(host, (probing.get(host) ?? 0) + 1);
+  try {
+    let requested = false;
+    try {
+      const response = await fetch(`https://${host}${LOGOUT_URL_PATH}`, probeOptions());
+      requested = response.status > 0 && new URL(response.url).hostname === host;
+      cancelBody(response);
+    } catch {
+      requested = false;
+    }
+    const left = (await chrome.cookies.getAll({ domain: host })).filter((c) => ofHost(c, host));
+    return { requested, cleared: left.every((c) => !/^JSESSIONID$/i.test(c.name)) };
+  } finally {
+    const left = (probing.get(host) ?? 1) - 1;
+    if (left <= 0) probing.delete(host);
+    else probing.set(host, left);
+    quietFor(host, PROBE_QUIET_AFTER_MS);
+  }
 }

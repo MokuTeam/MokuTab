@@ -6,6 +6,8 @@
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import {
   extractProbeIdentity,
+  LOGOUT_URL_PATH,
+  logoutNs,
   forgetOwnCookieActivity,
   nsTabIdentity,
   ownWriteRecent,
@@ -305,8 +307,21 @@ describe('probeNsSession', () => {
         credentials: 'include',
         redirect: 'follow',
         cache: 'no-store',
+        signal: expect.any(AbortSignal),
       });
     }
+  });
+
+  test('every probe and logout request carries a time limit, so a stalled one cannot hold a queue', async () => {
+    const seen: Array<AbortSignal | undefined> = [];
+    (globalThis as any).fetch = vi.fn(async (_url: string, init: RequestInit) => {
+      seen.push(init.signal ?? undefined);
+      return { ok: true, status: 200, url: `https://${HOST}/app/login/login.nl`, body: null };
+    });
+    await probeNsSession({ host: HOST });
+    await logoutNs({ host: HOST });
+    expect(seen.length).toBeGreaterThanOrEqual(2);
+    for (const signal of seen) expect(signal).toBeInstanceOf(AbortSignal);
   });
 
   test('notice on card.nl confirmed on userprefs.nl: takes prefs identity, overrides card identity, falls back to card identity, or returns chooserole without identity', async () => {
@@ -754,5 +769,80 @@ describe('nsTabIdentity', () => {
       query: vi.fn(async () => []),
     };
     expect(await nsTabIdentity({ host: HOST })).toEqual({ identity: null, no_tab: true });
+  });
+});
+
+describe('logoutNs', () => {
+  test('asks the account host to log out and reports no value', async () => {
+    const fetchMock = vi.fn(async () => {
+      jar = jar.filter((c) => c.name !== 'JSESSIONID');
+      return { status: 200, url: `https://${HOST}/app/login/x`, body: null } as any;
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const out = await logoutNs({ host: HOST });
+    expect(out).toEqual({ requested: true, cleared: true });
+    expect(fetchMock.mock.calls[0][0]).toBe(`https://${HOST}${LOGOUT_URL_PATH}`);
+    expect(JSON.stringify(out)).not.toContain('v1');
+    // Its own cookie changes are not taken for a new session.
+    expect(ownWriteRecent(HOST)).toBe(true);
+    vi.unstubAllGlobals();
+  });
+
+  describe('with the fingerprint of the session the caller checked', () => {
+    const fpOf = async (value: string) => {
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+      return Array.from(new Uint8Array(digest).slice(0, 4), (b) =>
+        b.toString(16).padStart(2, '0'),
+      ).join('');
+    };
+
+    test('the same session is logged out', async () => {
+      const fetchMock = vi.fn(async () => {
+        jar = jar.filter((c) => c.name !== 'JSESSIONID');
+        return { status: 200, url: `https://${HOST}/app/login/x`, body: null } as any;
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      expect(await logoutNs({ host: HOST, fp: await fpOf('v1') })).toEqual({
+        requested: true,
+        cleared: true,
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      vi.unstubAllGlobals();
+    });
+
+    test('a newer login of the owner, or no session, is left alone and nothing is sent', async () => {
+      const fetchMock = vi.fn();
+      vi.stubGlobal('fetch', fetchMock);
+      const stale = await fpOf('an-earlier-session');
+      expect(await logoutNs({ host: HOST, fp: stale })).toEqual({
+        requested: false,
+        cleared: false,
+        changed: true,
+      });
+      jar = jar.filter((c) => c.name !== 'JSESSIONID');
+      expect(await logoutNs({ host: HOST, fp: await fpOf('v1') })).toMatchObject({ changed: true });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(jar.length).toBeGreaterThan(0);
+      vi.unstubAllGlobals();
+    });
+  });
+
+  test('says so when the session cookie is still there or the request failed', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new Error('offline');
+      }),
+    );
+    expect(await logoutNs({ host: HOST })).toEqual({ requested: false, cleared: false });
+    vi.unstubAllGlobals();
+  });
+
+  test('refuses anything that is not an account host', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(logoutNs({ host: 'evil.com' })).rejects.toThrow(/not a NetSuite account host/);
+    expect(fetchMock).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
   });
 });
