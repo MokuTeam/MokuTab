@@ -12,9 +12,18 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) co
 
 ### Fixed
 
+- **`chrome_screenshot` with only `out_file` writes the image.** Without `storeBase64:true` the file got the JSON metadata instead of the image, and the image went to Downloads. `out_file` now implies `storeBase64`; with an explicit `storeBase64:false` the image goes to the file only. Update the bridge and the extension together: with an older extension the PNG still lands in Downloads as well.
+
+## bridge 2.15.0 · shared 2.15.0 (2026-12-23)
+
+### Added
+
+- **A shared folder of browser functions.** The bridge also reads `<data dir>/functions-shared` (or `MOKUTAB_SHARED_FN_DIR`), a clone of a team repository that you update with `git pull`. Private functions win, the bridge never pulls, `chrome_fn_save` never writes there, and shared functions that use `vault`, focus, paste or a NetSuite session tool never run. See [docs/TOOLS.md](docs/TOOLS.md).
+
+### Fixed
+
 - **`chrome_fn_run` follow-ups respect the session lock.** A run continued with `run_id` (confirm, resume or cancel) used the profile it started in without checking the lock set by `chrome_switch_profile`, so a preview made in `work` could still be committed after the session was locked to `agent`. The follow-up now fails with `ProfileLocked`, keeps the run, and also rechecks the profile allowlist.
 - **The welcome page opens once per profile.** Chrome reports an extension loaded with `--load-extension` as a new install on every browser start, so each start opened another welcome tab and session restore piled them up. A flag in `chrome.storage.local` now decides. A profile that gets the extension as an update never sees the page; one that loads it from the command line sees it once more after the update, then never again.
-- **`chrome_screenshot` with only `out_file` writes the image.** Without `storeBase64:true` the file got the JSON metadata instead of the image, and the image went to Downloads. `out_file` now implies `storeBase64`; with an explicit `storeBase64:false` the image goes to the file only. Update the bridge and the extension together: with an older extension the PNG still lands in Downloads as well.
 
 ## bridge 2.14.0 · shared 2.14.0 (2026-12-18)
 
