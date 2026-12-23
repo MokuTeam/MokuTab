@@ -5,8 +5,8 @@
  * focusing anything, so agents working in parallel do not fight over the
  * user's active tab. By default every agent tab lives in one shared "agents"
  * window per profile; own_window gives a tab a window of its own, which keeps
- * it the visible tab of that window. Nothing needs that: screenshots and
- * chrome_computer work on a hidden tab where it is.
+ * it the visible tab of that window: chrome_computer mouse and keyboard input
+ * needs that, screenshots do not.
  */
 
 import {

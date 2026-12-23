@@ -62,12 +62,13 @@ if (window.__SCREENSHOT_HELPER_INITIALIZED__) {
   }
 
   /**
-   * Answer after the page had time to react. Chrome runs the timers of a hidden
-   * page once a second, and the extension waits for a hidden page itself, so
-   * that one answers at once.
+   * Answer after the page had time to react, or at once when the extension waits
+   * itself (answerAtOnce): Chrome runs the timers of a hidden page once a second.
+   * The page cannot decide it by document.hidden, because Chrome can report a
+   * window as hidden that the extension captures as a visible one.
    */
-  function answerAfter(ms, answer) {
-    if (document.hidden) answer();
+  function answerAfter(request, ms, answer) {
+    if (request.answerAtOnce) answer();
     else setTimeout(answer, ms);
   }
 
@@ -88,7 +89,7 @@ if (window.__SCREENSHOT_HELPER_INITIALIZED__) {
         hideFixedElements();
       }
       // Give styles a moment to apply
-      answerAfter(50, () => {
+      answerAfter(request, 50, () => {
         sendResponse({ success: true });
       });
       return true; // Async response
@@ -127,7 +128,7 @@ if (window.__SCREENSHOT_HELPER_INITIALIZED__) {
       if (element) {
         element.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' });
         // Increased delay for scrollIntoView
-        answerAfter(200, () => {
+        answerAfter(request, 200, () => {
           const rect = element.getBoundingClientRect();
           sendResponse({
             rect: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
@@ -145,7 +146,7 @@ if (window.__SCREENSHOT_HELPER_INITIALIZED__) {
     else if (request.action === 'scrollPage') {
       window.scrollTo({ left: request.x, top: request.y, behavior: 'instant' });
       // Wait for scroll and potential reflows/lazy-loading
-      answerAfter(request.scrollDelay || 300, () => {
+      answerAfter(request, request.scrollDelay || 300, () => {
         sendResponse({
           success: true,
           newScrollX: window.scrollX,

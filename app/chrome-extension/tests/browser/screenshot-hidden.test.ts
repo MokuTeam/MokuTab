@@ -20,12 +20,17 @@ vi.mock('@/utils/image-utils', () => ({
 }));
 
 import { TOOL_MESSAGE_TYPES } from '@/common/message-types';
-import { openAgentTab } from '@/entrypoints/background/agent-tabs';
+import { __resetAgentWindowForTest, openAgentTab } from '@/entrypoints/background/agent-tabs';
+import {
+  __resetAgentTabRegistryForTest,
+  releaseAgentTabOwnership,
+} from '@/entrypoints/background/agent-tab-registry';
 import {
   clearDialog,
   handleDebuggerEvent,
 } from '@/entrypoints/background/tools/browser/dialog-tracker';
 import { screenshotTool } from '@/entrypoints/background/tools/browser/screenshot';
+import { screenshotContextManager } from '@/utils/screenshot-context';
 
 /** A capture never opens a window and never moves a tab: the agents window stays minimized. */
 
@@ -36,6 +41,8 @@ const never = () => new Promise<never>(() => undefined);
 /** Answers of the page to Page.captureScreenshot, one per try; the last one repeats. */
 let shots: Array<() => unknown>;
 let taken: number;
+/** The document in the tab; a navigation gives another one. */
+let doc: string;
 let asked: string[];
 
 const capture = (extra: Record<string, unknown> = {}) =>
@@ -53,6 +60,8 @@ const imageOf = (result: any) => result.content.find((block: any) => block.type 
 beforeEach(async () => {
   stitched.parts = [];
   taken = 0;
+  doc = 'DOC-1';
+  chromeAny.webNavigation.getFrame = vi.fn(async () => ({ documentId: doc }));
   asked = [];
   shots = [() => ({ data: 'UE5H' })];
   chromeAny.debugger.getTargets = vi.fn().mockResolvedValue([]);
@@ -123,6 +132,8 @@ afterEach(() => {
   expect(chromeAny.tabs.captureVisibleTab).not.toHaveBeenCalled();
   vi.useRealTimers();
   clearDialog(TAB);
+  __resetAgentWindowForTest();
+  __resetAgentTabRegistryForTest();
 });
 
 describe('chrome_screenshot of a hidden tab', () => {
@@ -151,6 +162,87 @@ describe('chrome_screenshot of a hidden tab', () => {
     await vi.advanceTimersByTimeAsync(20_000);
 
     expect(imageOf(await pending).data).toBe('TEFURQ==');
+  });
+
+  it('reports the page it captured when that navigated from the first try', async () => {
+    vi.useFakeTimers();
+    let url = 'https://example.com/login';
+    const get = chromeAny.tabs.get;
+    chromeAny.tabs.get = vi.fn(async (id: number) => ({ ...(await get(id)), url }));
+    shots = [
+      () => {
+        url = 'https://app.example.org/home';
+        return never();
+      },
+      () => ({ data: 'TkVX' }),
+    ];
+
+    const pending = capture();
+    await vi.advanceTimersByTimeAsync(6_000);
+
+    expect(textOf(await pending)).toContain('"url":"https://app.example.org/home"');
+    // What chrome_computer checks its coordinates against.
+    expect(screenshotContextManager.getContext(TAB)).toMatchObject({ hostname: 'app.example.org' });
+  });
+
+  it.each([
+    ['full page', { fullPage: true }, 6],
+    ['element', { selector: '#save' }, 3],
+  ])('gives no %s picture made of two documents', async (_name, extra, lastPicture) => {
+    vi.useFakeTimers();
+    const picture = () => ({ data: 'T0xE' });
+    shots = [
+      ...Array.from({ length: lastPicture - 1 }, () => picture),
+      () => {
+        doc = 'DOC-2';
+        return never();
+      },
+      () => ({ data: 'TkVX' }),
+    ];
+
+    const pending = capture(extra);
+    await vi.advanceTimersByTimeAsync(30_000);
+    const result = await pending;
+
+    expect(taken).toBe(lastPicture);
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toMatch(/replaced by another one during the capture/);
+  });
+
+  it('stops a capture that would outlast the call, and leaves the page in order', async () => {
+    vi.useFakeTimers();
+    const answer = chromeAny.tabs.sendMessage;
+    chromeAny.tabs.sendMessage = vi.fn(async (tabId: number, message: any) => {
+      const reply = await answer(tabId, message);
+      return 'totalHeight' in reply ? { ...reply, totalHeight: 12_000 } : reply;
+    });
+    shots = [() => new Promise((resolve) => setTimeout(() => resolve({ data: 'UE5H' }), 4_000))];
+
+    let result: any;
+    void capture({ fullPage: true }).then((value) => (result = value));
+    await vi.advanceTimersByTimeAsync(106_000);
+
+    expect(textOf(result)).toMatch(/took more than 100 s and was stopped/);
+    expect(asked.at(-1)).toBe(TOOL_MESSAGE_TYPES.SCREENSHOT_RESET_PAGE_AFTER_CAPTURE);
+    const before = taken;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(taken).toBe(before);
+  });
+
+  it('ends the call when the page stops answering in the middle of a capture', async () => {
+    vi.useFakeTimers();
+    const answer = chromeAny.tabs.sendMessage;
+    chromeAny.tabs.sendMessage = vi.fn((tabId: number, message: any) =>
+      asked.includes(TOOL_MESSAGE_TYPES.SCREENSHOT_GET_PAGE_DETAILS)
+        ? never()
+        : answer(tabId, message),
+    );
+
+    let result: any;
+    void capture({ fullPage: true }).then((value) => (result = value));
+    await vi.advanceTimersByTimeAsync(106_000);
+
+    expect(textOf(result)).toMatch(/took more than 100 s and was stopped/);
   });
 
   it('gives an error, within the time the bridge has, when the page never answers', async () => {
@@ -197,6 +289,8 @@ describe('chrome_screenshot of a hidden tab', () => {
     const pending = capture();
     await vi.advanceTimersByTimeAsync(100);
     expect(textOf(await pending)).toMatch(/JS alert dialog is open/);
+    // Answered soon: still no more tries.
+    handleDebuggerEvent({ tabId: TAB }, 'Page.javascriptDialogClosed', {});
     await vi.advanceTimersByTimeAsync(65_000);
     expect(taken).toBe(1);
   });
@@ -238,13 +332,17 @@ describe('chrome_screenshot of a hidden tab', () => {
     expect(chromeAny.tabs.reload).toHaveBeenCalledWith(TAB);
   });
 
-  it('wakes a frozen page in place before the capture', async () => {
+  it.each([
+    ["an agent's", 'and leaves it awake', () => undefined, false],
+    ["a person's", 'and lets it sleep on', () => releaseAgentTabOwnership(TAB), true],
+  ])('wakes %s frozen page for the capture, %s', async (_whose, _then, give, frozenAfter) => {
+    give();
     let frozen = true;
     const get = chromeAny.tabs.get;
     chromeAny.tabs.get = vi.fn(async (id: number) => ({ ...(await get(id)), frozen }));
     const send = chromeAny.debugger.sendCommand;
     chromeAny.debugger.sendCommand = vi.fn(async (target: any, method: string, params: any) => {
-      if (method === 'Page.setWebLifecycleState') frozen = params.state !== 'active';
+      if (method === 'Page.setWebLifecycleState') frozen = params.state === 'frozen';
       return send(target, method);
     });
     // A frozen page runs no script: its helper would never answer.
@@ -252,6 +350,7 @@ describe('chrome_screenshot of a hidden tab', () => {
     chromeAny.tabs.sendMessage = vi.fn((...args: any[]) => (frozen ? never() : answer(...args)));
 
     expect((await capture({ fullPage: true })).isError).toBe(false);
+    expect(frozen).toBe(frozenAfter);
   });
 
   it('captures an element in place, where it is after the page drew a frame', async () => {
