@@ -125,7 +125,7 @@ Reads retry once automatically and report `retried: true`. If a call still times
 
 ## Opening a tab returns TabLimit or LowMemory
 
-`MOKUTAB_MAX_AGENT_TABS` caps agent tabs across sessions and profiles. `MOKUTAB_MIN_FREE_MEMORY_MB` sets a memory floor on Linux and Windows. Both settings belong in the bridge process environment. Check `chrome_bridge_info` for the settings and current count. Release an agent tab with `chrome_release_tab`, reuse a lease, run checks one after another, or retry later when headroom recovers.
+`MOKUTAB_MAX_AGENT_TABS` caps agent tabs across sessions and profiles. `MOKUTAB_MIN_FREE_MEMORY_MB` sets a memory floor on Linux and Windows. Both settings belong in the bridge process environment. Check `chrome_bridge_info` for the settings and current count. Release an agent tab with `chrome_release_tab`, reuse a lease, run checks one after another, or retry later when headroom recovers. With an older extension, a navigation call that might open a tab can receive `TabLimit` even if Chrome already has a matching tab. Update the extension to enable reuse in that situation.
 
 ## Workato module
 
