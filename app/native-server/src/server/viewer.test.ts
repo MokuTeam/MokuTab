@@ -25,7 +25,7 @@ import {
 } from './viewer';
 import { sanitizeAgentId } from '../mcp/agent-identity';
 import { resetBridgeTabHygiene, sweepBridgeTabs } from '../mcp/tab-hygiene';
-import { bridgeLeases, bridgeTrackedTabs } from '../mcp/tab-leases';
+import { bridgeLeases, bridgeTrackedTabs, newLeaseId } from '../mcp/tab-leases';
 import { watchManager } from '../mcp/watch-instance';
 import * as updateChecker from '../update-checker';
 import { EXTENSION_IDS } from '../scripts/constant';
@@ -302,6 +302,97 @@ describe('Viewer API phase 1', () => {
       if (prev === undefined) delete process.env.MOKUTAB_DATA_DIR;
       else process.env.MOKUTAB_DATA_DIR = prev;
     }
+  });
+
+  describe('POST /view/lease-target', () => {
+    const post = () => supertest(srv.getInstance().server).post('/view/lease-target');
+    const auth = () => post().set('Authorization', `Bearer ${activeToken}`);
+    const lease = newLeaseId();
+    const origin = 'https://1234567-sb1.app.netsuite.com';
+    const data = { tabId: 123, exists: true, origin };
+    const request = () => auth().send({ lease }).expect('Cache-Control', 'no-store').expect(200);
+    beforeEach(() => {
+      bridgeLeases.add({
+        lease,
+        profile: 'work',
+        tabId: 123,
+        windowId: 45,
+        owner: 'first',
+        created_at: 4,
+        last_used: 5,
+      });
+    });
+
+    test('requires a bearer, refuses browser origins and malformed or missing leases', async () => {
+      await post().send({ lease }).expect(401);
+      await auth().set('Origin', 'http://127.0.0.1:5173').send({ lease }).expect(403);
+      await auth()
+        .send({ lease: [lease] })
+        .expect(400);
+      await auth().send({}).expect(400);
+      const unknown = await auth().send({ lease: newLeaseId() }).expect(200);
+      expect(unknown.body.target).toBeNull();
+    });
+
+    test('reads the exact lease fresh without disclosing the lease, page details or refreshing its lifetime', async () => {
+      const serial = jest.spyOn(profileRegistry, 'getConnectionSerial').mockReturnValue(7);
+      const send = jest.spyOn(profileRegistry, 'sendRequest');
+      try {
+        for (const current of [origin, 'https://1234567.app.netsuite.com']) {
+          send.mockResolvedValueOnce({
+            status: 'success',
+            data: { ...data, origin: current, title: 'private' },
+          });
+          const res = await request();
+          expect(res.body).toEqual({
+            version: 1,
+            target: { profile: 'work', tab_id: 123, origin: current },
+          });
+          expect(send).toHaveBeenLastCalledWith(
+            'work',
+            { tabId: 123, origin_only: true },
+            NativeMessageType.AGENT_TAB_INFO,
+            3000,
+          );
+        }
+        expect(send).toHaveBeenCalledTimes(2);
+        expect(bridgeLeases.get(lease)?.last_used).toBe(5);
+      } finally {
+        send.mockRestore();
+        serial.mockRestore();
+      }
+    });
+
+    test('returns no target on timeout, old extension, malformed reply, reconnect or release', async () => {
+      const serial = jest.spyOn(profileRegistry, 'getConnectionSerial').mockReturnValue(7);
+      const send = jest.spyOn(profileRegistry, 'sendRequest');
+      try {
+        send.mockRejectedValueOnce(new Error('timeout'));
+        expect((await request()).body.target).toBeNull();
+        for (const reply of [
+          { ...data, exists: false },
+          { ...data, tabId: 456 },
+          { tabId: 123, exists: true, url: origin },
+          { ...data, origin: origin + '/private' },
+          { ...data, origin: 'invalid' },
+          { ...data, origin: 'file:///path' },
+        ]) {
+          send.mockResolvedValueOnce({ status: 'success', data: reply });
+          expect((await request()).body.target).toBeNull();
+        }
+        serial.mockReturnValueOnce(6);
+        send.mockResolvedValueOnce({ status: 'success', data });
+        expect((await request()).body.target).toBeNull();
+        send.mockImplementationOnce(async () => {
+          bridgeLeases.delete(lease);
+          return { status: 'success', data };
+        });
+        expect((await request()).body.target).toBeNull();
+      } finally {
+        send.mockRestore();
+        serial.mockRestore();
+      }
+    });
   });
 
   test('GET /view/tabs returns 401 with identical body for missing, malformed, or wrong token', async () => {

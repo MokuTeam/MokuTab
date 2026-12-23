@@ -209,6 +209,46 @@ export function parseViewTabsFilter(
   return { ok: true, pane: pane.value, session: session.value };
 }
 
+/** Read the exact tab once. Never route a tool, renew the lease or consult the viewer cache. */
+export async function previewLeaseTarget(id: string) {
+  const lease = bridgeLeases.get(id);
+  if (!lease || lease.session_closed || lease.grace_until !== undefined) return null;
+  const { profile, tabId, owner, created_at } = lease;
+  const serial = profileRegistry.getConnectionSerial(profile);
+  if (serial === null) return null;
+  try {
+    const reply = await profileRegistry.sendRequest(
+      profile,
+      { tabId, origin_only: true },
+      NativeMessageType.AGENT_TAB_INFO,
+      PROFILE_TABS_TIMEOUT_MS,
+    );
+    const data = reply?.data;
+    if (
+      bridgeLeases.get(id) !== lease ||
+      lease.session_closed ||
+      lease.grace_until !== undefined ||
+      lease.owner !== owner ||
+      lease.created_at !== created_at ||
+      lease.profile !== profile ||
+      lease.tabId !== tabId ||
+      profileRegistry.getConnectionSerial(profile) !== serial ||
+      reply?.status !== 'success' ||
+      data?.exists !== true ||
+      data.tabId !== tabId ||
+      typeof data.origin !== 'string'
+    )
+      return null;
+    // Older extensions return a URL without confirming there is no pending navigation.
+    const url = new URL(data.origin);
+    if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.origin !== data.origin)
+      return null;
+    return { profile, tab_id: tabId, origin: url.origin };
+  } catch {
+    return null;
+  }
+}
+
 interface LiveTabInfo {
   windowId: number | null;
   url: string | null;
