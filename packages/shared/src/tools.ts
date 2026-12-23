@@ -486,7 +486,7 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
         out_file: {
           type: 'string',
           description:
-            'Absolute path to write the captured image to (its directory must exist). The response keeps the image block unless no_inline is set.',
+            'Absolute path to write the captured image to, as a JPEG (its directory must exist). The response keeps the image block unless no_inline is true or storeBase64 is false.',
         },
         no_inline: {
           type: 'boolean',

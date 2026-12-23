@@ -447,6 +447,23 @@ describe('applyAutoFile image results', () => {
     expect(parseSummary(result).image_returned).toBe(false);
   });
 
+  test('keeps the image out of the reply for storeBase64:false', () => {
+    const outFile = path.join(tmpDir, 'file-only.jpg');
+    const { args, plan } = prepareAutoFileCall('chrome_screenshot', {
+      out_file: outFile,
+      storeBase64: false,
+    });
+    expect(args).toEqual({ storeBase64: true });
+    expect(plan?.noInline).toBe(true);
+    expect(
+      prepareAutoFileCall('chrome_screenshot', {
+        out_file: outFile,
+        storeBase64: false,
+        no_inline: false,
+      }).plan?.noInline,
+    ).toBe(false);
+  });
+
   test('does not spill a screenshot without being asked', () => {
     const { plan } = prepareAutoFileCall('chrome_screenshot', { auto_file_threshold_chars: 4 });
     const original = {

@@ -57,6 +57,14 @@ describe('chrome_screenshot and the Downloads folder', () => {
     expect(meta).toMatchObject({ fileSaved: true, fullPath: '/home/me/Downloads/s.png' });
   });
 
+  it('saves the PNG when storeBase64 is not a real true, which returns no image', async () => {
+    for (const storeBase64 of ['true', 1]) {
+      const { image, meta } = await capture({ storeBase64 });
+      expect(image).toBe(false);
+      expect(meta.fileSaved).toBe(true);
+    }
+  });
+
   it('does what savePng says when it is given', async () => {
     expect((await capture({ storeBase64: true, savePng: true })).meta.fileSaved).toBe(true);
     chromeAny.downloads.download.mockClear();

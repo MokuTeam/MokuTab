@@ -221,7 +221,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
     const { name = 'screenshot', selector, storeBase64 = false, fullPage = false } = args;
     // A PNG in Downloads shows Chrome's download notice to the person, so
     // without being asked for it is written only when nothing else carries the image.
-    const savePng = args.savePng ?? !storeBase64;
+    const savePng = args.savePng ?? storeBase64 !== true;
 
     console.log(`Starting screenshot with options:`, args);
 
