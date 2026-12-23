@@ -28,7 +28,7 @@ mokutab-bridge insights            # repeated sequences, stuck points, retry loo
 mokutab-bridge watch-wait --id <id> --cursor <n>   # wait for chrome_watch_* events (agents run it)
 ```
 
-`mokutab-bridge insights` reads the action log (`MOKUTAB_ACTION_LOG_DIR`) and the saved function registry (`MOKUTAB_FN_DIR`) to add coverage hints unless `--no-registry` is passed.
+`mokutab-bridge insights` reads the action log (`MOKUTAB_ACTION_LOG_DIR`) and the saved function registry (`MOKUTAB_FN_DIR`, plus the shared folder `MOKUTAB_SHARED_FN_DIR`) to add coverage hints unless `--no-registry` is passed.
 
 The 1.x command names stay as aliases of `mokutab-bridge` and `mokutab-stdio` until 3.0.
 
@@ -47,7 +47,7 @@ The 1.x command names stay as aliases of `mokutab-bridge` and `mokutab-stdio` un
 
 | What         | Where                                                                                                                                                                                                                                    | Override                                                                     |
 | ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| Data dir     | `~/.mokutab`: `functions/` (the browser function registry, a git repository), `config.json` (the module switches, `"action_log"`, NetSuite config, and `"workato_switch_deny"`) and `ns-expected-users.json` (remembered NetSuite users) | `MOKUTAB_DATA_DIR`, `MOKUTAB_FN_DIR`                                         |
+| Data dir     | `~/.mokutab`: `functions/` (the browser function registry, a git repository), `config.json` (the module switches, `"action_log"`, NetSuite config, and `"workato_switch_deny"`) and `ns-expected-users.json` (remembered NetSuite users) | `MOKUTAB_DATA_DIR`, `MOKUTAB_FN_DIR`, `MOKUTAB_SHARED_FN_DIR`                |
 | State dir    | `%LOCALAPPDATA%\mcp-chrome-bridge` (Windows), `~/Library/Logs/mcp-chrome-bridge` (macOS), `$XDG_STATE_HOME/mcp-chrome-bridge` or `~/.local/state/mcp-chrome-bridge` (Linux); keeps its 1.x name                                          | `MOKUTAB_UPDATE_STATE_DIR`, `MOKUTAB_FN_STATE_DIR`, `MOKUTAB_OPERATIONS_DIR` |
 | Action log   | `<state dir>/action-log/YYYY-MM-DD.jsonl` (redacted UTC day files)                                                                                                                                                                       | `MOKUTAB_ACTION_LOG_DIR`                                                     |
 | Wrapper logs | `%LOCALAPPDATA%\mokutab-bridge\logs` (Windows), `~/Library/Logs/mokutab-bridge` (macOS), `$XDG_STATE_HOME/mokutab-bridge/logs` or `~/.local/state/mokutab-bridge/logs` (Linux)                                                           | none                                                                         |
