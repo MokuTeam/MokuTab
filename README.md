@@ -256,6 +256,8 @@ MokuTab acts with your browser identity, so the guardrails matter. In short:
 
 Full details, threat model, and reporting instructions: [SECURITY.md](SECURITY.md).
 
+For shared machines, set `MOKUTAB_MAX_AGENT_TABS` to cap agent tabs across sessions and profiles, or `MOKUTAB_MIN_FREE_MEMORY_MB` to require memory headroom before opening tabs. Both are off by default. The memory check applies on Linux and Windows. See the [bridge settings](app/native-server/README.md).
+
 ## Companion skill
 
 `skills/workato-recipes/` is a Claude Code skill documenting Workato's recipe code-tree JSON (triggers, `foreach`/`if`/`repeat`/`try-catch`, Variables by Workato, app actions), the complete Ruby-allowlist formula language and the Workflow App page format. It pairs with the Workato module: the tools mutate the tree, the skill explains what's valid inside it.

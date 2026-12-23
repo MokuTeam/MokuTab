@@ -13,6 +13,7 @@
  * trip, so it still answers when the extension is disconnected.
  */
 
+import type { tabAdmissionInfo } from './tab-admission';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -127,6 +128,7 @@ export interface BridgeInfoContext {
   default_profile?: string | null;
   /** MOKUTAB_AGENT_PROFILES, when set. */
   agent_profiles?: string[] | null;
+  tab_admission?: ReturnType<typeof tabAdmissionInfo>;
 }
 
 export interface BridgeInfo {
@@ -139,6 +141,7 @@ export interface BridgeInfo {
   default_profile: string | null;
   /** Present only while the agent profile allowlist is on. */
   agent_profiles?: string[];
+  tab_admission?: ReturnType<typeof tabAdmissionInfo>;
   node_version: string;
   platform: string;
   versions_read: { bridge: string | null; shared: string | null };
@@ -182,6 +185,7 @@ export function buildBridgeInfo(
     session_context: context.session_context ?? null,
     default_profile: context.default_profile ?? null,
     ...(context.agent_profiles ? { agent_profiles: context.agent_profiles } : {}),
+    ...(context.tab_admission ? { tab_admission: context.tab_admission } : {}),
     node_version: options.nodeVersion ?? process.version,
     platform: options.platform ?? `${process.platform}-${process.arch}`,
     versions_read: { bridge: bridge.source, shared: shared.source },

@@ -6,6 +6,10 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) co
 
 ## Unreleased
 
+### Added
+
+- **Optional limits on the tabs agents open.** `MOKUTAB_MAX_AGENT_TABS` caps the tabs agents have open at once, across all MCP sessions and Chrome profiles, and `MOKUTAB_MIN_FREE_MEMORY_MB` refuses a new tab while free memory is below a floor (Linux, including cgroup v2 limits, and Windows; not applied on macOS). Both are off by default. A refused call fails with `TabLimit` or `LowMemory` and opens nothing; no tab is ever closed to make room, and a tab a person closed stops counting. `chrome_bridge_info` shows the settings and the current count. `chrome_network_capture` can reuse an existing tab at the limit. Navigating a counted tab uses its existing slot, including with an older extension. A disconnected profile stops counting after two minutes and counts again when it reconnects. See [docs/TOOLS.md](docs/TOOLS.md).
+
 ### Changed
 
 - **Agent screenshots no longer fill the Downloads folder.** `chrome_screenshot` saved a PNG through Chrome's downloads by default even when the image already came back in the reply, so Chrome showed the person a download notice for every agent screenshot. `savePng` now defaults to true only when neither `storeBase64` nor `out_file` is set; an explicit `savePng` is followed as before. A caller that used `storeBase64:true` and also read the PNG from `fullPath` has to pass `savePng:true` now.
