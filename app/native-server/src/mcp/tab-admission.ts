@@ -170,7 +170,7 @@ function count(): number {
 export function holdRetiringTab(tab: { profile: string; tabId: number }): () => void {
   if (missingLeases.has(tab)) return () => undefined;
   const { profile, tabId } = tab;
-  const ids = retiringTabs.get(profile) ?? new Map<number, number>();
+  const ids = retiringTabs.get(profile) ?? new Map<number, { pending: number }>();
   const entry = ids.get(tabId) ?? { pending: 0 };
   entry.pending++;
   ids.set(tabId, entry);
