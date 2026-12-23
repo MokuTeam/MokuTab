@@ -11,9 +11,8 @@ import {
 } from '../../../../utils/image-utils';
 import { screenshotContextManager } from '@/utils/screenshot-context';
 import { promoteToOwnWindow } from '../../agent-tabs';
-import { heldByPersonToolResult, isHeldTab } from '../../held-tabs';
-import { isAgentOwnedTab } from '../../agent-tab-registry';
-import { ensureDialogWatch, pingTab } from './dialog-tracker';
+import { heldByPersonToolResult, isHeldTab, takenByPersonToolResult } from '../../held-tabs';
+import { ensureDialogWatch, isAgentTab, isTakenByPerson, pingTab } from './dialog-tracker';
 import { DialogOpenError, openDialog, runUnlessDialog, stopOnDialog } from './settle';
 
 // Screenshot-specific constants
@@ -210,12 +209,26 @@ const MOVE_PING_TIMEOUT_MS = 15_000;
 /**
  * A capture in a window of its own needs a page that runs scripts. A slow page
  * is waited for. One that waits for a JS dialog never answers, and the move
- * would only put that dialog in front of the person: it throws at once.
+ * would only put that dialog in front of the person: it throws at once. A page
+ * that Chrome froze or discarded cannot answer either, but the move wakes it.
  */
 async function assertMayMove(tabId: number): Promise<void> {
-  const ping = await runUnlessDialog(tabId, () => pingTab(tabId, MOVE_PING_TIMEOUT_MS));
-  // The wait is long enough for a person to have taken the tab.
+  const { discarded, frozen } = await chrome.tabs.get(tabId);
+  const ping =
+    discarded || frozen
+      ? 'asleep'
+      : await runUnlessDialog(tabId, () => pingTab(tabId, MOVE_PING_TIMEOUT_MS));
+  // The wait is long enough for a person to have taken the tab, or for its lease to end.
   if (isHeldTab(tabId)) throw new CaptureRefused(heldByPersonToolResult());
+  if (await isTakenByPerson(tabId)) throw new CaptureRefused(takenByPersonToolResult());
+  if (!(await isAgentTab(tabId))) {
+    throw new CaptureRefused(
+      createErrorResponse(
+        `Tab ${tabId} is not an agent's tab any more (its lease ended), so it was not moved to a ` +
+          'window of its own for the capture. Lease a tab with chrome_lease_tab.',
+      ),
+    );
+  }
   if (ping !== 'blocked') return;
   throw new CaptureRefused(
     createErrorResponse(
@@ -408,7 +421,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
       if (!finalImageDataUrl) {
         // Only an agent's tab: attaching the debugger here would show Chrome's
         // debugging bar in a person's visible tab.
-        if (await isAgentOwnedTab(tab.id!)) await ensureDialogWatch(tab.id!);
+        if (await isAgentTab(tab.id!)) await ensureDialogWatch(tab.id!);
         // Always inject helper when we need pageDetails
         await stopOnDialog(tab.id!, () =>
           this.injectContentScript(tab.id!, ['inject-scripts/screenshot-helper.js']),

@@ -27,7 +27,7 @@ import { TOOL_NAMES } from '@mokuhub/mokutab-shared';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
 import { resolveElement } from './snapshot/element-actions';
 import { sendCommand as snapshotSendCommand } from './snapshot/debugger-session';
-import { watchDuringCall } from './dialog-tracker';
+import { isAgentTab, watchDuringCall } from './dialog-tracker';
 import { DialogOpenError, openDialog, runUnlessDialog, withDialogWatch } from './settle';
 import {
   DEFAULT_MAX_OUTPUT_BYTES,
@@ -246,13 +246,23 @@ function foreignExtensionFailure(url?: string): ExecutionFailure {
 }
 
 /** The answer for code that a JS dialog kept from running, or stopped halfway. */
-function dialogOpenFailure({ dialog, openedByAction }: DialogOpenError): ExecutionFailure {
+async function dialogOpenFailure({
+  tabId,
+  dialog,
+  openedByAction,
+}: DialogOpenError): Promise<ExecutionFailure> {
   const { type, message } = dialog;
+  // On a person's tab nothing watches between the polls of a job: a dialog that
+  // opens there cannot be answered by the agent.
+  const keepValue = (await isAgentTab(tabId))
+    ? ' To keep the return value of code that opens a dialog, start it with async_job:true.'
+    : '';
   const next = openedByAction
     ? 'It opened while the code was running. The code was NOT cancelled: it goes on once the ' +
       'dialog is answered, but its return value is lost. Answer the dialog with ' +
       'chrome_handle_dialog (accept or dismiss) and check the resulting state; do not run the ' +
-      'code again. To keep the return value of code that opens a dialog, start it with async_job:true.'
+      'code again.' +
+      keepValue
     : 'Nothing was run. Answer it with chrome_handle_dialog (accept or dismiss) first.';
   return {
     ok: false,
@@ -1149,7 +1159,7 @@ class JavaScriptTool extends BaseBrowserToolExecutor {
       );
     } catch (error) {
       if (error instanceof DialogOpenError) {
-        return this.buildErrorResponse(error.tabId, dialogOpenFailure(error), startTime);
+        return this.buildErrorResponse(error.tabId, await dialogOpenFailure(error), startTime);
       }
       console.error('JavaScriptTool.execute error:', error);
       return createErrorResponse(
