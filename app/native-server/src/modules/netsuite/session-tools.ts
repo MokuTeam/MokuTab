@@ -820,7 +820,7 @@ export class NsSessionTools {
     secrets: string[],
     pickAmbiguous = true,
   ): Promise<Json> {
-    const borrowed = await this.isBorrowed(account, profile);
+    const borrowed = this.deps.borrowed && (await this.isBorrowed(account, profile));
     if (borrowed === 'unknown')
       return {
         state: 'unknown',
@@ -971,7 +971,7 @@ export class NsSessionTools {
   }
 
   async publish(account: NsAccount, args: Json, profile: string, secrets: string[]): Promise<Json> {
-    const borrowed = await this.isBorrowed(account, profile);
+    const borrowed = this.deps.borrowed && (await this.isBorrowed(account, profile));
     if (borrowed === 'unknown')
       return {
         state: 'unknown',

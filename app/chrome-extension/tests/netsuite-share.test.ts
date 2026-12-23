@@ -5,6 +5,7 @@
  */
 
 import { beforeEach, describe, expect, test, vi } from 'vitest';
+import { startRotationWatch } from '@/entrypoints/background/modules/netsuite/rotation';
 import {
   createShareKey,
   eraseHostCookies,
@@ -944,6 +945,53 @@ describe('erasing', () => {
       expect(jar).toEqual([]);
     },
   );
+
+  test.each([
+    ['/app/center/card.nl', true],
+    ['/app/login/login.nl', false],
+    ['/app/center/card.nl?sso=1', false],
+  ] as const)('browser renewal on %s', async (path, tracked) => {
+    await importShared(await payload());
+    fetchState = 'alive';
+    const listeners = new Map<string, (event: any) => void>();
+    const event = (name: string) => ({
+      addListener: (fn: (value: any) => void) => listeners.set(name, fn),
+    });
+    Object.assign(chrome, {
+      tabs: { get: async () => ({ incognito: false }) },
+      webRequest: {
+        onBeforeRequest: event('start'),
+        onHeadersReceived: event('headers'),
+        onErrorOccurred: event('error'),
+      },
+    });
+    startRotationWatch();
+    const meta = {
+      requestId: 'req',
+      method: 'GET',
+      tabId: 2,
+      initiator: `https://${HOST}`,
+      url: `https://${HOST}${path}`,
+    };
+    vi.mocked(chrome.cookies.getAll).mockClear();
+    listeners.get('start')!(meta);
+    // Let the pre-request marker read finish before the simulated response.
+    if (tracked) await vi.waitFor(() => expect(chrome.cookies.getAll).toHaveBeenCalledTimes(1));
+    const next = crypto.randomUUID();
+    jar = [cookie('JSESSIONID', next)];
+    listeners.get('headers')!({
+      ...meta,
+      statusCode: 200,
+      responseHeaders: [{ name: 'Set-Cookie', value: `JSESSIONID=${next}; Secure; HttpOnly` }],
+    });
+    if (tracked) {
+      const expected = await sessionFp(next);
+      await vi.waitFor(() => expect(store[SHARE_MARKER_KEY][HOST].fp).toBe(expected));
+    }
+    expect(JSON.stringify(store).includes(next)).toBe(false);
+    expect((await eraseShared({ host: HOST })).erased).toBe(tracked ? 'yes' : 'unknown');
+    expect(jar.length).toBe(tracked ? 0 : 1);
+  });
 
   test('a login during rotation invalidates the response', async () => {
     await importShared(await payload());
