@@ -23,6 +23,7 @@
  * Format reference: skills/workato-recipes/workflow-apps.md.
  */
 
+import { hasTabAdmission, recordTabCreation } from '../../../../tools/tab-admission';
 import { TOOL_NAMES } from '@mokuhub/mokutab-shared';
 import { createErrorResponse, type ToolResult } from '@/common/tool-handler';
 import { BaseBrowserToolExecutor } from '@/entrypoints/background/tools/base-browser';
@@ -395,6 +396,7 @@ async function waitForTabLoad(tabId: number, timeoutMs: number): Promise<void> {
 async function runRenderCheck(
   tab: WorkatoTabInfo,
   pageId: number,
+  callArgs: object,
 ): Promise<{ result: RenderCheckResult; note?: string }> {
   let probeTabId: number | undefined;
   try {
@@ -431,7 +433,11 @@ async function runRenderCheck(
       try {
         await chrome.tabs.remove(probeTabId);
       } catch {
-        /* the tab may already be gone */
+        // Chrome may have already closed the probe. Track it only if it remains.
+        if (hasTabAdmission(callArgs)) {
+          const existing = await chrome.tabs.get(probeTabId).catch(() => undefined);
+          if (existing) recordTabCreation(callArgs, probeTabId);
+        }
       }
     }
   }
@@ -447,6 +453,7 @@ interface SaveOutcome {
  */
 async function saveContent(
   tab: WorkatoTabInfo,
+  callArgs: object,
   args: {
     pageId: number;
     content: unknown;
@@ -554,7 +561,7 @@ async function saveContent(
   if (args.skipRenderCheck) {
     payload.render_check = 'skipped';
   } else {
-    const check = await runRenderCheck(tab, pageId);
+    const check = await runRenderCheck(tab, pageId, callArgs);
     payload.render_check = check.result.status;
     payload.render_widget_count = check.result.widget_count;
     if (check.result.status === 'failed') {
@@ -667,7 +674,7 @@ class WorkatoLcapPageSaveTool extends BaseBrowserToolExecutor {
       await assertExpectedContext(args, tab.tabId);
       const stored = await readPage(tab.tabId, args.page_id, timeoutMs);
 
-      const outcome = await saveContent(tab, {
+      const outcome = await saveContent(tab, args, {
         pageId: args.page_id,
         content: args.content,
         stored,
@@ -723,7 +730,7 @@ class WorkatoLcapPageValidateTool extends BaseBrowserToolExecutor {
         issues.push(...checkAgainstPrevious(stored.content, target));
       }
       const broken = findBrokenDatapills(target);
-      const render = await runRenderCheck(tab, pageId);
+      const render = await runRenderCheck(tab, pageId, args);
       const builderTabs = await findBuilderTabs(pageId);
 
       return ok({
@@ -849,7 +856,7 @@ class WorkatoLcapWidgetPatchTool extends BaseBrowserToolExecutor {
         target[key] = value;
       }
 
-      const outcome = await saveContent(tab, {
+      const outcome = await saveContent(tab, args, {
         pageId: args.page_id,
         content: next,
         stored,

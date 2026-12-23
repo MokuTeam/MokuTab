@@ -88,6 +88,8 @@ export interface TabLease {
    * on expiry and release keeps it unless keep_tab:false is explicit.
    */
   adopted?: boolean;
+  /** An adopted tab that was already tracked as agent-opened. */
+  adoptedTracked?: boolean;
   /** Timestamp when the owning session's close grace expires, if closed. */
   grace_until?: number;
   pane?: string | null;
@@ -200,6 +202,14 @@ export class LeaseTable {
 
   get size(): number {
     return this.leases.size;
+  }
+
+  get agentCount(): number {
+    let count = 0;
+    for (const lease of this.leases.values()) {
+      if (!lease.adopted || lease.adoptedTracked) count++;
+    }
+    return count;
   }
 
   /** How many leases `owner` holds: what switches that session to strict targeting. */
@@ -628,17 +638,15 @@ export function takeOpenedTabIds(result: CallToolResult | undefined): {
   cleaned: CallToolResult | undefined;
 } {
   if (!result || typeof result !== 'object') return { tabIds: [], cleaned: result };
-  const raw = result as CallToolResult & { opened_tab_ids?: unknown };
-  const hasField = Object.prototype.hasOwnProperty.call(raw, 'opened_tab_ids');
+  const raw = result as CallToolResult & { opened_tab_ids?: unknown; admitted_tab_ids?: unknown };
+  const { opened_tab_ids, admitted_tab_ids, ...rest } = raw;
   const ids = new Set<number>();
-  if (!raw.isError && Array.isArray(raw.opened_tab_ids)) {
-    for (const id of raw.opened_tab_ids) {
-      if (isTabId(id)) ids.add(id);
-    }
+  for (const field of [raw.isError ? undefined : opened_tab_ids, admitted_tab_ids]) {
+    if (!Array.isArray(field)) continue;
+    for (const id of field) if (isTabId(id)) ids.add(id);
   }
-  if (!hasField) return { tabIds: [...ids], cleaned: result };
-  const { opened_tab_ids: _stripped, ...rest } = raw;
-  return { tabIds: [...ids], cleaned: rest };
+  const hasField = 'opened_tab_ids' in raw || 'admitted_tab_ids' in raw;
+  return { tabIds: [...ids], cleaned: hasField ? rest : result };
 }
 
 /**

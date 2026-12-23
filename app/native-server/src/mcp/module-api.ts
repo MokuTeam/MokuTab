@@ -140,6 +140,8 @@ export interface BridgeModule {
   autoFile?: AutoFileRules;
   /** File params in, file writes out. Also applied to nested orchestrator calls. */
   prepare?(name: string, args: JsonObject, profile?: string | null): PreparedModuleCall;
+  /** Whether this call can open a temporary probe tab. */
+  opensTab?(name: string, args: JsonObject): boolean;
   /** Bridge-side tools and orchestrators; undefined means forward to the extension. */
   handle?(
     name: string,

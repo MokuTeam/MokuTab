@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, test, vi } from 'vitest';
+import { handleCallTool } from '@/entrypoints/background/tools';
 import { navigateTool } from '@/entrypoints/background/tools/browser/common';
 import { agentTabInfo, closeAgentTab } from '@/entrypoints/background/agent-tabs';
 
@@ -32,6 +33,31 @@ describe('navigate reporting for tab hygiene', () => {
         tabs: [{ id: 402, windowId: 20, url: opts.url }],
       })),
     };
+  });
+
+  test('the bridge admission wrapper blocks creation but permits reuse at the cap', async () => {
+    const refusal = 'TabLimit: 1 open or pending, limit 1. Nothing was opened.';
+    const call = (deny?: string) =>
+      handleCallTool({
+        name: '__mokutab_conditional_tab_tool',
+        args: { url: 'https://example.com/new', settle: false, background: true },
+        tabAdmission: { name: 'chrome_navigate', refusal: deny },
+      });
+    const denied = await call(refusal);
+    expect(denied).toMatchObject({ isError: true, content: [{ text: refusal }] });
+    expect(chrome.tabs.create).not.toHaveBeenCalled();
+
+    (chrome.tabs.query as any).mockResolvedValue([
+      { id: 99, windowId: 10, url: 'https://example.com/new' },
+    ]);
+    const reused = await call(refusal);
+    expect(reused.isError).toBe(false);
+    expect(reused).not.toHaveProperty('admitted_tab_ids');
+    expect(chrome.tabs.create).not.toHaveBeenCalled();
+
+    (chrome.tabs.query as any).mockResolvedValue([]);
+    const opened = await call();
+    expect(opened).toMatchObject({ isError: false, admitted_tab_ids: [401] });
   });
 
   test('opening a new tab in an existing window reports tabId, opened_new_tab, opened_tab_ids, and note', async () => {
