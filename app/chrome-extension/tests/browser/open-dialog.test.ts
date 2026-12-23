@@ -6,12 +6,18 @@ vi.mock('@/entrypoints/background/tools/browser/snapshot/element-actions', () =>
 }));
 
 import { TOOL_MESSAGE_TYPES } from '@/common/message-types';
-import { openAgentTab } from '@/entrypoints/background/agent-tabs';
+import { __resetAgentWindowForTest, openAgentTab } from '@/entrypoints/background/agent-tabs';
+import {
+  __resetAgentTabRegistryForTest,
+  registerAgentTab,
+  releaseAgentTabOwnership,
+} from '@/entrypoints/background/agent-tab-registry';
 import { setHeldTabs } from '@/entrypoints/background/held-tabs';
 import { handleCallTool } from '@/entrypoints/background/tools';
 import {
   __resetBeforeUnloadStateForTest,
   clearDialog,
+  handAgentTabToPersonForNow,
   handleDebuggerEvent,
   isDialogWatched,
 } from '@/entrypoints/background/tools/browser/dialog-tracker';
@@ -33,6 +39,8 @@ const DEVTOOLS_TAB = 904;
 const PERSON_TAB = 905;
 /** Has no debugger session. */
 const DETACHED_TAB = 906;
+/** A person's tab that no other test leaves a hanging script in. */
+const ANSWERED_TAB = 907;
 const never = () => new Promise<never>(() => undefined);
 
 type Cdp = (method: string, params?: any) => unknown;
@@ -90,8 +98,10 @@ beforeEach(async () => {
 afterEach(async () => {
   vi.useRealTimers();
   setHeldTabs([]);
-  for (const id of [TAB, OTHER_TAB, PERSON_TAB, DETACHED_TAB]) clearDialog(id);
+  for (const id of [TAB, OTHER_TAB, PERSON_TAB, DETACHED_TAB, ANSWERED_TAB]) clearDialog(id);
   await __resetBeforeUnloadStateForTest();
+  __resetAgentWindowForTest();
+  __resetAgentTabRegistryForTest();
 });
 
 describe('chrome_javascript and an open dialog', () => {
@@ -265,6 +275,71 @@ describe('the dialog watch after a call', () => {
     expect(detached(PERSON_TAB)).toBe(false);
   });
 
+  it("lets go of a person's tab soon after the dialog is answered, not before a second one", async () => {
+    vi.useFakeTimers();
+    let codeEnds: (value: unknown) => void = () => undefined;
+    cdp = (method) => {
+      if (method !== 'Runtime.evaluate') return {};
+      setTimeout(() => openDialogOn(ANSWERED_TAB), 5);
+      return new Promise((resolve) => (codeEnds = resolve));
+    };
+    const pending = run(ANSWERED_TAB);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(payloadOf(await pending).error.kind).toBe('dialog_open');
+
+    closeDialogOn(ANSWERED_TAB);
+    await vi.advanceTimersByTimeAsync(500);
+    openDialogOn(ANSWERED_TAB);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(isDialogWatched(ANSWERED_TAB)).toBe(true);
+
+    closeDialogOn(ANSWERED_TAB);
+    codeEnds({ result: { type: 'undefined' } });
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(isDialogWatched(ANSWERED_TAB)).toBe(false);
+    expect(detached(ANSWERED_TAB)).toBe(true);
+  });
+
+  it("recommends a job for the return value in an agent's tab only", async () => {
+    cdp = (method) => (method === 'Runtime.evaluate' ? never() : {});
+    const adviceFor = async (tabId: number) => {
+      const pending = run(tabId);
+      await tick();
+      openDialogOn(tabId);
+      return payloadOf(await pending).error.message;
+    };
+    registerAgentTab(TAB);
+
+    expect(await adviceFor(TAB)).toContain('async_job:true');
+    expect(await adviceFor(PERSON_TAB)).not.toContain('async_job');
+    await handAgentTabToPersonForNow(TAB);
+    clearDialog(TAB);
+    expect(await adviceFor(TAB)).not.toContain('async_job');
+  });
+
+  it("does not attach to an agent's tab that a person took into their window", async () => {
+    await openAgentTab({ url: 'https://example.com/' });
+    await tick();
+    await handAgentTabToPersonForNow(TAB);
+    await tick();
+    expect(isDialogWatched(TAB)).toBe(false);
+    // Dragged out: the active tab of the person's own window.
+    chromeAny.tabs.get = vi.fn(async (id: number) => ({
+      id,
+      windowId: 10,
+      active: true,
+      url: 'https://example.com/',
+      status: 'complete',
+    }));
+    chromeAny.windows.get = vi.fn().mockResolvedValue({ id: 10, state: 'normal' });
+    chromeAny.debugger.attach.mockClear();
+
+    await screenshotTool.execute({ name: 's', tabId: TAB });
+
+    expect(chromeAny.debugger.attach).not.toHaveBeenCalled();
+    expect(isDialogWatched(TAB)).toBe(false);
+  });
+
   it("keeps an agent's tab", async () => {
     await openAgentTab({ url: 'https://example.com/' });
     await tick();
@@ -358,18 +433,39 @@ describe('chrome_screenshot of an agents-window tab and an open dialog', () => {
     expect(chromeAny.windows.create).not.toHaveBeenCalled();
   });
 
-  it('leaves a tab that a person took during the wait', async () => {
+  it.each([
+    ['a person takes it in the viewer', () => setHeldTabs([TAB]), 'held_by_person'],
+    ['a person takes it from the agent', () => handAgentTabToPersonForNow(TAB), 'taken_by_person'],
+    ['its lease ends', () => releaseAgentTabOwnership(TAB), 'its lease ended'],
+  ])('leaves the tab in place when %s during the wait', async (_name, take, reason) => {
     vi.useFakeTimers();
     answersAfter(5_000);
 
     const pending = screenshotTool.execute({ name: 's', tabId: TAB, fullPage: true });
     await vi.advanceTimersByTimeAsync(1_000);
-    setHeldTabs([TAB]);
+    void take();
     await vi.advanceTimersByTimeAsync(20_000);
 
-    expect(textOf(await pending)).toContain('held_by_person');
+    expect(textOf(await pending)).toContain(reason);
     expect(chromeAny.windows.create).not.toHaveBeenCalled();
   });
+
+  it.each(['discarded', 'frozen'])(
+    'moves a %s tab without waiting: the move wakes it',
+    async (state) => {
+      chromeAny.windows.create.mockResolvedValue({ id: 950 });
+      const get = chromeAny.tabs.get;
+      chromeAny.tabs.get = vi.fn(async (id: number) => ({ ...(await get(id)), [state]: true }));
+      chromeAny.scripting.executeScript = vi.fn(async ({ func }: any) => {
+        if (func) return never(); // The ping. The helper is injected with `files`.
+        throw new Error('stop after the move');
+      });
+
+      await screenshotTool.execute({ name: 's', tabId: TAB, fullPage: true });
+
+      expect(chromeAny.windows.create).toHaveBeenCalledWith({ tabId: TAB, focused: false });
+    },
+  );
 
   it.each([
     ['full-page', { fullPage: true }, 'SCREENSHOT_GET_PAGE_DETAILS'],
