@@ -4,7 +4,7 @@
  * auto-closing.
  */
 
-import { forgetDriverProfile, holdTabSlots } from './tab-admission';
+import { forgetDriverProfile, holdRetiringTab } from './tab-admission';
 import { randomUUID } from 'node:crypto';
 import { NativeMessageType, type TabHygieneSettingPayload } from '@mokuhub/mokutab-shared';
 import { profileActivity } from '../server/profile-activity';
@@ -319,10 +319,10 @@ export async function sweepBridgeTabs(now = Date.now()): Promise<void> {
   return profileActivity.exit(async () => {
     const expiredLeases = bridgeLeases.takeExpired(now, getProfileIdleMs);
     const expiredTracked = bridgeTrackedTabs.takeExpired(now, getProfileIdleMs);
-    const releaseSlots = holdTabSlots(
-      expiredLeases.filter((lease) => !lease.adopted || lease.adoptedTracked).length +
-        expiredTracked.length,
-    );
+    const releaseSlots = [
+      ...expiredLeases.filter((lease) => !lease.adopted || lease.adoptedTracked),
+      ...expiredTracked,
+    ].map(holdRetiringTab);
     try {
       scheduleBridgeSweep(now);
 
@@ -382,7 +382,7 @@ export async function sweepBridgeTabs(now = Date.now()): Promise<void> {
 
       if (tasks.length > 0) await Promise.all(tasks);
     } finally {
-      releaseSlots();
+      for (const release of releaseSlots) release();
     }
   });
 }

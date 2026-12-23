@@ -93,7 +93,7 @@ sequenceDiagram
 
 Deliberately **never** the focused tab: focus drift used to send Workato calls into unrelated pages. Hosts are matched against `*.workato.com` and `*.workato.is`, and non-app subdomains (docs, marketing, status) are ignored. Zero matches raise `TabNotFound`; two different app hosts raise `MultipleWorkatoHosts`. An explicit `tabId` that no longer resolves to a signed-in app tab throws rather than falling through to another tab, and `findWorkatoTab` takes an optional `windowId` so window-scoped resolution lives in the dispatcher rather than in one tool.
 
-The bridge shares tab admission across MCP sessions and profiles. `MOKUTAB_MAX_AGENT_TABS` caps owned, tracked and pending tabs. `MOKUTAB_MIN_FREE_MEMORY_MB` sets a memory floor using host and cgroup v2 headroom on Linux, and OS free memory on Windows. The memory floor is skipped on macOS and when a reading fails. Both settings default to off.
+The bridge shares tab admission across MCP sessions and profiles. `MOKUTAB_MAX_AGENT_TABS` caps owned, tracked and pending tabs. `MOKUTAB_MIN_FREE_MEMORY_MB` sets a memory floor using host and cgroup v2 headroom on Linux, and OS free memory on Windows. Linux uses host headroom alone if a cgroup reading fails. The memory floor is skipped on macOS and when the OS reading fails. Both settings default to off.
 
 ## Session context
 

@@ -1,9 +1,16 @@
 import { afterEach, beforeEach, describe, expect, jest, test } from '@jest/globals';
 import fs from 'node:fs';
+import { EventEmitter } from 'node:events';
+import path from 'node:path';
 import { NativeMessageType } from '@mokuhub/mokutab-shared';
 import { profileRegistry } from '../server/profile-registry';
 import { createToolRouter } from './register-tools';
-import { CONDITIONAL_TAB_TOOL, memoryHeadroomMb, recordDriverTab } from './tab-admission';
+import {
+  CONDITIONAL_TAB_TOOL,
+  forgetDriverProfile,
+  memoryHeadroomMb,
+  recordDriverTab,
+} from './tab-admission';
 import nativeMessagingHostInstance from '../native-messaging-host';
 import { resetBridgeTabHygiene, setProfileIdleMinutes } from './tab-hygiene';
 
@@ -56,6 +63,22 @@ function fakeExtension({ old = false }: { old?: boolean } = {}) {
       }
       if (type === NativeMessageType.CALL_TOOL) {
         const { name, args, tabAdmission } = payload;
+        if ((tabAdmission?.name ?? name) === 'chrome_network_capture') {
+          if (args.action !== 'start')
+            return { status: 'success', data: { content: [{ text: 'stopped' }] } };
+          if (args.url === 'https://example.com/reuse')
+            return { status: 'success', data: { content: [{ text: 'reused' }] } };
+          if (tabAdmission?.refusal) {
+            return {
+              status: 'success',
+              data: { isError: true, content: [{ text: tabAdmission.refusal }] },
+            };
+          }
+          return {
+            status: 'success',
+            data: { content: [{ text: 'started' }], admitted_tab_ids: [tabId++] },
+          };
+        }
         if ((tabAdmission?.name ?? name) === 'chrome_navigate') {
           if (args.tabId === 55)
             return { status: 'success', data: { content: [{ text: 'reused' }] } };
@@ -94,6 +117,7 @@ describe('bridge tab admission', () => {
   });
 
   afterEach(() => {
+    forgetDriverProfile('work');
     jest.restoreAllMocks();
     resetBridgeTabHygiene();
   });
@@ -108,6 +132,22 @@ describe('bridge tab admission', () => {
     expect(
       JSON.parse(text(await router.handleToolCall('chrome_bridge_info', {}))),
     ).not.toHaveProperty('tab_admission');
+  });
+
+  test('warns once for an invalid value in each setting', () => {
+    process.env[CAP] = '4096MB';
+    process.env[FLOOR] = '4096MB';
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const router = createToolRouter();
+    return Promise.all([
+      router.handleToolCall('chrome_bridge_info', {}),
+      router.handleToolCall('chrome_bridge_info', {}),
+    ]).then(() => {
+      expect(warn.mock.calls).toEqual([
+        [expect.stringContaining(`${CAP} value "4096MB"`)],
+        [expect.stringContaining(`${FLOOR} value "4096MB"`)],
+      ]);
+    });
   });
 
   test.each(['', ' ', '0', '-1', '1.1', '1e2', 'Infinity', 'junk', '9007199254740992'])(
@@ -265,6 +305,202 @@ describe('bridge tab admission', () => {
     ]);
   });
 
+  test.each([false, true])(
+    'routes capture start with response body %s through admission',
+    async (needResponseBody) => {
+      process.env[CAP] = '1';
+      const { send } = fakeExtension();
+      const router = createToolRouter();
+      const args = { action: 'start', url: 'https://example.com', needResponseBody };
+      expect(text(await router.handleToolCall('chrome_network_capture', args))).toBe('started');
+      expect(send.mock.lastCall?.[1]).toMatchObject({
+        name: CONDITIONAL_TAB_TOOL,
+        tabAdmission: { name: 'chrome_network_capture' },
+      });
+      expect(text(await router.handleToolCall('chrome_network_capture', args))).toMatch(
+        /^TabLimit:/,
+      );
+      expect(send.mock.lastCall?.[1]).toMatchObject({
+        tabAdmission: { refusal: expect.stringMatching(/^TabLimit:/) },
+      });
+      expect(
+        text(
+          await router.handleToolCall('chrome_network_capture', {
+            ...args,
+            url: 'https://example.com/reuse',
+          }),
+        ),
+      ).toBe('reused');
+      expect(
+        text(await router.handleToolCall('chrome_network_capture', { ...args, action: 'stop' })),
+      ).toBe('stopped');
+      expect(send.mock.lastCall?.[1]).toMatchObject({ name: 'chrome_network_capture' });
+    },
+  );
+
+  test.each(['tabId', 'lease'])(
+    'navigate by %s can replace a counted tab without a second slot',
+    async (key) => {
+      process.env[CAP] = '4';
+      const { send } = fakeExtension();
+      const router = createToolRouter();
+      const first = JSON.parse(text(await router.handleToolCall('chrome_lease_tab', {})));
+      await router.handleToolCall('chrome_lease_tab', {});
+      await router.handleToolCall('chrome_lease_tab', {});
+      const pending = deferred();
+      send.mockImplementationOnce(() => pending.reply);
+      const navigate = router.handleToolCall('chrome_navigate', {
+        url: 'https://example.com',
+        [key]: first[key],
+      });
+      const fourth = await router.handleToolCall('chrome_lease_tab', {});
+      pending.resolve({
+        status: 'success',
+        data: { content: [{ text: 'opened' }], admitted_tab_ids: [200] },
+      });
+      await navigate;
+      expect(fourth.isError).toBeFalsy();
+      expect(
+        JSON.parse(text(await router.handleToolCall('chrome_bridge_info', {}))).tab_admission
+          .agent_tabs,
+      ).toBe(4);
+    },
+  );
+
+  test('a target being released keeps one slot before and after navigation replaces it', async () => {
+    process.env[CAP] = '1';
+    const { send } = fakeExtension();
+    const router = createToolRouter();
+    const first = JSON.parse(text(await router.handleToolCall('chrome_lease_tab', {})));
+    const pending = deferred();
+    send.mockImplementationOnce(() => pending.reply);
+    const navigate = router.handleToolCall('chrome_navigate', {
+      url: 'https://example.com',
+      lease: first.lease,
+    });
+    const closing = deferred();
+    send.mockImplementationOnce(() => closing.reply);
+    const release = router.handleToolCall('chrome_release_tab', { lease: first.lease });
+    expect(text(await router.handleToolCall('chrome_lease_tab', {}))).toMatch(/^TabLimit: 1 /);
+    pending.resolve({
+      status: 'success',
+      data: { content: [{ text: 'opened' }], admitted_tab_ids: [200] },
+    });
+    await navigate;
+    expect(text(await router.handleToolCall('chrome_lease_tab', {}))).toMatch(/^TabLimit: 1 /);
+    closing.resolve({ status: 'success', data: { closed: true } });
+    await release;
+    expect(text(await router.handleToolCall('chrome_lease_tab', {}))).toMatch(/^TabLimit: 1 /);
+  });
+
+  test('a guarded call on the default route reports an unpinned transport failure', async () => {
+    process.env[CAP] = '2';
+    const { send } = fakeExtension();
+    send.mockRejectedValueOnce(new Error('fake transport failure'));
+    const result = await createToolRouter().handleToolCall('chrome_navigate', {
+      url: 'https://example.com',
+    });
+    expect(text(result)).toContain('call to the bridge default profile "work" failed');
+    expect(text(result)).toContain('No profile is pinned');
+  });
+
+  test('an older extension can navigate a counted lease at capacity', async () => {
+    process.env[CAP] = '1';
+    fakeExtension({ old: true });
+    const router = createToolRouter();
+    const first = JSON.parse(text(await router.handleToolCall('chrome_lease_tab', {})));
+    expect(
+      (
+        await router.handleToolCall('chrome_navigate', {
+          url: 'https://example.com',
+          lease: first.lease,
+        })
+      ).isError,
+    ).toBeFalsy();
+  });
+
+  test('a disconnected profile stops counting after its grace and counts again on reconnect', async () => {
+    process.env[CAP] = '1';
+    fakeExtension();
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1000);
+    const socket = () => Object.assign(new EventEmitter(), { send: jest.fn(), readyState: 1 });
+    profileRegistry.register('agent', socket());
+    const router = createToolRouter();
+    recordDriverTab('agent', 55);
+    profileRegistry.deregister('agent');
+    try {
+      now.mockReturnValue(120999);
+      expect(text(await router.handleToolCall('chrome_lease_tab', { profile: 'work' }))).toMatch(
+        /^TabLimit:/,
+      );
+      now.mockReturnValue(121000);
+      expect(
+        (await router.handleToolCall('chrome_lease_tab', { profile: 'work' })).isError,
+      ).toBeFalsy();
+      profileRegistry.register('agent', socket());
+      expect(
+        JSON.parse(text(await router.handleToolCall('chrome_bridge_info', {}))).tab_admission
+          .agent_tabs,
+      ).toBe(2);
+    } finally {
+      forgetDriverProfile('agent');
+      profileRegistry.deregister('agent');
+    }
+  });
+
+  test('a cap recheck preserves the lease owner strict targeting', async () => {
+    process.env[CAP] = '1';
+    const { info } = fakeExtension();
+    const owner = createToolRouter();
+    const other = createToolRouter();
+    await owner.handleToolCall('chrome_lease_tab', {});
+    info.mockResolvedValueOnce({ status: 'success', data: { exists: false } });
+    expect((await other.handleToolCall('chrome_lease_tab', {})).isError).toBeFalsy();
+    expect(text(await owner.handleToolCall('chrome_click_element', {}))).toMatch(/^StrictTabs:/);
+  });
+
+  test('chrome_fn_run refuses the opening request for both private and shared functions', async () => {
+    process.env[CAP] = '1';
+    const dir = fs.mkdtempSync(path.join(process.cwd(), '.tab-admission-'));
+    process.env.MOKUTAB_DATA_DIR = dir;
+    process.env.MOKUTAB_SHARED_FN_DIR = path.join(dir, 'functions-shared');
+    const { open, send } = fakeExtension();
+    const router = createToolRouter();
+    try {
+      for (const [folder, name] of [
+        ['functions', 'private'],
+        ['functions-shared', 'shared'],
+      ]) {
+        const namespace = path.join(dir, folder, 'example');
+        fs.mkdirSync(namespace, { recursive: true });
+        fs.writeFileSync(
+          path.join(namespace, `${name}.yaml`),
+          JSON.stringify({
+            name: `example.${name}`,
+            version: 1,
+            description: 'Read an example page',
+            kind: 'read',
+            params: { type: 'object', properties: {} },
+            target: { url: 'https://example.com' },
+            steps: [{ id: 'read', type: 'js', code: 'return document.title;' }],
+          }),
+        );
+      }
+      await router.handleToolCall('chrome_lease_tab', {});
+      for (const name of ['example.private', 'example.shared']) {
+        const result = await router.handleToolCall('chrome_fn_run', { name });
+        expect(result.isError).toBe(true);
+        expect((result.content[0] as { text: string }).text).toContain('TabLimit:');
+      }
+      expect(open).toHaveBeenCalledTimes(1);
+      expect(send.mock.calls.some(([, , type]) => type === NativeMessageType.CALL_TOOL)).toBe(
+        false,
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('a failed open returns the slot', async () => {
     process.env[CAP] = '1';
     const { open } = fakeExtension();
@@ -346,6 +582,14 @@ describe('bridge tab admission', () => {
       /^LowMemory: 250 MB headroom, floor 251 MB\./,
     );
     expect(open).not.toHaveBeenCalled();
+    for (const needResponseBody of [true, false]) {
+      const result = await router.handleToolCall('chrome_network_capture', {
+        action: 'start',
+        url: 'https://example.com',
+        needResponseBody,
+      });
+      expect(text(result)).toMatch(/^LowMemory: 250 MB headroom, floor 251 MB\./);
+    }
     process.env[FLOOR] = '250';
     expect((await router.handleToolCall('chrome_lease_tab', {})).isError).toBeFalsy();
   });
@@ -392,10 +636,10 @@ describe('memory headroom', () => {
     ).toBe(250);
   });
 
-  test('unreadable or invalid readings fail open', () => {
-    expect(
-      memoryHeadroomMb('linux', linuxFiles({ '/cg/service/memory.stat': undefined })),
-    ).toBeNull();
+  test('a failed cgroup read falls back to MemAvailable and failed host reads fail open', () => {
+    expect(memoryHeadroomMb('linux', linuxFiles({ '/cg/service/memory.stat': undefined }))).toBe(
+      900,
+    );
     expect(
       memoryHeadroomMb('linux', linuxFiles({ '/proc/meminfo': 'MemTotal: 1048576 kB' })),
     ).toBeNull();

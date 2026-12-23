@@ -8,7 +8,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) co
 
 ### Added
 
-- **Optional limits on the tabs agents open.** `MOKUTAB_MAX_AGENT_TABS` caps the tabs agents have open at once, across all MCP sessions and Chrome profiles, and `MOKUTAB_MIN_FREE_MEMORY_MB` refuses a new tab while free memory is below a floor (Linux, including cgroup v2 limits, and Windows; not applied on macOS). Both are off by default. A refused call fails with `TabLimit` or `LowMemory` and opens nothing; no tab is ever closed to make room, and a tab a person closed stops counting. `chrome_bridge_info` shows the settings and the current count. Update the extension together with the bridge: with an older one, `chrome_navigate` at a limit is refused even when it would have reused an open tab. See [docs/TOOLS.md](docs/TOOLS.md).
+- **Optional limits on the tabs agents open.** `MOKUTAB_MAX_AGENT_TABS` caps the tabs agents have open at once, across all MCP sessions and Chrome profiles, and `MOKUTAB_MIN_FREE_MEMORY_MB` refuses a new tab while free memory is below a floor (Linux, including cgroup v2 limits, and Windows; not applied on macOS). Both are off by default. A refused call fails with `TabLimit` or `LowMemory` and opens nothing; no tab is ever closed to make room, and a tab a person closed stops counting. `chrome_bridge_info` shows the settings and the current count. `chrome_network_capture` can reuse an existing tab at the limit. Navigating a counted tab uses its existing slot, including with an older extension. A disconnected profile stops counting after two minutes and counts again when it reconnects. See [docs/TOOLS.md](docs/TOOLS.md).
 
 ### Changed
 

@@ -122,7 +122,9 @@ export const workatoModule: BridgeModule = {
         return typeof args.page_id === 'number';
       case 'workato_lcap_page_save':
       case 'workato_lcap_widget_patch':
-        return !args.skip_render_check;
+        return (
+          !args.skip_render_check && 'Pass skip_render_check: true to save without a render check.'
+        );
       default:
         return false;
     }

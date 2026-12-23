@@ -108,11 +108,12 @@ import {
 import {
   CONDITIONAL_TAB_TOOL,
   forgetDriverTab,
-  holdTabSlots,
+  holdRetiringTab,
   mayOpenBrowserTab,
   recordDriverTab,
   recheckAgentTabs,
   reserveAgentTab,
+  reserveTabReplacement,
   tabAdmissionInfo,
 } from './tab-admission';
 import { handleFnToolCall, isFnTool, profileDriver, type FnDeps } from './browser-functions';
@@ -164,9 +165,10 @@ async function retryTabReservation(slots = 1): Promise<ReturnType<typeof reserve
 async function sendBrowserTool(
   name: string,
   args: JsonObject,
+  targetProfile: string | null,
   send: (payload: JsonObject, fixedRoute: boolean) => Promise<any>,
   record?: (result: CallToolResult) => CallToolResult | undefined,
-  probe = false,
+  probe: boolean | string = false,
   trackOnlyGuarded = false,
 ): Promise<any> {
   const conditional = mayOpenBrowserTab(name, args);
@@ -179,13 +181,23 @@ async function sendBrowserTool(
     args.tabs.length <= 20
       ? args.tabs.length
       : 0;
-  const initial = conditional || probe || ownerBatch ? reserveAgentTab(ownerBatch || 1) : {};
+  const replacement =
+    conditional && name === CORE_TOOL_NAMES.BROWSER.NAVIGATE && typeof args.tabId === 'number'
+      ? reserveTabReplacement(targetProfile, args.tabId)
+      : undefined;
+  const initial = replacement
+    ? { refusal: replacement.refusal }
+    : conditional || probe || ownerBatch
+      ? reserveAgentTab(ownerBatch || 1)
+      : {};
   const admission = initial.atCap ? await retryTabReservation(ownerBatch || 1) : initial;
   if (!conditional && admission.refusal) {
-    return { status: 'success', data: routeError(admission.refusal) };
+    const hint = typeof probe === 'string' ? ` ${probe}` : '';
+    return { status: 'success', data: routeError(admission.refusal + hint) };
   }
   try {
-    const guarded = (conditional || probe) && (admission.release || admission.refusal);
+    const guarded =
+      (conditional || probe) && (replacement || admission.release || admission.refusal);
     let response = await send(
       {
         name,
@@ -207,11 +219,23 @@ async function sendBrowserTool(
       // until the plain call has replied and its reported tabs are tracked.
       response = await send({ name, args }, true);
     }
-    if (response.status === 'success' && record && (!trackOnlyGuarded || guarded))
+    if (response.status === 'success' && record && (!trackOnlyGuarded || guarded)) {
+      if (replacement) {
+        const { tabIds } = takeOpenedTabIds(response.data);
+        const reported = extractResultTabId(response.data);
+        if (
+          response.data?.admitted_tab_ids?.length ||
+          (reported !== null && tabIds.includes(reported))
+        ) {
+          replacement.replaced();
+        }
+      }
       return { ...response, data: record(response.data) };
+    }
     return response;
   } finally {
     admission.release?.();
+    replacement?.release();
   }
 }
 
@@ -274,6 +298,7 @@ function fnDeps(): FnDeps {
             return sendBrowserTool(
               p.name,
               p.args,
+              target,
               send,
               (result) => {
                 const { tabIds, cleaned } = takeOpenedTabIds(result);
@@ -629,6 +654,7 @@ async function sendRequestToExtension(
   profile: string | null = null,
   modules: readonly BridgeModule[] = INSTALLED_MODULES,
   forceLegacy = false,
+  pinned = profile !== null,
 ): Promise<any> {
   if (profile) {
     assertProfileAllowed(profile);
@@ -641,6 +667,13 @@ async function sendRequestToExtension(
         timeoutMs,
       );
     } catch (err: any) {
+      if (!pinned) {
+        throw new Error(
+          `${transportCode(err)}: call to the bridge default profile "${profile}" failed: ` +
+            `${err?.message || String(err)}. Connected profiles: ` +
+            `${JSON.stringify(profileRegistry.getConnectedProfiles())}. No profile is pinned for this MCP session.`,
+        );
+      }
       throw new Error(
         `${transportCode(err)}: call to pinned profile "${profile}" failed: ${err?.message || String(err)}. ` +
           `Connected profiles: ${JSON.stringify(profileRegistry.getConnectedProfiles())}. ` +
@@ -1147,7 +1180,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
     if (viewerStreamManager.isHeld(lease.profile, lease.tabId)) {
       return heldByPersonResult();
     }
-    const releaseSlot = !lease.adopted || lease.adoptedTracked ? holdTabSlots() : undefined;
+    const releaseSlot = !lease.adopted || lease.adoptedTracked ? holdRetiringTab(lease) : undefined;
     try {
       leases.delete(id);
       scheduleBridgeSweep();
@@ -1245,6 +1278,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       const response = await sendBrowserTool(
         toolName,
         nestedArgs,
+        targetProfile,
         (payload, fixedRoute) =>
           sendRequestToExtension(
             payload,
@@ -1253,6 +1287,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
             fixedRoute ? targetProfile : routingProfile,
             installed,
             fixedRoute && targetProfile === null,
+            routingProfile !== null,
           ),
         (result) => recordOpenedTabs(result, targetProfile),
         nestedOwner?.opensTab?.(toolName, nestedArgs),
@@ -1785,6 +1820,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       const response = await sendBrowserTool(
         name,
         effectiveArgs,
+        effectiveProfile,
         (payload, fixedRoute) =>
           sendRequestToExtension(
             payload,
@@ -1793,6 +1829,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
             fixedRoute ? effectiveProfile : routingProfile,
             installed,
             fixedRoute && effectiveProfile === null,
+            routingProfile !== null,
           ),
         recordTabHygieneAfterCall,
         owner?.opensTab?.(name, effectiveArgs),

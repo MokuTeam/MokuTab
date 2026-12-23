@@ -10,6 +10,11 @@ export function withTabAdmission<T extends object>(args: T, state: Admission): T
   return Object.defineProperty({ ...args }, admission, { value: state });
 }
 
+export function forwardTabAdmission<T extends object>(source: object, args: T): T {
+  const state = (source as { [admission]?: Admission })[admission];
+  return state ? withTabAdmission(args, state) : args;
+}
+
 export function hasTabAdmission(args: object): boolean {
   return admission in args;
 }

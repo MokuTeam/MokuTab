@@ -23,7 +23,11 @@
  * Format reference: skills/workato-recipes/workflow-apps.md.
  */
 
-import { hasTabAdmission, recordTabCreation } from '../../../../tools/tab-admission';
+import {
+  checkTabAdmission,
+  hasTabAdmission,
+  recordTabCreation,
+} from '../../../../tools/tab-admission';
 import { TOOL_NAMES } from '@mokuhub/mokutab-shared';
 import { createErrorResponse, type ToolResult } from '@/common/tool-handler';
 import { BaseBrowserToolExecutor } from '@/entrypoints/background/tools/base-browser';
@@ -669,6 +673,7 @@ class WorkatoLcapPageSaveTool extends BaseBrowserToolExecutor {
             'into it). A page save replaces the whole `content` tree — there is no partial update.',
         );
       }
+      if (!args.skip_render_check) checkTabAdmission(args);
       const timeoutMs = clampTimeout(args.timeout_ms);
       const tab = await findWorkatoTab(args.tabId);
       await assertExpectedContext(args, tab.tabId);
@@ -720,6 +725,7 @@ class WorkatoLcapPageValidateTool extends BaseBrowserToolExecutor {
         });
       }
 
+      checkTabAdmission(args);
       const timeoutMs = clampTimeout(args.timeout_ms);
       const tab = await findWorkatoTab(args.tabId);
       const pageId = args.page_id as number;
@@ -834,6 +840,7 @@ class WorkatoLcapWidgetPatchTool extends BaseBrowserToolExecutor {
         );
       }
 
+      if (!args.skip_render_check) checkTabAdmission(args);
       const timeoutMs = clampTimeout(args.timeout_ms);
       const tab = await findWorkatoTab(args.tabId);
       await assertExpectedContext(args, tab.tabId);
