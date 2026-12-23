@@ -54,6 +54,27 @@ If `MOKUTAB_DATA_DIR` is set, the token lives at `$MOKUTAB_DATA_DIR/view-token`.
 
 The bearer token and `Origin` refusal keep web pages and DNS rebinding out of `/view/*`, and mode `0600` restricts the token file to the current OS user. They do **not** keep out local processes of other OS users on the same machine, because `/mcp` itself needs no token, nor are they a boundary against agents running as the same OS user, which can already read the token file and drive any tab through MCP tools.
 
+## `POST /view/lease-target`
+
+For a confirmation prompt, send the exact lease from the pending tool call in a JSON body with one string field, `lease`. Use the same viewer bearer and loopback address as for `GET /view/tabs`. Keep the lease out of URLs and logs. A lease is a capability to use a tab.
+
+The bridge looks up the active lease and requests the current origin from that one tab in its own profile. It skips the viewer cache and does not focus the tab, run page code, renew the lease or change ownership. Example HTTP 200 response with `Cache-Control: no-store`:
+
+```json
+{
+  "version": 1,
+  "target": {
+    "profile": "work",
+    "tab_id": 123,
+    "origin": "https://1234567-sb1.app.netsuite.com"
+  }
+}
+```
+
+A malformed lease returns 400. A closed or unknown lease, a missing or changing tab, a disconnected profile, a timeout or an older extension without origin previews yields `{"version":1,"target":null}`. Show an unknown target for null, errors (including 404 on older bridges), or a profile or tab conflict. Never guess from the active tab or a previous result.
+
+The origin describes the current HTTP(S) page at preview time. A tab can navigate during confirmation and page code can contact another host. Keep all existing approval checks. This snapshot cannot authorize a call.
+
 ## `GET /view/tabs[?pane=<id>][&session=<id>]`
 
 Phase 1 (built). Returns all active leased and opened tabs from open MCP sessions across every connected Chrome profile in a single response.

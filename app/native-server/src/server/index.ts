@@ -36,6 +36,7 @@ import {
   isViewPath,
   isViewTokenFile,
   parseViewTabsFilter,
+  previewLeaseTarget,
   writeViewToken,
 } from './viewer';
 import { parseStreamQuery, viewerStreamManager, type ParsedStreamQuery } from './viewer-stream';
@@ -212,6 +213,22 @@ export class Server {
         }
         const payload = await collectViewerTabs({ pane: filter.pane, session: filter.session });
         return reply.code(HTTP_STATUS.OK).send(payload);
+      },
+    );
+
+    this.fastify.post<{ Body: { lease?: unknown } }>(
+      '/view/lease-target',
+      { bodyLimit: 256 },
+      async (request, reply) => {
+        reply.header('Cache-Control', 'no-store');
+        if (!isValidBearerToken(request.headers.authorization, this.viewToken)) {
+          return reply.code(HTTP_STATUS.UNAUTHORIZED).send({ error: 'unauthorized' });
+        }
+        const id = request.body?.lease;
+        if (typeof id !== 'string' || !/^L[0-9a-f]{16}$/.test(id)) {
+          return reply.code(HTTP_STATUS.BAD_REQUEST).send({ error: 'bad lease' });
+        }
+        return reply.send({ version: 1, target: await previewLeaseTarget(id) });
       },
     );
 
