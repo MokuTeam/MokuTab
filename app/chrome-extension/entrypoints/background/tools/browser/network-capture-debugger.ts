@@ -1,3 +1,4 @@
+import { checkTabAdmission, recordTabCreation } from '../tab-admission';
 import { createErrorResponse, ToolResult } from '@/common/tool-handler';
 import { BaseBrowserToolExecutor, getTabOrThrow } from '../base-browser';
 import { TOOL_NAMES } from '@mokuhub/mokutab-shared';
@@ -792,7 +793,9 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
           await chrome.windows.update(tabToOperateOn.windowId, { focused: true });
           await chrome.tabs.update(tabToOperateOn.id!, { active: true });
         } else {
+          checkTabAdmission(args);
           tabToOperateOn = await chrome.tabs.create({ url: targetUrl, active: true });
+          recordTabCreation(args, tabToOperateOn.id);
           // Wait for tab to be somewhat ready. A better way is to listen to tabs.onUpdated status='complete'
           // but for debugger attachment, it just needs the tabId.
           await new Promise((resolve) => setTimeout(resolve, 500)); // Short delay

@@ -123,6 +123,10 @@ Reads retry once automatically and report `retried: true`. If a call still times
 
 `chrome_javascript` deserves its own warning: a timeout there abandons the wait, not the script. Fetches the page already issued still complete, so the work may be done even though the call reported an error. Check the resulting state before retrying anything non-idempotent, and raise `timeoutMs` (default 60 s) for scripts that legitimately take longer, or start it with `async_job: true` and poll the job.
 
+## Opening a tab returns TabLimit or LowMemory
+
+`MOKUTAB_MAX_AGENT_TABS` caps agent tabs across sessions and profiles. `MOKUTAB_MIN_FREE_MEMORY_MB` sets a memory floor on Linux and Windows. Both settings belong in the bridge process environment. Check `chrome_bridge_info` for the settings and current count. Release an agent tab with `chrome_release_tab`, reuse a lease, run checks one after another, or retry later when headroom recovers. With an older extension, a navigation call that might open a tab can receive `TabLimit` even if Chrome already has a matching tab. Update the extension to enable reuse in that situation.
+
 ## Workato module
 
 ### Workato shows as off
