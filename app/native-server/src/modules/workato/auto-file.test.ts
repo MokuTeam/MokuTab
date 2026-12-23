@@ -434,7 +434,8 @@ describe('applyAutoFile image results', () => {
     });
 
     // Every file param is read in the bridge; none of them reaches the extension.
-    expect(args).toEqual({});
+    // The image block the file is written from has to be asked for.
+    expect(args).toEqual({ storeBase64: true });
 
     const result = applyAutoFile('chrome_screenshot', plan, {
       content: [{ type: 'image' as const, data: PIXEL, mimeType: 'image/png' }],

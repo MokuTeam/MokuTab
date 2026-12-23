@@ -445,6 +445,7 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
       '[Prefer read_page over taking a screenshot and Prefer chrome_computer] Take a screenshot of the current page or a specific element. For new usage, use chrome_computer with action="screenshot". Use this tool if you need advanced options. ' +
       'storeBase64:true returns the capture as an MCP image block; the accompanying text block holds metadata only (tabId, url, name, width, height, mimeType, bytes, fileSaved, fullPath), never the base64 payload. ' +
       'storeBase64 and savePng are independent flags: setting both returns the image and writes a PNG to the Downloads folder. ' +
+      'Prefer storeBase64 or out_file: a PNG in Downloads makes Chrome show a download notice to the person, and is written by default only when neither is set. ' +
       'out_file writes the image bytes to an absolute path of your choosing and returns a saved_to summary; add no_inline:true to keep the image out of the response. ' +
       'A hidden tab of the agents window (a leased tab that is not the visible one) is moved to an unfocused window of its own when the capture needs a visible tab (fullPage, selector, or a failed CDP viewport capture); the metadata then carries moved_to_window. A hidden tab outside the agents window is never moved.',
     inputSchema: {
@@ -480,12 +481,12 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
         savePng: {
           type: 'boolean',
           description:
-            'Save the capture as a PNG in the Chrome Downloads folder (default: true). Independent of storeBase64; set false when you only want the image block.',
+            'Save the capture as a PNG in the Chrome Downloads folder, which shows the person a download notice. Default: true when neither storeBase64 nor out_file is set, else false. Independent of storeBase64: set true to get both.',
         },
         out_file: {
           type: 'string',
           description:
-            'Absolute path to write the captured image to (its directory must exist). Requires storeBase64:true; the response keeps the image block unless no_inline is set.',
+            'Absolute path to write the captured image to (its directory must exist). The response keeps the image block unless no_inline is set.',
         },
         no_inline: {
           type: 'boolean',

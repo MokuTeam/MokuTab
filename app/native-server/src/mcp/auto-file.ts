@@ -328,6 +328,8 @@ export function prepareAutoFileCall(
   delete args[NO_INLINE_ARG];
   // Unredacted output is only ever produced for a file the caller named.
   delete args[RAW_OUTPUT_ARG];
+  // The file is written from the image block, which only storeBase64 returns.
+  if (name === SCREENSHOT_TOOL && outFile !== undefined) args.storeBase64 = true;
   const raw = name === JAVASCRIPT_TOOL && outFile !== undefined;
   if (raw) args[RAW_OUTPUT_ARG] = true;
   const fileStem = rules.fileStem?.(name);
