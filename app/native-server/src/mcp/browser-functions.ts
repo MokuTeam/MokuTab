@@ -28,6 +28,8 @@ import {
 } from '@mokuhub/mokutab-shared';
 import {
   checkParams,
+  FN_BRIDGE_TOOL_ALLOWLIST,
+  HELPER_PREFIX,
   isHelperName,
   pausedParams,
   renderTemplate,
@@ -132,6 +134,12 @@ interface PendingRun {
 
 const pending = new Map<string, PendingRun>();
 const inFlightDedupe = new Set<string>();
+/** Runs of a definition from the shared folder, for the source field of their replies. */
+const sharedRuns = new WeakSet<RunState>();
+
+function sourceOf(state: RunState): { source?: 'shared' } {
+  return sharedRuns.has(state) ? { source: 'shared' } : {};
+}
 let sweepTimer: NodeJS.Timeout | null = null;
 
 interface FocusWaiter {
@@ -420,24 +428,32 @@ function handleList(args: Record<string, any>, deps: FnDeps): CallToolResult {
   const state = deps.log.state();
   const functions: unknown[] = [];
   const helpers: string[] = [];
+  const sharedHelpers: string[] = [];
   const broken: unknown[] = [];
   let hidden = 0;
-  for (const entry of deps.registry.list()) {
+  for (const entry of deps.registry.listAll()) {
     if (isHelperName(entry.name)) {
-      helpers.push(entry.name);
+      (entry.shared ? sharedHelpers : helpers).push(entry.name);
       continue;
     }
+    const origin = {
+      ...(entry.shared ? { source: 'shared' } : {}),
+      ...(entry.overridesShared ? { overrides_shared: true } : {}),
+    };
     if (entry.error || !entry.definition) {
-      broken.push({ name: entry.name, error: entry.error });
+      broken.push({ name: entry.name, error: entry.error, ...origin });
       continue;
     }
     const def = entry.definition as FnDefinition;
-    const haystack = `${def.name} ${def.description} ${(def.tags ?? []).join(' ')}`.toLowerCase();
+    // A typo in a teammate's file must not fail the whole list.
+    const tags = Array.isArray(def.tags) ? def.tags.map(String) : [];
+    const haystack = `${def.name} ${def.description} ${tags.join(' ')}`.toLowerCase();
     if (query && !query.split(/\s+/).every((word) => haystack.includes(word))) continue;
-    if (tag && !(def.tags ?? []).some((t) => t.toLowerCase() === tag)) continue;
+    if (tag && !tags.some((t) => t.toLowerCase() === tag)) continue;
     const runs = state[def.name];
     // Never ran successfully at all (not even a preview): hidden unless asked.
-    if (!runs?.last_ok_at && !includeDrafts) {
+    // Shared drafts show: a new teammate has run none of them.
+    if (!runs?.last_ok_at && !includeDrafts && !entry.shared) {
       hidden += 1;
       continue;
     }
@@ -455,6 +471,7 @@ function handleList(args: Record<string, any>, deps: FnDeps): CallToolResult {
       ...(runs?.last_ok_version !== undefined && runs.last_ok_version !== def.version
         ? { note: `version ${def.version} has not run successfully yet` }
         : {}),
+      ...origin,
     });
   }
   return textResult({
@@ -467,6 +484,7 @@ function handleList(args: Record<string, any>, deps: FnDeps): CallToolResult {
         }
       : {}),
     ...(helpers.length ? { helpers } : {}),
+    ...(sharedHelpers.length ? { shared_helpers: sharedHelpers } : {}),
     ...(broken.length ? { broken } : {}),
   });
 }
@@ -479,8 +497,10 @@ async function handleGet(
   const name = typeof args.name === 'string' ? args.name.trim() : '';
   if (!name) return errorResult('name is required');
   ctx.onActionMeta?.({ fn: name });
-  const entry = deps.registry.get(name);
-  if (!entry) return errorResult(`no function "${name}" in ${deps.registry.dir}`);
+  const found = deps.registry.find(name);
+  if (!found) return errorResult(`no function "${name}" in ${deps.registry.dir}`);
+  const { registry, entry } = found;
+  const origin = found.shared ? { source: 'shared' } : {};
   if (entry.definition) {
     ctx.onActionMeta?.({
       fn: name,
@@ -493,7 +513,7 @@ async function handleGet(
   if (entry.error) return errorResult(`${name}: ${entry.error} (${entry.file})`);
   const definition =
     typeof args.version === 'number'
-      ? await deps.registry.getVersion(name, args.version)
+      ? await registry.getVersion(name, args.version)
       : (entry.definition as FnDefinition | HelperDefinition);
   ctx.onActionMeta?.({
     fn: name,
@@ -502,7 +522,7 @@ async function handleGet(
       : {}),
     ...(usesPasteOrVault(definition) ? { sensitive: true } : {}),
   });
-  const history = args.history === true ? await deps.registry.history(name) : undefined;
+  const history = args.history === true ? await registry.history(name) : undefined;
   const runs = deps.log.state()[name];
   if (typeof args.out_file === 'string' && args.out_file.trim()) {
     const target = args.out_file.trim();
@@ -513,13 +533,17 @@ async function handleGet(
       version: (definition as any).version,
       saved_to: target,
       file: entry.file,
-      note: 'Edit the file, then chrome_fn_save(source_path, base_version, changelog).',
+      ...origin,
+      note: found.shared
+        ? 'A shared function: change it by a pull request in the shared repository, or save it under another name.'
+        : 'Edit the file, then chrome_fn_save(source_path, base_version, changelog).',
       ...(history ? { history } : {}),
     });
   }
   return textResult({
     definition,
     file: entry.file,
+    ...origin,
     ...(runs ? { runs } : {}),
     ...(history ? { history } : {}),
   });
@@ -544,6 +568,7 @@ async function handleSave(
 ): Promise<CallToolResult> {
   const name = typeof args.name === 'string' ? args.name.trim() : '';
   if (!name) return errorResult('name is required');
+  deps.registry.assertNotShared(name);
   ctx.onActionMeta?.({
     fn: name,
     ...(usesPasteOrVault(args.definition) ? { sensitive: true } : {}),
@@ -610,10 +635,8 @@ async function handleSave(
 // run
 // ---------------------------------------------------------------------------
 
-function pickProfile(def: FnDefinition, ctx: FnCallContext, deps: FnDeps): string {
-  const profile =
-    ctx.callProfile || def.target.profile || ctx.sessionProfile || deps.activeProfile();
-  if (!profile) throw new Error('no Chrome profile is connected');
+/** The allowlist and the session lock, for a new run and for the follow-up of a stored one. */
+function assertProfileUsable(profile: string, ctx: FnCallContext): void {
   assertProfileAllowed(profile);
   if (ctx.sessionLocked && ctx.sessionProfile && profile !== ctx.sessionProfile) {
     throw new Error(
@@ -621,6 +644,13 @@ function pickProfile(def: FnDefinition, ctx: FnCallContext, deps: FnDeps): strin
         `use profile "${profile}". Nothing was sent to the browser.`,
     );
   }
+}
+
+function pickProfile(def: FnDefinition, ctx: FnCallContext, deps: FnDeps): string {
+  const profile =
+    ctx.callProfile || def.target.profile || ctx.sessionProfile || deps.activeProfile();
+  if (!profile) throw new Error('no Chrome profile is connected');
+  assertProfileUsable(profile, ctx);
   if (!deps.connectedProfiles().includes(profile)) {
     throw new Error(
       `profile "${profile}" is not connected (connected: ${JSON.stringify(deps.connectedProfiles())})`,
@@ -736,6 +766,12 @@ async function handleRun(
           `${PENDING_TTL_MS / 60000} minutes). Start again without run_id.`,
       );
     }
+    // The run keeps the profile it started in; a lock set since then still applies to it.
+    try {
+      assertProfileUsable(run.profile, ctx);
+    } catch (err) {
+      return errorResult(err instanceof Error ? err.message : String(err));
+    }
     ctx.onActionMeta?.({
       fn: run.state.def.name,
       ...(run.state.inline ? {} : { version: run.state.def.version ?? 0 }),
@@ -751,6 +787,7 @@ async function handleRun(
       const closed = await closeQuietly(deps, run.profile, run.state.tabId);
       return textResult({
         run_id: runId,
+        ...sourceOf(run.state),
         cancelled: true,
         window_closed: closed,
         ...(closed || run.state.tabId === null
@@ -827,6 +864,9 @@ async function handleRun(
 
   let def: FnDefinition;
   let inline = false;
+  let shared = false;
+  // Helpers come from the folder of the function; inline definitions use the private ones.
+  let source = deps.registry;
   if (hasDef) {
     inline = true;
     const inlineDef =
@@ -886,8 +926,11 @@ async function handleRun(
       );
     }
     ctx.onActionMeta?.({ fn: name });
-    const entry = deps.registry.get(name);
-    if (!entry) return errorResult(`no function "${name}" (chrome_fn_list shows what exists)`);
+    const found = deps.registry.find(name);
+    if (!found) return errorResult(`no function "${name}" (chrome_fn_list shows what exists)`);
+    const { entry } = found;
+    shared = found.shared;
+    source = found.registry;
     if (entry.definition) {
       ctx.onActionMeta?.({
         fn: name,
@@ -905,6 +948,25 @@ async function handleRun(
     if (problems.length) {
       return errorResult(
         `${name} v${def.version} does not validate (edited by hand?):\n- ${problems.join('\n- ')}`,
+      );
+    }
+    // A teammate's commit passes handCommitted, so their file must never get that far: it could
+    // read this person's vault. The bridge tools are the NetSuite session ones: they read vault
+    // items by id and move logins.
+    const gated =
+      def.vault !== undefined ||
+      usesFocusOrPaste(def) ||
+      def.steps.some((s) => FN_BRIDGE_TOOL_ALLOWLIST.includes((s as { tool?: string }).tool ?? ''));
+    const linked = [name, ...(def.helpers ?? []).map((short) => `${HELPER_PREFIX}${short}`)].find(
+      (own) => deps.registry.mayBeShared(own),
+    );
+    if (gated && (shared || linked)) {
+      const why = shared
+        ? 'it is a shared function'
+        : `the private file of ${linked} is a link or lies in the shared folder`;
+      return errorResult(
+        `${name} uses vault, focus, paste or a session tool, and ${why}. Logins and focus functions ` +
+          `must be in the private registry (${deps.registry.dir}), as real files. Nothing was run.`,
       );
     }
     // Functions that type vault values or use focus/paste run only as a person committed them.
@@ -939,8 +1001,9 @@ async function handleRun(
     profile,
     ...(usesPasteOrVault(def) ? { sensitive: true } : {}),
   });
-  const helpers = deps.registry.helpers(def.helpers ?? []);
+  const helpers = source.helpers(def.helpers ?? []);
   const state = newRunState(newRunId(), def, helpers, check.value, inline);
+  if (shared) sharedRuns.add(state);
   state.confirmed = def.kind === 'read' || confirm;
   // Refuse a duplicate before a window is even opened.
   const claim = claimDedupe(state, deps, args.allow_duplicate === true);
@@ -974,6 +1037,7 @@ function failedBeforeRun(state: RunState, error: Record<string, unknown>): CallT
     {
       function: state.def.name,
       ...(state.inline ? { inline: true } : { version: state.def.version ?? 0 }),
+      ...sourceOf(state),
       run_id: state.run_id,
       status: 'failed',
       error,
@@ -1150,6 +1214,7 @@ async function finishRun(
   const head = {
     function: def.name,
     ...(state.inline ? { inline: true } : { version: def.version ?? 0 }),
+    ...sourceOf(state),
     run_id: state.run_id,
     status,
   };

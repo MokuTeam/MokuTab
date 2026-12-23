@@ -568,8 +568,7 @@ function buildRegistryCoverageMap(
     return { exactNavMap, fallbackHostPathMap, pathOnlyMap };
   }
   try {
-    const reader = registry ?? new FnRegistry();
-    const entries: RegistryEntry[] = reader.list();
+    const entries: RegistryEntry[] = registry ? registry.list() : new FnRegistry().listAll();
     for (const entry of entries) {
       if (entry.error || !entry.definition) continue;
       const def = entry.definition as FnDefinition;

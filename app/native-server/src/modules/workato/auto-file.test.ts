@@ -434,7 +434,8 @@ describe('applyAutoFile image results', () => {
     });
 
     // Every file param is read in the bridge; none of them reaches the extension.
-    expect(args).toEqual({});
+    // The image block the file is written from has to be asked for.
+    expect(args).toEqual({ storeBase64: true });
 
     const result = applyAutoFile('chrome_screenshot', plan, {
       content: [{ type: 'image' as const, data: PIXEL, mimeType: 'image/png' }],
@@ -444,6 +445,23 @@ describe('applyAutoFile image results', () => {
     expect(result.content).toHaveLength(1);
     expect(result.content[0].type).toBe('text');
     expect(parseSummary(result).image_returned).toBe(false);
+  });
+
+  test('keeps the image out of the reply for storeBase64:false', () => {
+    const outFile = path.join(tmpDir, 'file-only.jpg');
+    const { args, plan } = prepareAutoFileCall('chrome_screenshot', {
+      out_file: outFile,
+      storeBase64: false,
+    });
+    expect(args).toEqual({ storeBase64: true });
+    expect(plan?.noInline).toBe(true);
+    expect(
+      prepareAutoFileCall('chrome_screenshot', {
+        out_file: outFile,
+        storeBase64: false,
+        no_inline: false,
+      }).plan?.noInline,
+    ).toBe(false);
   });
 
   test('does not spill a screenshot without being asked', () => {

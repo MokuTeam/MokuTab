@@ -1,3 +1,4 @@
+import { checkTabAdmission, recordTabCreation } from '../tab-admission';
 import { createErrorResponse, ToolResult } from '@/common/tool-handler';
 import { BaseBrowserToolExecutor, getTabOrThrow } from '../base-browser';
 import { TOOL_NAMES } from '@mokuhub/mokutab-shared';
@@ -814,7 +815,9 @@ class NetworkCaptureStartTool extends BaseBrowserToolExecutor {
         } else {
           // Create new tab
           console.log(`NetworkCaptureV2: Creating new tab with URL: ${targetUrl}`);
+          checkTabAdmission(args);
           tabToOperateOn = await chrome.tabs.create({ url: targetUrl, active: true });
+          recordTabCreation(args, tabToOperateOn.id);
 
           // Wait for page to load
           await new Promise((resolve) => setTimeout(resolve, 1000));

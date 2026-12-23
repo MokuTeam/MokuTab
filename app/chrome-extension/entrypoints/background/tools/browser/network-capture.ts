@@ -1,5 +1,6 @@
 import { createErrorResponse, ToolResult } from '@/common/tool-handler';
 import { BaseBrowserToolExecutor } from '../base-browser';
+import { forwardTabAdmission } from '../tab-admission';
 import { TOOL_NAMES } from '@mokuhub/mokutab-shared';
 import { networkCaptureStartTool, networkCaptureStopTool } from './network-capture-web-request';
 import { networkDebuggerStartTool, networkDebuggerStopTool } from './network-capture-debugger';
@@ -133,13 +134,15 @@ class NetworkCaptureTool extends BaseBrowserToolExecutor {
     const delegate = wantBody ? networkDebuggerStartTool : networkCaptureStartTool;
     const backend: NetworkCaptureBackend = wantBody ? 'debugger' : 'webRequest';
 
-    const result = await delegate.execute({
-      tabId: args.tabId,
-      url: args.url,
-      maxCaptureTime: args.maxCaptureTime,
-      inactivityTimeout: args.inactivityTimeout,
-      includeStatic: args.includeStatic,
-    });
+    const result = await delegate.execute(
+      forwardTabAdmission(args, {
+        tabId: args.tabId,
+        url: args.url,
+        maxCaptureTime: args.maxCaptureTime,
+        inactivityTimeout: args.inactivityTimeout,
+        includeStatic: args.includeStatic,
+      }),
+    );
 
     return decorateJsonResult(result, { backend, needResponseBody: wantBody });
   }

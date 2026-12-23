@@ -1,3 +1,4 @@
+import { checkTabAdmission, recordTabCreation } from '../tab-admission';
 import { createErrorResponse, ToolResult } from '@/common/tool-handler';
 import { BaseBrowserToolExecutor, getTabOrThrow } from '../base-browser';
 import { TOOL_NAMES } from '@mokuhub/mokutab-shared';
@@ -93,7 +94,9 @@ class WebFetcherTool extends BaseBrowserToolExecutor {
         } else {
           // Create new tab with the URL
           console.log(`No existing tab found with URL: ${url}, creating new tab`);
+          checkTabAdmission(args);
           tab = await chrome.tabs.create({ url, active: background ? false : true });
+          recordTabCreation(args, tab.id);
 
           // Wait for page to load
           console.log('Waiting for page to load...');

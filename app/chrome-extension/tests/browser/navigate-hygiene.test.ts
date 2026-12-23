@@ -1,4 +1,7 @@
 import { beforeEach, describe, expect, test, vi } from 'vitest';
+import { handleCallTool } from '@/entrypoints/background/tools';
+import { networkCaptureStartTool } from '@/entrypoints/background/tools/browser/network-capture-web-request';
+import { networkDebuggerStartTool } from '@/entrypoints/background/tools/browser/network-capture-debugger';
 import { navigateTool } from '@/entrypoints/background/tools/browser/common';
 import { agentTabInfo, closeAgentTab } from '@/entrypoints/background/agent-tabs';
 
@@ -32,6 +35,85 @@ describe('navigate reporting for tab hygiene', () => {
         tabs: [{ id: 402, windowId: 20, url: opts.url }],
       })),
     };
+  });
+
+  test('the bridge admission wrapper blocks creation but permits reuse at the cap', async () => {
+    const refusal = 'TabLimit: 1 open or pending, limit 1. Nothing was opened.';
+    const call = (deny?: string) =>
+      handleCallTool({
+        name: '__mokutab_conditional_tab_tool',
+        args: { url: 'https://example.com/new', settle: false, background: true },
+        tabAdmission: { name: 'chrome_navigate', refusal: deny },
+      });
+    const denied = await call(refusal);
+    expect(denied).toMatchObject({ isError: true, content: [{ text: refusal }] });
+    expect(chrome.tabs.create).not.toHaveBeenCalled();
+
+    (chrome.tabs.query as any).mockResolvedValue([
+      { id: 99, windowId: 10, url: 'https://example.com/new' },
+    ]);
+    const reused = await call(refusal);
+    expect(reused.isError).toBe(false);
+    expect(reused).not.toHaveProperty('admitted_tab_ids');
+    expect(chrome.tabs.create).not.toHaveBeenCalled();
+
+    (chrome.tabs.query as any).mockResolvedValue([]);
+    const opened = await call();
+    expect(opened).toMatchObject({ isError: false, admitted_tab_ids: [401] });
+  });
+
+  test.each([false, true])(
+    'capture body %s refuses creation, permits reuse, and reports opens',
+    async (needResponseBody) => {
+      const refusal = 'TabLimit: Nothing was opened.';
+      const backend = needResponseBody ? networkDebuggerStartTool : networkCaptureStartTool;
+      // Keep the genuine tab selection and creation, without installing capture listeners.
+      const start = vi.spyOn(backend as any, 'startCaptureForTab').mockResolvedValue(undefined);
+      try {
+        const call = (deny?: string) =>
+          handleCallTool({
+            name: '__mokutab_conditional_tab_tool',
+            args: { action: 'start', url: 'https://example.com/new', needResponseBody },
+            tabAdmission: { name: 'chrome_network_capture', refusal: deny },
+          });
+        expect(await call(refusal)).toMatchObject({ isError: true, content: [{ text: refusal }] });
+        expect(chrome.tabs.create).not.toHaveBeenCalled();
+
+        vi.mocked(chrome.tabs.query).mockResolvedValue([
+          { id: 99, windowId: 10 } as chrome.tabs.Tab,
+        ]);
+        const reused = await call(refusal);
+        expect(reused.isError).toBe(false);
+        expect(reused).not.toHaveProperty('admitted_tab_ids');
+        expect(chrome.tabs.create).not.toHaveBeenCalled();
+
+        vi.mocked(chrome.tabs.query).mockResolvedValue([]);
+        expect(await call()).toMatchObject({ isError: false, admitted_tab_ids: [401] });
+      } finally {
+        start.mockRestore();
+      }
+    },
+  );
+
+  test.each([
+    ['chrome_console', { url: 'https://example.com/new' }],
+    ['chrome_get_web_content', { url: 'https://example.com/new' }],
+    ['workato_lcap_page_validate', { page_id: 1 }],
+    ['workato_lcap_page_save', { page_id: 1, content: {} }],
+    [
+      'workato_lcap_widget_patch',
+      { page_id: 1, widget_id: '1234abcd', props: { label: 'Example' } },
+    ],
+  ])('the wrapper refuses a new tab for %s', async (name, args) => {
+    const refusal = 'LowMemory: Nothing was opened.';
+    expect(
+      await handleCallTool({
+        name: '__mokutab_conditional_tab_tool',
+        args,
+        tabAdmission: { name, refusal },
+      }),
+    ).toMatchObject({ isError: true, content: [{ text: refusal }] });
+    expect(chrome.tabs.create).not.toHaveBeenCalled();
   });
 
   test('opening a new tab in an existing window reports tabId, opened_new_tab, opened_tab_ids, and note', async () => {

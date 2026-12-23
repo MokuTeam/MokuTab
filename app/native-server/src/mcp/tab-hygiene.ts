@@ -4,6 +4,7 @@
  * auto-closing.
  */
 
+import { forgetDriverProfile, holdRetiringTab } from './tab-admission';
 import { randomUUID } from 'node:crypto';
 import { NativeMessageType, type TabHygieneSettingPayload } from '@mokuhub/mokutab-shared';
 import { profileActivity } from '../server/profile-activity';
@@ -90,6 +91,7 @@ export function updateProfileRunId(profile: string, runId: string): boolean {
   const previous = profileRunIds.get(profile);
   profileRunIds.set(profile, runId);
   if (previous !== undefined && previous !== runId) {
+    forgetDriverProfile(profile);
     const droppedLeases = bridgeLeases.dropProfile(profile);
     const droppedTracked = bridgeTrackedTabs.dropProfile(profile);
     if (droppedLeases || droppedTracked) scheduleBridgeSweep();
@@ -317,60 +319,71 @@ export async function sweepBridgeTabs(now = Date.now()): Promise<void> {
   return profileActivity.exit(async () => {
     const expiredLeases = bridgeLeases.takeExpired(now, getProfileIdleMs);
     const expiredTracked = bridgeTrackedTabs.takeExpired(now, getProfileIdleMs);
-    scheduleBridgeSweep(now);
+    const releaseSlots = [
+      ...expiredLeases.filter((lease) => !lease.adopted || lease.adoptedTracked),
+      ...expiredTracked,
+    ].map(holdRetiringTab);
+    try {
+      scheduleBridgeSweep(now);
 
-    const tasks: Array<Promise<void>> = [];
+      const tasks: Array<Promise<void>> = [];
 
-    for (const lease of expiredLeases) {
-      // Adopted tabs and Off profiles are forgotten without closing: the tab
-      // stays open, so it goes back to the person.
-      if (lease.adopted || getProfileIdleMs(lease.profile) === null) {
-        tasks.push(releaseTabToPerson(lease.profile, lease.tabId).then(() => undefined));
-        continue;
-      }
-      const runIdBefore = profileRunIds.get(lease.profile);
-      tasks.push(
-        safeAutoCloseTab(lease.profile, lease.tabId, {
-          kind: 'lease',
-          lastUsed: lease.last_used,
-        }).then(async (outcome) => {
-          // Forgotten with the tab open (pinned, kept, visited by the user).
-          if (outcome === 'forget') await releaseTabToPerson(lease.profile, lease.tabId);
-          if (outcome !== 'retry') return;
-          if (profileRunIds.get(lease.profile) !== runIdBefore) return;
-          if (bridgeLeases.get(lease.lease) || bridgeLeases.findByTab(lease.profile, lease.tabId)) {
-            return;
-          }
-          const retryAt = Date.now();
-          const { grace_until: _grace, ...rest } = lease;
-          bridgeLeases.add({ ...rest, last_used: retryAt });
-          scheduleBridgeSweep(retryAt);
-        }),
-      );
-    }
-
-    for (const tracked of expiredTracked) {
-      if (bridgeLeases.findByTab(tracked.profile, tracked.tabId)) continue;
-      if (getProfileIdleMs(tracked.profile) === null) continue;
-      const runIdBefore = profileRunIds.get(tracked.profile);
-      tasks.push(
-        safeAutoCloseTab(tracked.profile, tracked.tabId, {
-          kind: 'tracked',
-          lastUsed: tracked.last_used,
-        }).then(async (outcome) => {
-          if (outcome === 'forget') await releaseTabToPerson(tracked.profile, tracked.tabId);
-          if (outcome !== 'retry') return;
-          if (profileRunIds.get(tracked.profile) !== runIdBefore) return;
-          if (bridgeLeases.findByTab(tracked.profile, tracked.tabId)) return;
-          const retryAt = Date.now();
-          if (bridgeTrackedTabs.restore(tracked, retryAt)) {
+      for (const lease of expiredLeases) {
+        // Adopted tabs and Off profiles are forgotten without closing: the tab
+        // stays open, so it goes back to the person.
+        if (lease.adopted || getProfileIdleMs(lease.profile) === null) {
+          tasks.push(releaseTabToPerson(lease.profile, lease.tabId).then(() => undefined));
+          continue;
+        }
+        const runIdBefore = profileRunIds.get(lease.profile);
+        tasks.push(
+          safeAutoCloseTab(lease.profile, lease.tabId, {
+            kind: 'lease',
+            lastUsed: lease.last_used,
+          }).then(async (outcome) => {
+            // Forgotten with the tab open (pinned, kept, visited by the user).
+            if (outcome === 'forget') await releaseTabToPerson(lease.profile, lease.tabId);
+            if (outcome !== 'retry') return;
+            if (profileRunIds.get(lease.profile) !== runIdBefore) return;
+            if (
+              bridgeLeases.get(lease.lease) ||
+              bridgeLeases.findByTab(lease.profile, lease.tabId)
+            ) {
+              return;
+            }
+            const retryAt = Date.now();
+            const { grace_until: _grace, ...rest } = lease;
+            bridgeLeases.add({ ...rest, last_used: retryAt });
             scheduleBridgeSweep(retryAt);
-          }
-        }),
-      );
-    }
+          }),
+        );
+      }
 
-    if (tasks.length > 0) await Promise.all(tasks);
+      for (const tracked of expiredTracked) {
+        if (bridgeLeases.findByTab(tracked.profile, tracked.tabId)) continue;
+        if (getProfileIdleMs(tracked.profile) === null) continue;
+        const runIdBefore = profileRunIds.get(tracked.profile);
+        tasks.push(
+          safeAutoCloseTab(tracked.profile, tracked.tabId, {
+            kind: 'tracked',
+            lastUsed: tracked.last_used,
+          }).then(async (outcome) => {
+            if (outcome === 'forget') await releaseTabToPerson(tracked.profile, tracked.tabId);
+            if (outcome !== 'retry') return;
+            if (profileRunIds.get(tracked.profile) !== runIdBefore) return;
+            if (bridgeLeases.findByTab(tracked.profile, tracked.tabId)) return;
+            const retryAt = Date.now();
+            if (bridgeTrackedTabs.restore(tracked, retryAt)) {
+              scheduleBridgeSweep(retryAt);
+            }
+          }),
+        );
+      }
+
+      if (tasks.length > 0) await Promise.all(tasks);
+    } finally {
+      for (const release of releaseSlots) release();
+    }
   });
 }
 

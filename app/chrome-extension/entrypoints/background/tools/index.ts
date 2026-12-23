@@ -1,4 +1,5 @@
-import { createErrorResponse } from '@/common/tool-handler';
+import { withTabAdmission } from './tab-admission';
+import { createErrorResponse, type ToolResult } from '@/common/tool-handler';
 import { ERROR_MESSAGES } from '@/common/constants';
 import { moduleOffMessage } from '@mokuhub/mokutab-shared';
 import * as browserTools from './browser';
@@ -164,12 +165,29 @@ export interface ToolCallParam {
   heldTabs?: number[];
   /** True when the bridge classified this tool call as allowed on a held tab. */
   readOnly?: boolean;
+  /** Internal wrapper, required so older extensions cannot ignore a refusal. */
+  tabAdmission?: { name: string; refusal?: string };
 }
 
 /**
  * Handle tool execution
  */
-export const handleCallTool = async (param: ToolCallParam) => {
+export const handleCallTool = async (param: ToolCallParam): Promise<ToolResult> => {
+  if (param.name === '__mokutab_conditional_tab_tool' && param.tabAdmission) {
+    const { name, refusal } = param.tabAdmission;
+    const state = { refusal, refused: false, opened: [] as number[] };
+    const result = await dispatchTool({
+      ...param,
+      name,
+      args: withTabAdmission(param.args, state),
+    });
+    if (state.refused) return createErrorResponse(refusal);
+    return state.opened.length ? { ...result, admitted_tab_ids: state.opened } : result;
+  }
+  return dispatchTool(param);
+};
+
+async function dispatchTool(param: ToolCallParam): Promise<ToolResult> {
   setLeasedTabs(param.leasedTabs);
   if (Array.isArray(param.heldTabs)) {
     setHeldTabs(param.heldTabs);
@@ -202,7 +220,7 @@ export const handleCallTool = async (param: ToolCallParam) => {
     });
   }
   return executeTool(tool, param, owner);
-};
+}
 
 async function executeTool(tool: any, param: ToolCallParam, owner?: ExtensionModule) {
   try {

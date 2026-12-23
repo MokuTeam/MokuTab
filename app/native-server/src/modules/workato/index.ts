@@ -116,6 +116,19 @@ function prepare(name: string, args: JsonObject, profile?: string | null): Prepa
 }
 
 export const workatoModule: BridgeModule = {
+  opensTab(name, args) {
+    switch (name) {
+      case 'workato_lcap_page_validate':
+        return typeof args.page_id === 'number';
+      case 'workato_lcap_page_save':
+      case 'workato_lcap_widget_patch':
+        return (
+          !args.skip_render_check && 'Pass skip_render_check: true to save without a render check.'
+        );
+      default:
+        return false;
+    }
+  },
   id: WORKATO_MODULE.id,
   title: WORKATO_MODULE.title,
   tools: WORKATO_MODULE.tools,
