@@ -25,6 +25,7 @@ import {
   consumeBeforeUnloadAccepted,
   ensureDialogWatch,
   getDialog,
+  onDialogOpened,
   pingTab,
   isTakenByPerson,
   prepareAgentTabForUnload,
@@ -134,6 +135,38 @@ export function assertNoOpenDialog(tabId: number): void {
 export function openDialog(tabId: number): { type: string; message: string } | null {
   const dialog = getDialog(tabId);
   return dialog?.confirmed ? { type: dialog.type, message: dialog.message } : null;
+}
+
+/**
+ * assertNoOpenDialog, with the dialog watch armed for what comes next: a dialog
+ * the work opens is reported and stays answerable.
+ */
+export async function watchForDialog(tabId: number): Promise<void> {
+  assertNoOpenDialog(tabId);
+  await ensureDialogWatch(tabId);
+  assertNoOpenDialog(tabId);
+}
+
+/**
+ * Run work that a JS dialog would block (a script, a capture). Rejects with
+ * DialogOpenError at once, instead of at the work's own timeout, when a dialog
+ * is open already (nothing was started) or opens while the work runs
+ * (openedByAction). The work itself is not cancelled: it goes on when the
+ * dialog is answered, and its late outcome is dropped.
+ */
+export async function runUnlessDialog<T>(tabId: number, run: () => Promise<T>): Promise<T> {
+  await watchForDialog(tabId);
+  let stop: () => void = () => undefined;
+  const opened = new Promise<never>((_, reject) => {
+    stop = onDialogOpened(tabId, ({ type, message }) =>
+      reject(new DialogOpenError(tabId, { type, message }, true)),
+    );
+  });
+  try {
+    return await Promise.race([run(), opened]);
+  } finally {
+    stop();
+  }
 }
 
 // ---------------------------------------------------------------------------

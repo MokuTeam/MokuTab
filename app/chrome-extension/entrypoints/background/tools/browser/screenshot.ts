@@ -12,6 +12,8 @@ import {
 import { screenshotContextManager } from '@/utils/screenshot-context';
 import { promoteToOwnWindow } from '../../agent-tabs';
 import { heldByPersonToolResult, isHeldTab } from '../../held-tabs';
+import { pingTab, probeDialog } from './dialog-tracker';
+import { DialogOpenError, openDialog, runUnlessDialog } from './settle';
 
 // Screenshot-specific constants
 const SCREENSHOT_CONSTANTS = {
@@ -179,6 +181,39 @@ function notVisibleMessage(tabId: number): string {
   );
 }
 
+function dialogBlocksCaptureMessage(
+  tabId: number,
+  dialog: { type: string; message: string },
+): string {
+  return (
+    `A JS ${dialog.type} dialog is open on tab ${tabId}: "${dialog.message}". ` +
+    'The page cannot be captured until it is answered: call chrome_handle_dialog (accept or ' +
+    'dismiss), then take the screenshot again. The tab was not moved.'
+  );
+}
+
+/** How long a page may take to answer before a capture gives up on moving its tab. */
+const PROMOTE_PING_TIMEOUT_MS = 3000;
+
+/**
+ * Why a hidden tab must stay where it is, or null when it may move. A capture
+ * in a window of its own needs a page that runs scripts. One that waits for a
+ * JS dialog does not, and the move would only put that dialog in front of the
+ * person.
+ */
+async function moveRefusal(tabId: number): Promise<string | null> {
+  const open = openDialog(tabId);
+  if (open) return dialogBlocksCaptureMessage(tabId, open);
+  if ((await pingTab(tabId, PROMOTE_PING_TIMEOUT_MS)) !== 'blocked') return null;
+  const found = await probeDialog(tabId);
+  if (found?.confirmed) return dialogBlocksCaptureMessage(tabId, found);
+  return (
+    `The page on tab ${tabId} does not answer (it is busy, or a JS dialog is open), so it cannot ` +
+    'be captured now. The tab was not moved to a window of its own. If a dialog is open, answer ' +
+    'it with chrome_handle_dialog; else try again later.'
+  );
+}
+
 /** Time for a tab that just got its own window to paint before captureVisibleTab. */
 const PROMOTE_PAINT_DELAY_MS = 400;
 
@@ -245,6 +280,9 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
       );
     }
 
+    const open = openDialog(tab.id!);
+    if (open) return createErrorResponse(dialogBlocksCaptureMessage(tab.id!, open));
+
     let finalImageDataUrl: string | undefined;
     let finalImageWidthCss: number | undefined;
     let finalImageHeightCss: number | undefined;
@@ -265,6 +303,8 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
     let targetVisible = await isTabVisible(tab);
     let movedToWindow: number | undefined;
     if (!targetVisible && (fullPage || selector)) {
+      const refusal = await moveRefusal(tab.id!);
+      if (refusal) return createErrorResponse(refusal);
       try {
         const promoted = await promoteHiddenTab(tab.id!);
         if (!promoted) return createErrorResponse(notVisibleMessage(tab.id!));
@@ -288,7 +328,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
         try {
           const tabId = tab.id!;
           const { cdpSessionManager } = await import('@/utils/cdp-session-manager');
-          await cdpSessionManager.withSession(tabId, 'screenshot', async () => {
+          const capture = async () => {
             const metrics: any = await cdpSessionManager.sendCommand(
               tabId,
               'Page.getLayoutMetrics',
@@ -311,14 +351,22 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
             finalImageDataUrl = `data:image/png;base64,${base64Data}`;
             finalImageWidthCss = Math.round(viewport.clientWidth || 800);
             finalImageHeightCss = Math.round(viewport.clientHeight || 600);
-          });
+          };
+          await runUnlessDialog(tabId, () =>
+            cdpSessionManager.withSession(tabId, 'screenshot', capture),
+          );
         } catch (e) {
+          if (e instanceof DialogOpenError) {
+            return createErrorResponse(dialogBlocksCaptureMessage(tab.id!, e.dialog));
+          }
           if (!targetVisible) {
             // The helper path below shoots the visible tab, so it can only take
             // over once this tab is the visible one. Never move a held tab.
             if (isHeldTab(tab.id)) {
               return heldByPersonToolResult();
             }
+            const refusal = await moveRefusal(tab.id!);
+            if (refusal) return createErrorResponse(refusal);
             const reason = e instanceof Error ? e.message : String(e);
             let promoted: { tab: chrome.tabs.Tab; windowId: number } | null = null;
             try {

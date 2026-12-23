@@ -1303,8 +1303,9 @@ describe('ViewerCaptureManager', () => {
       url: 'https://example.com/hidden',
       title: 'Hidden',
     }));
-    sendCommandMock.mockImplementationOnce(async () => {
-      throw new Error('cdp capture failed');
+    sendCommandMock.mockImplementation(async (_target: any, method: string) => {
+      if (method === 'Page.getLayoutMetrics') throw new Error('cdp capture failed');
+      return {};
     });
     const hiddenShotFallback = await handleCallTool({
       name: 'chrome_screenshot',

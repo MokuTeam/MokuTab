@@ -1,6 +1,6 @@
 import { createErrorResponse } from '@/common/tool-handler';
 import { ERROR_MESSAGES } from '@/common/constants';
-import { moduleOffMessage } from '@mokuhub/mokutab-shared';
+import { moduleOffMessage, TOOL_NAMES } from '@mokuhub/mokutab-shared';
 import * as browserTools from './browser';
 import { EXTENSION_MODULES } from '../modules';
 import { moduleEnabled, type ExtensionModule } from '../extension-module';
@@ -10,6 +10,7 @@ import { hasHeldTabs, heldByPersonToolResult, isHeldTab, setHeldTabs } from '../
 import { getOwnerSetTabIds } from '../owner-tabs';
 import { findNavigateCandidateTab } from './browser/common';
 import { activeNetworkCaptureTabIds } from './browser/network-capture';
+import { DialogOpenError, openDialog } from './browser/settle';
 
 const toolsMap = new Map<string, any>(
   Object.values(browserTools as Record<string, any>).map((tool: any) => [tool.name, tool]),
@@ -32,6 +33,23 @@ const NON_TAB_ACTING_TOOLS = new Set([
   'chrome_handle_download',
   'chrome_lease_tab',
   'chrome_release_tab',
+]);
+
+/**
+ * Core tools that get no answer from a page while a JS dialog is open on it.
+ * They are refused at once, with the dialog, instead of hanging until their
+ * timeout. Tools with a check of their own (input, snapshot, chrome_javascript,
+ * chrome_screenshot, chrome_console) are not listed.
+ */
+const BLOCKED_BY_DIALOG = new Set<string>([
+  TOOL_NAMES.BROWSER.READ_PAGE,
+  TOOL_NAMES.BROWSER.WEB_FETCHER,
+  TOOL_NAMES.BROWSER.FIND_ELEMENTS,
+  TOOL_NAMES.BROWSER.SEARCH_PAGE,
+  TOOL_NAMES.BROWSER.SNAPSHOT_WAIT_FOR,
+  TOOL_NAMES.BROWSER.NETWORK_REQUEST,
+  TOOL_NAMES.BROWSER.FETCH_TO_FILE,
+  TOOL_NAMES.BROWSER.FILE_UPLOAD,
 ]);
 
 async function activeTabIdInWindow(windowId?: unknown): Promise<number | null> {
@@ -197,6 +215,10 @@ export const handleCallTool = async (param: ToolCallParam) => {
       // Re-check inside the per-tab queue in case take landed while this call waited.
       if (param.readOnly !== true && isHeldTab(tabId)) {
         return Promise.resolve(heldByPersonToolResult());
+      }
+      const dialog = BLOCKED_BY_DIALOG.has(param.name) ? openDialog(tabId) : null;
+      if (dialog) {
+        return Promise.resolve(createErrorResponse(new DialogOpenError(tabId, dialog).message));
       }
       return executeTool(tool, param, owner);
     });

@@ -339,6 +339,25 @@ export function consumeBeforeUnloadAccepted(tabId: number): boolean {
   return beforeUnloadAccepted.delete(tabId);
 }
 
+/** Callers waiting on work that a dialog on the tab would block. */
+const dialogListeners = new Map<number, Set<(dialog: TrackedDialog) => void>>();
+
+/** Call `listener` when Chrome reports a dialog opening on the tab. Returns the unsubscribe. */
+export function onDialogOpened(
+  tabId: number,
+  listener: (dialog: TrackedDialog) => void,
+): () => void {
+  const listeners = dialogListeners.get(tabId) ?? new Set();
+  listeners.add(listener);
+  dialogListeners.set(tabId, listeners);
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size === 0 && dialogListeners.get(tabId) === listeners) {
+      dialogListeners.delete(tabId);
+    }
+  };
+}
+
 /** chrome.debugger.onEvent handler: CDP dialog events from any of our sessions. */
 export function handleDebuggerEvent(
   source: chrome.debugger.Debuggee,
@@ -362,12 +381,9 @@ export function handleDebuggerEvent(
         .catch(() => undefined);
       return;
     }
-    dialogs.set(tabId, {
-      type,
-      message,
-      confirmed: true,
-      at: Date.now(),
-    });
+    const dialog: TrackedDialog = { type, message, confirmed: true, at: Date.now() };
+    dialogs.set(tabId, dialog);
+    for (const listener of [...(dialogListeners.get(tabId) ?? [])]) listener(dialog);
   } else if (method === 'Page.javascriptDialogClosed') {
     dialogs.delete(tabId);
   }

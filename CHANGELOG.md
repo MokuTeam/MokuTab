@@ -6,8 +6,14 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) co
 
 ## Unreleased
 
+### Changed
+
+- **`chrome_javascript` returns as soon as a JS dialog opens.** A call that opens an `alert`, `confirm` or `prompt`, or that runs while one is open, used to wait for its whole timeout (61 s by default) and then report a plain timeout. It now fails at once with `error_detail.kind` `dialog_open` and the type and message of the dialog, and points to `chrome_handle_dialog`. Code that is stopped halfway goes on once the dialog is answered, but its return value is lost; with `async_job:true` the value is kept, and a poll answers `busy` with the `dialog` until it is answered. A caller that answered the dialog in parallel to get the return value of the same call needs `async_job:true` now.
+
 ### Fixed
 
+- **A screenshot no longer puts a JS dialog in front of the person.** `chrome_screenshot` of a leased tab whose page had an `alert`, `confirm` or `prompt` open moved the tab out of the minimized agents window into a visible window of its own: at once with `fullPage` or `selector`, after 30 s for a plain capture. It now fails at once, names the dialog and leaves the tab where it is. The same goes for a dialog that opens during the capture, and for a page that does not answer at all. `chrome_computer` with `action:"screenshot"` behaves the same way.
+- **Page tools answer at once while a JS dialog is open.** `chrome_read_page`, `chrome_get_web_content`, `chrome_find_elements`, `chrome_search_page`, `chrome_snapshot_wait_for`, `chrome_network_request`, `chrome_fetch_to_file`, `chrome_upload_file`, `chrome_console` (not its buffer mode) and the `zoom` action of `chrome_computer` hung for 30 s or more on such a tab. They now fail at once with the type and message of the dialog and point to `chrome_handle_dialog`, as the click, fill and key tools already did.
 - **`chrome_fn_run` follow-ups respect the session lock.** A run continued with `run_id` (confirm, resume or cancel) used the profile it started in without checking the lock set by `chrome_switch_profile`, so a preview made in `work` could still be committed after the session was locked to `agent`. The follow-up now fails with `ProfileLocked`, keeps the run, and also rechecks the profile allowlist.
 - **The welcome page opens once per profile.** Chrome reports an extension loaded with `--load-extension` as a new install on every browser start, so each start opened another welcome tab and session restore piled them up. A flag in `chrome.storage.local` now decides. A profile that gets the extension as an update never sees the page; one that loads it from the command line sees it once more after the update, then never again.
 

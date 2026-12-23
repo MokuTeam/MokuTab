@@ -17,6 +17,8 @@
  * - Output truncation (configurable max bytes)
  * - Timeout handling
  * - Detailed error classification
+ * - A JS dialog (alert/confirm/prompt) that is open, or that opens during the
+ *   run, ends the wait at once with error kind `dialog_open`
  */
 
 import { createErrorResponse, ToolResult } from '@/common/tool-handler';
@@ -25,6 +27,8 @@ import { TOOL_NAMES } from '@mokuhub/mokutab-shared';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
 import { resolveElement } from './snapshot/element-actions';
 import { sendCommand as snapshotSendCommand } from './snapshot/debugger-session';
+import { ensureDialogWatch } from './dialog-tracker';
+import { DialogOpenError, openDialog, runUnlessDialog, watchForDialog } from './settle';
 import {
   DEFAULT_MAX_OUTPUT_BYTES,
   formatRawOutput,
@@ -56,6 +60,7 @@ type ExecutionEngine = 'cdp' | 'scripting';
 type ErrorKind =
   | 'debugger_conflict'
   | 'foreign_extension_page'
+  | 'dialog_open'
   | 'timeout'
   | 'syntax_error'
   | 'runtime_error'
@@ -90,6 +95,13 @@ interface ExecutionError {
     lineNumber?: number;
     columnNumber?: number;
   };
+  /** dialog_open: the dialog to answer. */
+  dialog?: OpenDialog;
+}
+
+interface OpenDialog {
+  type: string;
+  message: string;
 }
 
 interface ExecutionMetrics {
@@ -103,6 +115,8 @@ interface JavaScriptToolResult {
   job_id?: string;
   state?: JobState;
   message?: string;
+  /** A job poll: the JS dialog the page waits on. */
+  dialog?: OpenDialog;
   job_ms?: number;
   result?: string;
   truncated?: boolean;
@@ -227,6 +241,26 @@ function foreignExtensionFailure(url?: string): ExecutionFailure {
       kind: 'foreign_extension_page',
       message: FOREIGN_EXTENSION_HINT,
       details: url ? { url: url.split(/[?#]/)[0] } : undefined,
+    },
+  };
+}
+
+/** The answer for code that a JS dialog kept from running, or stopped halfway. */
+function dialogOpenFailure({ dialog, openedByAction }: DialogOpenError): ExecutionFailure {
+  const { type, message } = dialog;
+  const next = openedByAction
+    ? 'It opened while the code was running. The code was NOT cancelled: it goes on once the ' +
+      'dialog is answered, but its return value is lost. Answer the dialog with ' +
+      'chrome_handle_dialog (accept or dismiss) and check the resulting state; do not run the ' +
+      'code again. To keep the return value of code that opens a dialog, start it with async_job:true.'
+    : 'Nothing was run. Answer it with chrome_handle_dialog (accept or dismiss) first.';
+  return {
+    ok: false,
+    engine: 'cdp',
+    error: {
+      kind: 'dialog_open',
+      message: `A JS ${type} dialog is open on the page: "${message}". ${next}`,
+      dialog: { type, message },
     },
   };
 }
@@ -597,7 +631,13 @@ interface PageJobEntry {
 }
 
 type JobOutcome =
-  | { ok: true; state: 'running' | 'busy'; message?: string; jobMs?: number }
+  | {
+      ok: true;
+      state: 'running' | 'busy';
+      message?: string;
+      dialog?: OpenDialog;
+      jobMs?: number;
+    }
   | { ok: true; state: 'done'; output: SanitizedOutput; jobMs?: number; reread?: boolean }
   | { ok: false; state?: 'error' | 'lost'; error: ExecutionError; jobMs?: number };
 
@@ -895,6 +935,9 @@ async function pollJob(
       },
     };
   }
+  // Not awaited: a page busy with the job answers the watch late or never, and
+  // a dialog it opens is reported all the same.
+  void ensureDialogWatch(tabId);
   // One debugger session for the whole wait: the probes inside only add a
   // reference to it, so a long wait_ms does not attach and detach per probe.
   let outcome: JobOutcome;
@@ -917,6 +960,18 @@ async function pollJob(
   return outcome;
 }
 
+/** A poll of a page that waits on a JS dialog: no probe gets an answer until then. */
+function jobWaitsOnDialog(dialog: OpenDialog): JobOutcome {
+  return {
+    ok: true,
+    state: 'busy',
+    dialog,
+    message:
+      `The page waits on a JS ${dialog.type} dialog: "${dialog.message}". Answer it with ` +
+      'chrome_handle_dialog (accept or dismiss), then poll again.',
+  };
+}
+
 async function pollJobLoop(
   tabId: number,
   jobId: string,
@@ -932,6 +987,8 @@ async function pollJobLoop(
       startedJobs.delete(jobId);
       return { ok: false, state: 'error', error: startFailure.error };
     }
+    const openBefore = openDialog(tabId);
+    if (openBefore) return jobWaitsOnDialog(openBefore);
     const probe = await probeJob(tabId, jobId);
     let last: JobOutcome;
     if (probe.kind === 'failed') return { ok: false, error: probe.error };
@@ -957,6 +1014,8 @@ async function pollJobLoop(
       return { ok: false, error: alreadyDeliveredError(jobId, tabId) };
     }
     if (probe.kind === 'busy') {
+      const opened = openDialog(tabId);
+      if (opened) return jobWaitsOnDialog(opened);
       last = {
         ok: true,
         state: 'busy',
@@ -1067,6 +1126,7 @@ class JavaScriptTool extends BaseBrowserToolExecutor {
       }
 
       if (asyncJob) {
+        await watchForDialog(tabId);
         const started = await startJob(tabId, code);
         if (!started.ok) {
           return this.buildErrorResponse(
@@ -1083,45 +1143,61 @@ class JavaScriptTool extends BaseBrowserToolExecutor {
         );
       }
 
-      if (args.uids && hasUids) {
-        const withElements = await executeWithElements(tabId, code, args.uids, options);
-        return withElements.ok
-          ? this.buildSuccessResponse(tabId, withElements, startTime)
-          : this.buildErrorResponse(tabId, withElements, startTime);
-      }
-
-      const warnings: string[] = [];
-
-      // Try CDP execution first
-      const cdpResult = await executeViaCdp(tabId, code, options);
-
-      if (cdpResult.ok) {
-        return this.buildSuccessResponse(tabId, cdpResult, startTime);
-      }
-
-      // If not a debugger conflict, return the CDP error
-      if (cdpResult.error.kind !== 'debugger_conflict') {
-        return this.buildErrorResponse(tabId, cdpResult, startTime);
-      }
-
-      // Debugger conflict - fallback to scripting API
-      warnings.push(
-        'Debugger is busy (DevTools or another extension attached). Falling back to chrome.scripting.executeScript (runs in ISOLATED world, not page context).',
+      return await runUnlessDialog(tabId, () =>
+        this.run(tabId, code, hasUids ? args.uids : undefined, options, startTime),
       );
-
-      const scriptingResult = await executeViaScripting(tabId, code, options);
-
-      if (scriptingResult.ok) {
-        return this.buildSuccessResponse(tabId, scriptingResult, startTime, warnings);
-      }
-
-      return this.buildErrorResponse(tabId, scriptingResult, startTime, warnings);
     } catch (error) {
+      if (error instanceof DialogOpenError) {
+        return this.buildErrorResponse(error.tabId, dialogOpenFailure(error), startTime);
+      }
       console.error('JavaScriptTool.execute error:', error);
       return createErrorResponse(
         `JavaScript tool error: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
+  }
+
+  /** Run the code once and answer: over CDP, else with the scripting API. */
+  private async run(
+    tabId: number,
+    code: string,
+    uids: number[] | undefined,
+    options: ExecutionOptions,
+    startTime: number,
+  ): Promise<ToolResult> {
+    if (uids) {
+      const withElements = await executeWithElements(tabId, code, uids, options);
+      return withElements.ok
+        ? this.buildSuccessResponse(tabId, withElements, startTime)
+        : this.buildErrorResponse(tabId, withElements, startTime);
+    }
+
+    const warnings: string[] = [];
+
+    // Try CDP execution first
+    const cdpResult = await executeViaCdp(tabId, code, options);
+
+    if (cdpResult.ok) {
+      return this.buildSuccessResponse(tabId, cdpResult, startTime);
+    }
+
+    // If not a debugger conflict, return the CDP error
+    if (cdpResult.error.kind !== 'debugger_conflict') {
+      return this.buildErrorResponse(tabId, cdpResult, startTime);
+    }
+
+    // Debugger conflict - fallback to scripting API
+    warnings.push(
+      'Debugger is busy (DevTools or another extension attached). Falling back to chrome.scripting.executeScript (runs in ISOLATED world, not page context).',
+    );
+
+    const scriptingResult = await executeViaScripting(tabId, code, options);
+
+    if (scriptingResult.ok) {
+      return this.buildSuccessResponse(tabId, scriptingResult, startTime, warnings);
+    }
+
+    return this.buildErrorResponse(tabId, scriptingResult, startTime, warnings);
   }
 
   private async resolveTargetTab(tabId?: number): Promise<chrome.tabs.Tab | null> {
@@ -1240,6 +1316,7 @@ class JavaScriptTool extends BaseBrowserToolExecutor {
         state: outcome.state,
         job_ms: outcome.jobMs,
         message: outcome.message,
+        dialog: outcome.dialog,
         metrics,
       };
     }

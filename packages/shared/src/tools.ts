@@ -446,7 +446,7 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
       'storeBase64:true returns the capture as an MCP image block; the accompanying text block holds metadata only (tabId, url, name, width, height, mimeType, bytes, fileSaved, fullPath), never the base64 payload. ' +
       'storeBase64 and savePng are independent flags: setting both returns the image and writes a PNG to the Downloads folder. ' +
       'out_file writes the image bytes to an absolute path of your choosing and returns a saved_to summary; add no_inline:true to keep the image out of the response. ' +
-      'A hidden tab of the agents window (a leased tab that is not the visible one) is moved to an unfocused window of its own when the capture needs a visible tab (fullPage, selector, or a failed CDP viewport capture); the metadata then carries moved_to_window. A hidden tab outside the agents window is never moved.',
+      'A hidden tab of the agents window (a leased tab that is not the visible one) is moved to an unfocused window of its own when the capture needs a visible tab (fullPage, selector, or a failed CDP viewport capture); the metadata then carries moved_to_window. A hidden tab outside the agents window is never moved, nor is one whose page has a JS dialog open or does not answer: the call then fails and says so.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1321,7 +1321,8 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
     name: CORE_TOOL_NAMES.BROWSER.JAVASCRIPT,
     description:
       'Execute JavaScript code in a browser tab and return the result. Uses CDP Runtime.evaluate with awaitPromise and returnByValue; automatically falls back to chrome.scripting.executeScript if the debugger is busy. Inline output is sanitized (sensitive data redacted) and truncated by default; an explicit out_file gets the returned value itself, unredacted. ' +
-      'For work that outlasts one call (a page busy 40+ s), start it with async_job:true, which returns {job_id, state:"running"} at once, then poll with job_id (+ wait_ms): state is running, busy (the page main thread is blocked, poll again), done (result as usual), error, or lost (the page navigated or reloaded, outcome unknown). A finished job can be read once more within 60 s, then it is dropped. Jobs need CDP (no fallback).',
+      'For work that outlasts one call (a page busy 40+ s), start it with async_job:true, which returns {job_id, state:"running"} at once, then poll with job_id (+ wait_ms): state is running, busy (the page main thread is blocked, poll again), done (result as usual), error, or lost (the page navigated or reloaded, outcome unknown). A finished job can be read once more within 60 s, then it is dropped. Jobs need CDP (no fallback). ' +
+      'A JS dialog (alert, confirm, prompt) that is open or opens during the run ends the call at once with error kind dialog_open and the dialog: answer it with chrome_handle_dialog.',
     inputSchema: {
       type: 'object',
       properties: {

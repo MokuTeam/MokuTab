@@ -89,6 +89,8 @@ describe('chrome_screenshot of a hidden tab', () => {
       set: vi.fn().mockResolvedValue(undefined),
     };
     (chrome.tabs.create as any) = vi.fn().mockResolvedValue({ id: 902 });
+    // A page that answers: only such a tab may move.
+    (chrome as any).scripting = { executeScript: vi.fn().mockResolvedValue([{ result: 1 }]) };
   });
 
   it('keeps refusing a full-page capture of a hidden tab outside the agents window', async () => {
