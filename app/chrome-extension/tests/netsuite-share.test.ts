@@ -685,7 +685,7 @@ describe('work at the same time', () => {
     ]);
     expect(ack).toEqual({ cleared: true });
     // The erase ran first on the flagged marker, or found nothing after the ack: never a crash.
-    expect(['yes', 'unknown']).toContain(again.erased);
+    expect(['yes', 'not_written']).toContain(again.erased);
   });
 
   test('a flag is not written onto a marker that became another lease meanwhile', async () => {
@@ -1063,10 +1063,30 @@ describe('erasing', () => {
     expect(jar).toHaveLength(1);
   });
 
-  test('no marker is unknown: the profile is not ours to erase', async () => {
+  test('no marker and no session in the profile is not_written, nothing is touched', async () => {
+    jar = [cookie('lang', 'en')];
+    expect(await eraseShared({ host: HOST })).toEqual({ erased: 'not_written' });
+    expect(jar).toHaveLength(1);
+  });
+
+  test('no marker and a dead session is not_written, the cookie is left alone', async () => {
     jar = [cookie('JSESSIONID', 'persons-own-session')];
+    fetchState = 'dead';
+    expect(await eraseShared({ host: HOST })).toEqual({ erased: 'not_written' });
+    expect(jar).toHaveLength(1);
+  });
+
+  test('no marker and a live session is unknown: the profile is not ours to erase', async () => {
+    jar = [cookie('JSESSIONID', 'persons-own-session')];
+    fetchState = 'alive';
     expect(await eraseShared({ host: HOST })).toEqual({ erased: 'unknown' });
     expect(jar).toHaveLength(1);
+  });
+
+  test('no marker and a probe that cannot tell is unknown', async () => {
+    jar = [cookie('JSESSIONID', 'persons-own-session')];
+    fetchState = 'unknown';
+    expect(await eraseShared({ host: HOST })).toEqual({ erased: 'unknown' });
   });
 
   test('a dead session is erased and a profile with no cookies is yes', async () => {

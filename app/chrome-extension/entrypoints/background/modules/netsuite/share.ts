@@ -356,11 +356,26 @@ export function eraseShared(payload: any): Promise<EraseResult> {
   return exclusive(() => eraseNow(payload));
 }
 
+/**
+ * No marker for the host (the markers were read): the marker is written before any cookie, so
+ * nothing was written for the lease. That is `not_written` unless the profile holds a live
+ * session of the account (a probe that cannot tell counts as live): then nothing is said.
+ */
+async function withoutMarker(host: string): Promise<Erased> {
+  const before = await jsessionFps(host);
+  if (before.length > 0) {
+    const probe = await probeNsSession({ host }).catch(() => ({ state: 'unknown' as const }));
+    if (probe.state !== 'dead') return 'unknown';
+    if (!(await unchangedSince(host, before))) return 'unknown';
+  }
+  return 'not_written';
+}
+
 async function eraseNow(payload: any): Promise<EraseResult> {
   const host = accountHost(payload);
   const markers = await readMarkers();
   const marker = markers[host];
-  if (!marker) return { erased: 'unknown' };
+  if (!marker) return { erased: await withoutMarker(host) };
   // A job that names its grant is for that grant only: a newer lease in the profile is not touched.
   if (typeof payload?.grant_id === 'string' && payload.grant_id !== marker.grant_id) {
     return { erased: 'unknown' };
