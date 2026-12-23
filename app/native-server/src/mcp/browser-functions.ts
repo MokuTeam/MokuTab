@@ -29,6 +29,7 @@ import {
 import {
   checkParams,
   FN_BRIDGE_TOOL_ALLOWLIST,
+  HELPER_PREFIX,
   isHelperName,
   pausedParams,
   renderTemplate,
@@ -956,13 +957,16 @@ async function handleRun(
       def.vault !== undefined ||
       usesFocusOrPaste(def) ||
       def.steps.some((s) => FN_BRIDGE_TOOL_ALLOWLIST.includes((s as { tool?: string }).tool ?? ''));
-    if (gated && (shared || deps.registry.mayBeShared(name))) {
-      const what = shared
-        ? `${name} is a shared function`
-        : `the private file of ${name} is a link (or lies in the shared folder) and must be a real file; it`;
+    const linked = [name, ...(def.helpers ?? []).map((short) => `${HELPER_PREFIX}${short}`)].find(
+      (own) => deps.registry.mayBeShared(own),
+    );
+    if (gated && (shared || linked)) {
+      const why = shared
+        ? 'it is a shared function'
+        : `the private file of ${linked} is a link or lies in the shared folder`;
       return errorResult(
-        `${what} that uses vault, focus, paste or a session tool. Logins and focus functions must ` +
-          `be in the private registry (${deps.registry.dir}). Nothing was run.`,
+        `${name} uses vault, focus, paste or a session tool, and ${why}. Logins and focus functions ` +
+          `must be in the private registry (${deps.registry.dir}), as real files. Nothing was run.`,
       );
     }
     // Functions that type vault values or use focus/paste run only as a person committed them.

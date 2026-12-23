@@ -2653,7 +2653,7 @@ describe('shared functions folder', () => {
   async function expectLinkRefused() {
     const open = jest.spyOn(browser.driver, 'openTab');
     const run = await call(FN_RUN_TOOL, { name: readFn.name, params: { id: 1 } });
-    expect(body(run)).toMatch(/is a link.*must be a real file.*Nothing was run/);
+    expect(body(run)).toMatch(/is a link.*as real files.*Nothing was run/);
     expect(open).not.toHaveBeenCalled();
   }
 
@@ -2674,6 +2674,20 @@ describe('shared functions folder', () => {
       fs.mkdirSync(deps.registry.dir);
       fs.symlinkSync(path.dirname(target), path.dirname(link));
     }
+    await expectLinkRefused();
+  });
+
+  test('a private session tool function with a helper linked into the shared folder is refused', async () => {
+    const helper = '_helpers.who';
+    await pull(helper, { name: helper, description: 'd', code: 'h.who = () => 1;' });
+    const def = { ...readFn, ...sessionTool, helpers: ['who'] };
+    fs.mkdirSync(deps.registry.dir);
+    await execGit(['init', '-q'], deps.registry.dir);
+    await pull(def.name, def, deps.registry.dir);
+    const link = deps.registry.fileFor(helper);
+    fs.mkdirSync(path.dirname(link), { recursive: true });
+    fs.symlinkSync(new FnRegistry(shared).fileFor(helper), link);
+    await commitPrivate();
     await expectLinkRefused();
   });
 
