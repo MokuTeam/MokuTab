@@ -32,6 +32,7 @@ import { dataDir } from '../data-dir';
 import { readEnv } from '../env';
 
 export const FN_DIR_ENV = 'MOKUTAB_FN_DIR';
+export const SHARED_FN_DIR_ENV = 'MOKUTAB_SHARED_FN_DIR';
 const LOCK_FILE = '.fn-save.lock';
 const LOCK_STALE_MS = 60_000;
 const LOCK_WAIT_MS = 10_000;
@@ -57,6 +58,11 @@ export const MACHINE_IDENTITIES: ReadonlySet<string> = new Set([
 export function defaultRegistryDir(): string {
   const override = readEnv(FN_DIR_ENV);
   return override ? path.resolve(override.trim()) : path.join(dataDir(), 'functions');
+}
+
+export function defaultSharedRegistryDir(): string {
+  const override = readEnv(SHARED_FN_DIR_ENV);
+  return override ? path.resolve(override.trim()) : path.join(dataDir(), 'functions-shared');
 }
 
 export type GitRunner = (args: string[], cwd: string) => Promise<string>;
@@ -102,6 +108,20 @@ export interface RegistryEntry {
   definition?: FnDefinition | HelperDefinition;
   /** The file could not be read or parsed. */
   error?: string;
+}
+
+/** A listed entry of the private folder or of the shared one. */
+export interface ListedEntry extends RegistryEntry {
+  shared?: true;
+  /** A private entry that hides a shared one of the same name. */
+  overridesShared?: true;
+}
+
+export interface FoundEntry {
+  /** The registry the entry came from: its history and helpers. */
+  registry: FnRegistry;
+  entry: RegistryEntry;
+  shared: boolean;
 }
 
 export interface HistoryEntry {
@@ -177,10 +197,16 @@ export class FnRegistry {
    *   sibling bridge process (one per Chrome profile) may move the data dir
    *   to ~/.mokutab while this one runs. A path fixed at construction would
    *   then list nothing and re-create the old directory on the next save.
+   * @param sharedDir How to find the shared folder, a clone of a team
+   *   repository that is only ever read.
+   * @param plainFilesOnly Read only what list() would: a symlink committed to
+   *   the shared repository must not make the bridge read a file elsewhere.
    */
   constructor(
     dir: string | (() => string) = defaultRegistryDir,
     private readonly git: GitRunner = execGit,
+    private readonly sharedDir: () => string = defaultSharedRegistryDir,
+    private readonly plainFilesOnly = false,
   ) {
     this.resolveDir = typeof dir === 'string' ? () => dir : dir;
   }
@@ -244,7 +270,63 @@ export class FnRegistry {
   get(name: string): RegistryEntry | null {
     const file = this.fileFor(name);
     if (!fs.existsSync(file)) return null;
+    if (
+      this.plainFilesOnly &&
+      !(fs.lstatSync(path.dirname(file)).isDirectory() && fs.lstatSync(file).isFile())
+    ) {
+      return null;
+    }
     return this.readEntry(name, file);
+  }
+
+  /** The shared folder, or null when there is none besides the private one. */
+  shared(): FnRegistry | null {
+    const dir = this.sharedDir();
+    try {
+      if (!fs.statSync(dir).isDirectory()) return null;
+      if (fs.existsSync(this.dir) && fs.realpathSync(dir) === fs.realpathSync(this.dir))
+        return null;
+    } catch {
+      return null;
+    }
+    return new FnRegistry(dir, this.git, this.sharedDir, true);
+  }
+
+  /** By name: the private folder first, even when its file is broken. */
+  find(name: string): FoundEntry | null {
+    const own = this.get(name);
+    if (own) return { registry: this, entry: own, shared: false };
+    const registry = this.shared();
+    const entry = registry?.get(name);
+    return registry && entry ? { registry, entry, shared: true } : null;
+  }
+
+  /** list() of both folders; a shared entry hidden by a private one is left out. */
+  listAll(): ListedEntry[] {
+    const own: ListedEntry[] = this.list();
+    let theirs: RegistryEntry[] = [];
+    try {
+      theirs = this.shared()?.list() ?? [];
+    } catch {
+      // An unreadable shared folder must not take the private functions with it.
+    }
+    const byName = new Map(own.map((entry) => [entry.name, entry]));
+    for (const entry of theirs) {
+      const mine = byName.get(entry.name);
+      if (mine) mine.overridesShared = true;
+      else byName.set(entry.name, { ...entry, shared: true });
+    }
+    return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  /** chrome_fn_save never creates a private twin of a shared function on its own. */
+  assertNotShared(name: string): void {
+    if (!isFunctionName(name) && !isHelperName(name)) return;
+    if (!this.find(name)?.shared) return;
+    throw new SaveRefused(
+      `"${name}" is a shared function, which chrome_fn_save does not change. Change it by a pull ` +
+        'request in the shared repository, or save under another name.',
+    );
   }
 
   /** Helper code in the order asked for; a missing helper is an error. */

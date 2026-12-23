@@ -6,6 +6,10 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) co
 
 ## Unreleased
 
+### Added
+
+- **A shared folder of browser functions.** The bridge also reads `<data dir>/functions-shared` (or `MOKUTAB_SHARED_FN_DIR`), a clone of a team repository that you update with `git pull`. Private functions win, the bridge never writes there, and shared functions that use `vault`, focus or paste never run. See [docs/TOOLS.md](docs/TOOLS.md).
+
 ### Fixed
 
 - **`chrome_fn_run` follow-ups respect the session lock.** A run continued with `run_id` (confirm, resume or cancel) used the profile it started in without checking the lock set by `chrome_switch_profile`, so a preview made in `work` could still be committed after the session was locked to `agent`. The follow-up now fails with `ProfileLocked`, keeps the run, and also rechecks the profile allowlist.
