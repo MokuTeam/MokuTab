@@ -12,3 +12,6 @@ import { workatoModule } from './workato';
 import { netsuiteModule } from './netsuite';
 
 export const INSTALLED_MODULES: readonly BridgeModule[] = [workatoModule, netsuiteModule];
+
+/** The `ns-share` command of the netsuite module (cli.ts). */
+export { runNsShare } from './netsuite/share-cli';
