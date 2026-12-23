@@ -10,8 +10,7 @@ import {
   compressImage,
 } from '../../../../utils/image-utils';
 import { screenshotContextManager } from '@/utils/screenshot-context';
-import { isAgentOwnedTab } from '../../agent-tab-registry';
-import { watchDuringCall } from './dialog-tracker';
+import { isAgentTab, watchDuringCall } from './dialog-tracker';
 import { DialogOpenError, openDialog, runUnlessDialog, stopOnDialog } from './settle';
 
 // Screenshot-specific constants
@@ -288,13 +287,10 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
    * Execute screenshot operation
    */
   async execute(args: ScreenshotToolParams): Promise<ToolResult> {
-    const {
-      name = 'screenshot',
-      selector,
-      storeBase64 = false,
-      fullPage = false,
-      savePng = true,
-    } = args;
+    const { name = 'screenshot', selector, storeBase64 = false, fullPage = false } = args;
+    // A PNG in Downloads shows Chrome's download notice to the person, so
+    // without being asked for it is written only when nothing else carries the image.
+    const savePng = args.savePng ?? storeBase64 !== true;
 
     console.log(`Starting screenshot with options:`, args);
 
@@ -376,7 +372,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
       if (!finalImageDataUrl) {
         // Not on a person's visible tab: attaching the debugger there would show
         // Chrome's debugging bar in it.
-        if (!targetVisible || (await isAgentOwnedTab(tab.id!))) {
+        if (!targetVisible || (await isAgentTab(tab.id!))) {
           endWatch = await watchDuringCall(tab.id!);
         }
         // Always inject helper when we need pageDetails

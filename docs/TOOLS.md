@@ -244,9 +244,9 @@ Auto-mode files accumulate under `<tmpdir>/mokutab-results/session-<pid>-<stamp>
 
 #### `chrome_screenshot`
 
-`storeBase64: true` now returns an MCP **image** block plus a small metadata text block (`tabId`, `url`, `name`, `width`, `height`, `mimeType`, `bytes`, `fileSaved`, `fullPath`). The base64 payload never appears in a text block. `storeBase64` and `savePng` compose, where `storeBase64` used to return before the save branch; `fullPage` defaults to false, as the handler always did. `chrome_computer` returns the same envelope for `zoom`, and its `screenshot` action delegates with `savePng: false` so a look at the page does not write a download.
+`storeBase64: true` now returns an MCP **image** block plus a small metadata text block (`tabId`, `url`, `name`, `width`, `height`, `mimeType`, `bytes`, `fileSaved`, `fullPath`). The base64 payload never appears in a text block. `storeBase64` and `savePng` compose. A PNG in the Downloads folder makes Chrome show a download notice to the person, so `savePng` defaults to true only when neither `storeBase64` nor `out_file` is set; `fullPage` defaults to false, as the handler always did. `chrome_computer` returns the same envelope for `zoom`, and its `screenshot` action delegates with `savePng: false` so a look at the page does not write a download.
 
-`out_file` writes the decoded bytes to a path of your choosing, unlike `savePng`, which can only reach Chrome's Downloads folder. It writes the COMPRESSED JPEG the image block carries (scale 0.7, quality 0.8); `savePng` remains the way to get the uncompressed capture. `no_inline: true` leaves the image block out of the response.
+`out_file` writes the decoded bytes to a path of your choosing, unlike `savePng`, which can only reach Chrome's Downloads folder. It works on its own: `storeBase64` is implied. It writes the COMPRESSED JPEG the image block carries (scale 0.7, quality 0.8); `savePng` remains the way to get the uncompressed capture. `no_inline: true` leaves the image block out of the response.
 
 ---
 

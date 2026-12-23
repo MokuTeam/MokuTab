@@ -52,6 +52,39 @@ describe('register-tools image and auto-file wiring', () => {
     ]);
   });
 
+  test('asks the extension for the image when a screenshot names only an out_file', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'router-autofile-'));
+    const outFile = path.join(tmpDir, 'shot.jpg');
+    const sendRequest = stubResponse(undefined);
+    // Like the extension: the image block comes only with storeBase64.
+    sendRequest.mockImplementation((async (_profile: string, call: any) => ({
+      status: 'success',
+      data: {
+        content: [
+          ...(call?.args?.storeBase64 === true
+            ? [{ type: 'image', data: PIXEL, mimeType: 'image/jpeg' }]
+            : []),
+          { type: 'text', text: JSON.stringify({ name: 'shot' }) },
+        ],
+        isError: false,
+      },
+    })) as any);
+    const router = await pinnedRouter();
+
+    const result: any = await router.handleToolCall('chrome_screenshot', {
+      out_file: outFile,
+      no_inline: true,
+    });
+
+    expect(fs.readFileSync(outFile)).toEqual(Buffer.from(PIXEL, 'base64'));
+    expect(JSON.parse(result.content[0].text)).toMatchObject({
+      saved_to: outFile,
+      content_type: 'image/jpeg',
+    });
+
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
   test('writes the screenshot image to out_file and strips the file params from the call', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'router-autofile-'));
     const outFile = path.join(tmpDir, 'shot.jpg');
