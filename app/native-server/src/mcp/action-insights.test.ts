@@ -1626,10 +1626,17 @@ describe('action-insights', () => {
       parsedBig.repeats.some((r: any) => r.coverage_hint === 'maybe covered by cli.flow'),
     ).toBe(true);
 
+    // The shared folder is read too
+    const viaShared = await runCli(['insights', '--days', '365', '--json', '--dir', dir], {
+      MOKUTAB_FN_DIR: makeTempDir(),
+      MOKUTAB_SHARED_FN_DIR: regDir,
+    });
+    expect(viaShared.stdout).toContain('maybe covered by cli.flow');
+
     // 2. --no-registry skips reading MOKUTAB_FN_DIR
     const noRegRes = await runCli(
       ['insights', '--days', '365', '--json', '--dir', dir, '--no-registry'],
-      { MOKUTAB_FN_DIR: regDir },
+      { MOKUTAB_FN_DIR: regDir, MOKUTAB_SHARED_FN_DIR: regDir },
     );
     expect(noRegRes.code).toBe(0);
     const parsedNoReg = JSON.parse(noRegRes.stdout);
