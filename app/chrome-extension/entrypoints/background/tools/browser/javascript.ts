@@ -27,8 +27,8 @@ import { TOOL_NAMES } from '@mokuhub/mokutab-shared';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
 import { resolveElement } from './snapshot/element-actions';
 import { sendCommand as snapshotSendCommand } from './snapshot/debugger-session';
-import { ensureDialogWatch } from './dialog-tracker';
-import { DialogOpenError, openDialog, runUnlessDialog, watchForDialog } from './settle';
+import { watchDuringCall } from './dialog-tracker';
+import { DialogOpenError, openDialog, runUnlessDialog, withDialogWatch } from './settle';
 import {
   DEFAULT_MAX_OUTPUT_BYTES,
   formatRawOutput,
@@ -937,7 +937,7 @@ async function pollJob(
   }
   // Not awaited: a page busy with the job answers the watch late or never, and
   // a dialog it opens is reported all the same.
-  void ensureDialogWatch(tabId);
+  const watch = watchDuringCall(tabId);
   // One debugger session for the whole wait: the probes inside only add a
   // reference to it, so a long wait_ms does not attach and detach per probe.
   let outcome: JobOutcome;
@@ -947,6 +947,8 @@ async function pollJob(
     );
   } catch (error) {
     outcome = { ok: false, error: jobCdpError(error) };
+  } finally {
+    void watch.then((endWatch) => endWatch());
   }
   if (!outcome.ok && outcome.error.kind === 'foreign_extension_page') {
     // The start-path error says "Nothing was run": wrong for a job that may have run.
@@ -1126,8 +1128,7 @@ class JavaScriptTool extends BaseBrowserToolExecutor {
       }
 
       if (asyncJob) {
-        await watchForDialog(tabId);
-        const started = await startJob(tabId, code);
+        const started = await withDialogWatch(tabId, () => startJob(tabId, code));
         if (!started.ok) {
           return this.buildErrorResponse(
             tabId,

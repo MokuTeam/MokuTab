@@ -5,12 +5,15 @@ vi.mock('@/entrypoints/background/tools/browser/snapshot/element-actions', () =>
   resolveElement: async () => ({ uid: 4, backendNodeId: 40, objectId: 'o4' }),
 }));
 
+import { TOOL_MESSAGE_TYPES } from '@/common/message-types';
 import { openAgentTab } from '@/entrypoints/background/agent-tabs';
+import { setHeldTabs } from '@/entrypoints/background/held-tabs';
 import { handleCallTool } from '@/entrypoints/background/tools';
 import {
   __resetBeforeUnloadStateForTest,
   clearDialog,
   handleDebuggerEvent,
+  isDialogWatched,
 } from '@/entrypoints/background/tools/browser/dialog-tracker';
 import { javascriptTool } from '@/entrypoints/background/tools/browser/javascript';
 import { screenshotTool } from '@/entrypoints/background/tools/browser/screenshot';
@@ -26,6 +29,10 @@ const TAB = 902;
 const OTHER_TAB = 903;
 /** Never attached by an earlier test, so another client can hold it. */
 const DEVTOOLS_TAB = 904;
+/** Never opened by an agent. */
+const PERSON_TAB = 905;
+/** Has no debugger session. */
+const DETACHED_TAB = 906;
 const never = () => new Promise<never>(() => undefined);
 
 type Cdp = (method: string, params?: any) => unknown;
@@ -81,8 +88,9 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  clearDialog(TAB);
-  clearDialog(OTHER_TAB);
+  vi.useRealTimers();
+  setHeldTabs([]);
+  for (const id of [TAB, OTHER_TAB, PERSON_TAB, DETACHED_TAB]) clearDialog(id);
   await __resetBeforeUnloadStateForTest();
 });
 
@@ -167,6 +175,17 @@ describe('chrome_javascript and an open dialog', () => {
     expect(payloadOf(result)).toMatchObject({ success: true, engine: 'scripting', result: '5' });
   });
 
+  it('redacts a secret the page shows in a dialog', async () => {
+    openDialogOn(TAB, 'alert', 'token: abcdef1234567890abcdef1234567890');
+
+    const run = await javascriptTool.execute({ tabId: TAB, code: 'return 1' });
+    const shot = await screenshotTool.execute({ name: 's', tabId: TAB });
+
+    expect(payloadOf(run).error.message).toContain('redacted');
+    expect(payloadOf(run).error.dialog.message).toContain('redacted');
+    for (const result of [run, shot]) expect(textOf(result)).not.toContain('abcdef1234567890');
+  });
+
   it('does not start a job behind an open dialog', async () => {
     openDialogOn(TAB);
     const result = await javascriptTool.execute({ tabId: TAB, code: 'return 1', async_job: true });
@@ -208,6 +227,53 @@ describe('chrome_javascript and an open dialog', () => {
   });
 });
 
+describe('the dialog watch after a call', () => {
+  const detached = (tabId: number) =>
+    chromeAny.debugger.detach.mock.calls.some(([target]: any[]) => target.tabId === tabId);
+  const run = (tabId: number, args = {}) =>
+    javascriptTool.execute({ tabId, code: 'return 1', ...args });
+
+  it("lets go of a person's tab with the call", async () => {
+    expect((await run(PERSON_TAB)).isError).toBe(false);
+    expect(detached(PERSON_TAB)).toBe(true);
+    expect(isDialogWatched(PERSON_TAB)).toBe(false);
+
+    chromeAny.debugger.detach.mockClear();
+    await screenshotTool.execute({ name: 's', tabId: PERSON_TAB });
+    expect(detached(PERSON_TAB)).toBe(true);
+
+    chromeAny.debugger.detach.mockClear();
+    const { job_id } = payloadOf(await run(PERSON_TAB, { async_job: true }));
+    expect(detached(PERSON_TAB)).toBe(true);
+
+    chromeAny.debugger.detach.mockClear();
+    await javascriptTool.execute({ tabId: PERSON_TAB, job_id });
+    await tick();
+    expect(detached(PERSON_TAB)).toBe(true);
+    expect(isDialogWatched(PERSON_TAB)).toBe(false);
+  });
+
+  it("keeps a person's tab while the dialog the call opened waits for its answer", async () => {
+    cdp = (method) => {
+      if (method !== 'Runtime.evaluate') return {};
+      setTimeout(() => openDialogOn(PERSON_TAB), 5);
+      return never();
+    };
+    expect(payloadOf(await run(PERSON_TAB)).error.kind).toBe('dialog_open');
+    await tick();
+    expect(isDialogWatched(PERSON_TAB)).toBe(true);
+    expect(detached(PERSON_TAB)).toBe(false);
+  });
+
+  it("keeps an agent's tab", async () => {
+    await openAgentTab({ url: 'https://example.com/' });
+    await tick();
+    expect((await run(TAB)).isError).toBe(false);
+    expect(isDialogWatched(TAB)).toBe(true);
+    expect(detached(TAB)).toBe(false);
+  });
+});
+
 describe('chrome_screenshot of an agents-window tab and an open dialog', () => {
   beforeEach(async () => {
     await openAgentTab({ url: 'https://example.com/' });
@@ -246,19 +312,89 @@ describe('chrome_screenshot of an agents-window tab and an open dialog', () => {
     expect(chromeAny.windows.create).not.toHaveBeenCalled();
   });
 
-  it('leaves the tab in place when the capture fails and the page does not answer', async () => {
-    cdp = (method) => {
-      if (method === 'Page.getLayoutMetrics') throw new Error('no answer');
-      return {};
-    };
-    chromeAny.scripting.executeScript = vi.fn(never);
+  /** Page scripts answer only after `ms` (a busy page), or never. */
+  const answersAfter = (ms: number) => {
+    chromeAny.scripting.executeScript = vi.fn(
+      () => new Promise((resolve) => setTimeout(() => resolve([{ result: 1 }]), ms)),
+    );
+  };
 
-    const result = await screenshotTool.execute({ name: 's', tabId: TAB });
+  it('waits for a slow page without a dialog, then moves its tab', async () => {
+    vi.useFakeTimers();
+    answersAfter(5_000);
+    chromeAny.windows.create.mockResolvedValue({ id: 950 });
 
-    expect(result.isError).toBe(true);
-    expect(textOf(result)).toMatch(/does not answer/);
+    const pending = screenshotTool.execute({ name: 's', tabId: TAB, fullPage: true });
+    await vi.advanceTimersByTimeAsync(4_900);
+    expect(chromeAny.windows.create).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(20_000);
+    await pending;
+
+    expect(chromeAny.windows.create).toHaveBeenCalledWith({ tabId: TAB, focused: false });
+  });
+
+  it('stops waiting for a slow page as soon as a dialog opens on it', async () => {
+    chromeAny.scripting.executeScript = vi.fn(() => {
+      setTimeout(() => openDialogOn(TAB), 5);
+      return never();
+    });
+
+    const result = await screenshotTool.execute({ name: 's', tabId: TAB, fullPage: true });
+
+    expect(textOf(result)).toMatch(/JS confirm dialog is open.*not moved/);
     expect(chromeAny.windows.create).not.toHaveBeenCalled();
   });
+
+  it('leaves the tab in place when the page never answers', async () => {
+    vi.useFakeTimers();
+    chromeAny.scripting.executeScript = vi.fn(never);
+
+    const pending = screenshotTool.execute({ name: 's', tabId: TAB, fullPage: true });
+    await vi.advanceTimersByTimeAsync(20_000);
+    const result = await pending;
+
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toMatch(/did not answer for 15 s/);
+    expect(chromeAny.windows.create).not.toHaveBeenCalled();
+  });
+
+  it('leaves a tab that a person took during the wait', async () => {
+    vi.useFakeTimers();
+    answersAfter(5_000);
+
+    const pending = screenshotTool.execute({ name: 's', tabId: TAB, fullPage: true });
+    await vi.advanceTimersByTimeAsync(1_000);
+    setHeldTabs([TAB]);
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(textOf(await pending)).toContain('held_by_person');
+    expect(chromeAny.windows.create).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['full-page', { fullPage: true }, 'SCREENSHOT_GET_PAGE_DETAILS'],
+    ['selector', { selector: '#save' }, 'SCREENSHOT_GET_PAGE_DETAILS'],
+    ['selector', { selector: '#save' }, 'SCREENSHOT_PREPARE_PAGE_FOR_CAPTURE'],
+  ] as const)(
+    'ends a %s capture %o when a dialog opens at %s, and resets the page',
+    async (_n, extra, at) => {
+      chromeAny.windows.create.mockResolvedValue({ id: 950 });
+      const asked: string[] = [];
+      chromeAny.tabs.sendMessage = vi.fn(async (_tabId: number, message: any) => {
+        asked.push(message.action);
+        if (message.action !== TOOL_MESSAGE_TYPES[at]) return { success: true };
+        openDialogOn(TAB);
+        return never();
+      });
+
+      const result = await screenshotTool.execute({ name: 's', tabId: TAB, ...extra } as any);
+
+      expect(textOf(result)).toMatch(/JS confirm dialog is open.*window of its own now \(950\)/);
+      // Sent, so the page undoes the preparation once the dialog is answered.
+      expect(asked.at(-1)).toBe(TOOL_MESSAGE_TYPES.SCREENSHOT_RESET_PAGE_AFTER_CAPTURE);
+      expect(asked).not.toContain(TOOL_MESSAGE_TYPES.SCREENSHOT_SCROLL_PAGE);
+    },
+  );
 
   it('still moves the tab when the capture fails on a page that answers', async () => {
     cdp = (method) => {
@@ -296,6 +432,19 @@ describe('other tools that need the page to answer', () => {
     expect(result.isError).toBe(true);
     expect(textOf(result)).toMatch(/JS confirm dialog is open.*Inherit password\?/);
     expect(textOf(result)).toMatch(/chrome_handle_dialog/);
+  });
+
+  it('goes on when a person answered the dialog by hand after the session was gone', async () => {
+    // Reported once, then the session ended: no close event comes for it.
+    openDialogOn(DETACHED_TAB);
+    cdp = () => ({ result: { type: 'number', value: 1 } });
+
+    const result = await handleCallTool({
+      name: 'chrome_javascript',
+      args: { tabId: DETACHED_TAB, code: 'return 1' },
+    } as any);
+
+    expect(payloadOf(result)).toMatchObject({ success: true, result: '1' });
   });
 
   it('lets chrome_handle_dialog through, and the tab works again after it', async () => {

@@ -17,6 +17,7 @@
  */
 
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
+import { sanitizeText } from '@/utils/output-sanitizer';
 import {
   hydrateAgentTabRegistry,
   isAgentOwnedTab,
@@ -30,6 +31,7 @@ import { isHeldTab, onHoldStart } from '../../held-tabs';
 
 export interface TrackedDialog {
   type: string;
+  /** Redacted like any page text: it goes into tool results. */
   message: string;
   /** true when CDP reported it; false when the page merely stopped answering. */
   confirmed: boolean;
@@ -368,7 +370,7 @@ export function handleDebuggerEvent(
   if (typeof tabId !== 'number') return;
   if (method === 'Page.javascriptDialogOpening') {
     const type = String(params?.type ?? 'alert');
-    const message = String(params?.message ?? '');
+    const message = sanitizeText(String(params?.message ?? '')).text;
     if (
       type === 'beforeunload' &&
       bridgeHandsTabsBack &&
@@ -582,6 +584,42 @@ export async function ensureDialogWatch(tabId: number): Promise<void> {
     // pingTab/probeDialog, just not answerable by us.
   }
   scheduleWatchRelease(tabId);
+}
+
+/** Session owner that watches a tab for the length of one call. */
+const CALL_WATCH_OWNER = 'dialog-call';
+
+/**
+ * Watch a tab for dialogs while one call works on it. Returns the function
+ * that ends the watch. An agent's tab keeps the idle watch afterwards, so a
+ * dialog its page opens a moment later is still reported. On a person's tab the
+ * debugger goes with the call: it stays only while a dialog that the call saw
+ * is open, because no other client could answer that one. Never throws.
+ */
+export async function watchDuringCall(tabId: number): Promise<() => Promise<void>> {
+  await takenTabsLoaded;
+  const agentTab = !takenByPerson.has(tabId) && (await isAgentOwnedTab(tabId));
+  if (agentTab) await ensureDialogWatch(tabId);
+  try {
+    await cdpSessionManager.attach(tabId, CALL_WATCH_OWNER);
+  } catch {
+    // Another debugger (DevTools) owns the tab: no dialog events here.
+    return async () => undefined;
+  }
+  if (!agentTab) {
+    await Promise.race([
+      cdpSessionManager
+        .sendCommand(tabId, 'Page.enable', undefined, { timeoutMs: WATCH_ENABLE_TIMEOUT_MS })
+        .catch(() => undefined),
+      delay(WATCH_ENABLE_TIMEOUT_MS),
+    ]);
+  }
+  return async () => {
+    // Takes its own hold on the session before this one lets go. Not awaited:
+    // the blocked page would only delay the reply.
+    if (dialogs.get(tabId)?.confirmed) void ensureDialogWatch(tabId);
+    await cdpSessionManager.detach(tabId, CALL_WATCH_OWNER).catch(() => undefined);
+  };
 }
 
 /**
@@ -946,6 +984,15 @@ export function clearDialog(tabId: number): void {
   dialogs.delete(tabId);
 }
 
+/**
+ * Forget a dialog that a person answered by hand. Chrome reports that only to an
+ * attached session, so when the session is gone the page is asked: one that
+ * answers has no dialog open. Call it before refusing a call over a dialog.
+ */
+export async function recheckDialog(tabId: number): Promise<void> {
+  if (dialogs.get(tabId)?.confirmed && !cdpSessionManager.isAttached(tabId)) await pingTab(tabId);
+}
+
 /** Record a dialog seen some other way (tests, or a caller that saw the event). */
 export function noteDialog(tabId: number, dialog: Omit<TrackedDialog, 'at'>): void {
   dialogs.set(tabId, { ...dialog, at: Date.now() });
@@ -972,7 +1019,13 @@ export function pingTab(
       settled = true;
       resolve('blocked');
     }, timeoutMs);
-    chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, func: pingInPage }).then(
+    const ping = {
+      target: { tabId, frameIds: [0] },
+      func: pingInPage,
+      // A page that is still loading answers too; the default waits for document_idle.
+      injectImmediately: true,
+    };
+    chrome.scripting.executeScript(ping).then(
       () => {
         if (settled) return;
         settled = true;

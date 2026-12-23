@@ -10,6 +10,7 @@ import { hasHeldTabs, heldByPersonToolResult, isHeldTab, setHeldTabs } from '../
 import { getOwnerSetTabIds } from '../owner-tabs';
 import { findNavigateCandidateTab } from './browser/common';
 import { activeNetworkCaptureTabIds } from './browser/network-capture';
+import { recheckDialog } from './browser/dialog-tracker';
 import { DialogOpenError, openDialog } from './browser/settle';
 
 const toolsMap = new Map<string, any>(
@@ -211,15 +212,12 @@ export const handleCallTool = async (param: ToolCallParam) => {
   if (typeof tabId === 'number' && param.name !== 'chrome_handle_dialog') {
     // A module's fetch-only reads overlap on the tab; everything else takes it alone.
     const queue = owner?.sharesTab?.(param.name) ? runSharedForTab : runExclusiveForTab;
-    return queue(tabId, () => {
+    return queue(tabId, async () => {
+      await recheckDialog(tabId);
       // Re-check inside the per-tab queue in case take landed while this call waited.
-      if (param.readOnly !== true && isHeldTab(tabId)) {
-        return Promise.resolve(heldByPersonToolResult());
-      }
+      if (param.readOnly !== true && isHeldTab(tabId)) return heldByPersonToolResult();
       const dialog = BLOCKED_BY_DIALOG.has(param.name) ? openDialog(tabId) : null;
-      if (dialog) {
-        return Promise.resolve(createErrorResponse(new DialogOpenError(tabId, dialog).message));
-      }
+      if (dialog) return createErrorResponse(new DialogOpenError(tabId, dialog).message);
       return executeTool(tool, param, owner);
     });
   }

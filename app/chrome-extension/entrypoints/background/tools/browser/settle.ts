@@ -30,6 +30,7 @@ import {
   isTakenByPerson,
   prepareAgentTabForUnload,
   probeDialog,
+  watchDuringCall,
 } from './dialog-tracker';
 import { takenByPersonErrorPayload } from '../../held-tabs';
 
@@ -138,24 +139,30 @@ export function openDialog(tabId: number): { type: string; message: string } | n
 }
 
 /**
- * assertNoOpenDialog, with the dialog watch armed for what comes next: a dialog
- * the work opens is reported and stays answerable.
+ * Refuse when a dialog is open on the tab, else run the work with the tab
+ * watched: a dialog that opens meanwhile is reported and stays answerable.
  */
-export async function watchForDialog(tabId: number): Promise<void> {
+export async function withDialogWatch<T>(tabId: number, run: () => Promise<T>): Promise<T> {
   assertNoOpenDialog(tabId);
-  await ensureDialogWatch(tabId);
-  assertNoOpenDialog(tabId);
+  const endWatch = await watchDuringCall(tabId);
+  try {
+    // Watching reports a dialog that opened while nothing watched the tab, too.
+    assertNoOpenDialog(tabId);
+    return await run();
+  } finally {
+    await endWatch();
+  }
 }
 
 /**
- * Run work that a JS dialog would block (a script, a capture). Rejects with
- * DialogOpenError at once, instead of at the work's own timeout, when a dialog
- * is open already (nothing was started) or opens while the work runs
- * (openedByAction). The work itself is not cancelled: it goes on when the
- * dialog is answered, and its late outcome is dropped.
+ * Wait for work that a dialog would block (a script, a page message, a
+ * capture). Rejects with DialogOpenError at once when a dialog is open already
+ * (nothing was started) or opens while the work runs (openedByAction). The work
+ * itself is not cancelled: it goes on when the dialog is answered, and its late
+ * outcome is dropped. Needs a watched tab to see a dialog open.
  */
-export async function runUnlessDialog<T>(tabId: number, run: () => Promise<T>): Promise<T> {
-  await watchForDialog(tabId);
+export async function stopOnDialog<T>(tabId: number, run: () => Promise<T>): Promise<T> {
+  assertNoOpenDialog(tabId);
   let stop: () => void = () => undefined;
   const opened = new Promise<never>((_, reject) => {
     stop = onDialogOpened(tabId, ({ type, message }) =>
@@ -167,6 +174,11 @@ export async function runUnlessDialog<T>(tabId: number, run: () => Promise<T>): 
   } finally {
     stop();
   }
+}
+
+/** stopOnDialog with the tab watched for the length of the work. */
+export function runUnlessDialog<T>(tabId: number, run: () => Promise<T>): Promise<T> {
+  return withDialogWatch(tabId, () => stopOnDialog(tabId, run));
 }
 
 // ---------------------------------------------------------------------------

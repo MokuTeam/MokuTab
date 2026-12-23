@@ -116,12 +116,12 @@ describe('chrome_screenshot of a hidden tab', () => {
       active: false,
       url: 'https://example.com',
     };
-    // The tool's own lookup, then promoteToOwnWindow's, then the moved tab.
-    (chrome.tabs.get as any) = vi
-      .fn()
-      .mockResolvedValueOnce(hidden)
-      .mockResolvedValueOnce(hidden)
-      .mockResolvedValue({ ...hidden, windowId: 950, active: true });
+    // In the agents window until the move, then in the new one.
+    (chrome.tabs.get as any) = vi.fn(async () =>
+      (chrome.windows.create as any).mock.calls.length > 0
+        ? { ...hidden, windowId: 950, active: true }
+        : hidden,
+    );
 
     const result = await screenshotTool.execute({ name: 's', tabId: 902, fullPage: true });
 

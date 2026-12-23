@@ -12,8 +12,9 @@ import {
 import { screenshotContextManager } from '@/utils/screenshot-context';
 import { promoteToOwnWindow } from '../../agent-tabs';
 import { heldByPersonToolResult, isHeldTab } from '../../held-tabs';
-import { pingTab, probeDialog } from './dialog-tracker';
-import { DialogOpenError, openDialog, runUnlessDialog } from './settle';
+import { isAgentOwnedTab } from '../../agent-tab-registry';
+import { ensureDialogWatch, pingTab } from './dialog-tracker';
+import { DialogOpenError, openDialog, runUnlessDialog, stopOnDialog } from './settle';
 
 // Screenshot-specific constants
 const SCREENSHOT_CONSTANTS = {
@@ -184,33 +185,44 @@ function notVisibleMessage(tabId: number): string {
 function dialogBlocksCaptureMessage(
   tabId: number,
   dialog: { type: string; message: string },
+  movedToWindow?: number,
 ): string {
   return (
     `A JS ${dialog.type} dialog is open on tab ${tabId}: "${dialog.message}". ` +
     'The page cannot be captured until it is answered: call chrome_handle_dialog (accept or ' +
-    'dismiss), then take the screenshot again. The tab was not moved.'
+    'dismiss), then take the screenshot again. ' +
+    (movedToWindow === undefined
+      ? 'The tab was not moved.'
+      : `The dialog opened during the capture; the tab is in a window of its own now (${movedToWindow}).`)
   );
 }
 
-/** How long a page may take to answer before a capture gives up on moving its tab. */
-const PROMOTE_PING_TIMEOUT_MS = 3000;
+/** The capture stops here, and this is its reply. */
+class CaptureRefused extends Error {
+  constructor(readonly reply: ToolResult) {
+    super('capture refused');
+  }
+}
+
+/** How long a hidden page may take to answer before its tab stays where it is. */
+const MOVE_PING_TIMEOUT_MS = 15_000;
 
 /**
- * Why a hidden tab must stay where it is, or null when it may move. A capture
- * in a window of its own needs a page that runs scripts. One that waits for a
- * JS dialog does not, and the move would only put that dialog in front of the
- * person.
+ * A capture in a window of its own needs a page that runs scripts. A slow page
+ * is waited for. One that waits for a JS dialog never answers, and the move
+ * would only put that dialog in front of the person: it throws at once.
  */
-async function moveRefusal(tabId: number): Promise<string | null> {
-  const open = openDialog(tabId);
-  if (open) return dialogBlocksCaptureMessage(tabId, open);
-  if ((await pingTab(tabId, PROMOTE_PING_TIMEOUT_MS)) !== 'blocked') return null;
-  const found = await probeDialog(tabId);
-  if (found?.confirmed) return dialogBlocksCaptureMessage(tabId, found);
-  return (
-    `The page on tab ${tabId} does not answer (it is busy, or a JS dialog is open), so it cannot ` +
-    'be captured now. The tab was not moved to a window of its own. If a dialog is open, answer ' +
-    'it with chrome_handle_dialog; else try again later.'
+async function assertMayMove(tabId: number): Promise<void> {
+  const ping = await runUnlessDialog(tabId, () => pingTab(tabId, MOVE_PING_TIMEOUT_MS));
+  // The wait is long enough for a person to have taken the tab.
+  if (isHeldTab(tabId)) throw new CaptureRefused(heldByPersonToolResult());
+  if (ping !== 'blocked') return;
+  throw new CaptureRefused(
+    createErrorResponse(
+      `The page on tab ${tabId} did not answer for ${MOVE_PING_TIMEOUT_MS / 1000} s (it is busy, or a ` +
+        'JS dialog is open that this extension cannot see), so it cannot be captured now. The tab was ' +
+        'not moved to a window of its own. Try again later.',
+    ),
   );
 }
 
@@ -220,12 +232,13 @@ const PROMOTE_PAINT_DELAY_MS = 400;
 /**
  * A hidden tab of the agents window gets a window of its own, where it is the
  * visible tab. Returns the moved tab and its new window, or null when the tab
- * is not in the agents window (it then keeps the not-visible error).
+ * is not in the agents window (it then keeps the not-visible error). Throws
+ * DialogOpenError or CaptureRefused when the tab has to stay (assertMayMove).
  */
 async function promoteHiddenTab(
   tabId: number,
 ): Promise<{ tab: chrome.tabs.Tab; windowId: number } | null> {
-  const windowId = await promoteToOwnWindow(tabId);
+  const windowId = await promoteToOwnWindow(tabId, () => assertMayMove(tabId));
   if (windowId === null) return null;
   await new Promise((resolve) => setTimeout(resolve, PROMOTE_PAINT_DELAY_MS));
   const tab = await chrome.tabs.get(tabId);
@@ -248,6 +261,11 @@ async function isTabVisible(tab: chrome.tabs.Tab): Promise<boolean> {
  */
 class ScreenshotTool extends BaseBrowserToolExecutor {
   name = TOOL_NAMES.BROWSER.SCREENSHOT;
+
+  /** Every page message of a capture ends at once when a dialog opens, and so does the capture. */
+  protected sendMessageToTab(tabId: number, message: any, frameId?: number): Promise<any> {
+    return stopOnDialog(tabId, () => super.sendMessageToTab(tabId, message, frameId));
+  }
 
   /**
    * Execute screenshot operation
@@ -302,9 +320,12 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
     // it is the visible tab.
     let targetVisible = await isTabVisible(tab);
     let movedToWindow: number | undefined;
+    const refusalReply = (e: unknown): ToolResult | null => {
+      if (e instanceof CaptureRefused) return e.reply;
+      if (!(e instanceof DialogOpenError)) return null;
+      return createErrorResponse(dialogBlocksCaptureMessage(tab.id!, e.dialog, movedToWindow));
+    };
     if (!targetVisible && (fullPage || selector)) {
-      const refusal = await moveRefusal(tab.id!);
-      if (refusal) return createErrorResponse(refusal);
       try {
         const promoted = await promoteHiddenTab(tab.id!);
         if (!promoted) return createErrorResponse(notVisibleMessage(tab.id!));
@@ -312,6 +333,8 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
         movedToWindow = promoted.windowId;
         targetVisible = true;
       } catch (e) {
+        const refused = refusalReply(e);
+        if (refused) return refused;
         return createErrorResponse(
           `${notVisibleMessage(tab.id!)} Moving it to its own window failed: ${e instanceof Error ? e.message : String(e)}`,
         );
@@ -356,22 +379,21 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
             cdpSessionManager.withSession(tabId, 'screenshot', capture),
           );
         } catch (e) {
-          if (e instanceof DialogOpenError) {
-            return createErrorResponse(dialogBlocksCaptureMessage(tab.id!, e.dialog));
-          }
+          const refused = refusalReply(e);
+          if (refused) return refused;
           if (!targetVisible) {
             // The helper path below shoots the visible tab, so it can only take
             // over once this tab is the visible one. Never move a held tab.
             if (isHeldTab(tab.id)) {
               return heldByPersonToolResult();
             }
-            const refusal = await moveRefusal(tab.id!);
-            if (refusal) return createErrorResponse(refusal);
             const reason = e instanceof Error ? e.message : String(e);
             let promoted: { tab: chrome.tabs.Tab; windowId: number } | null = null;
             try {
               promoted = await promoteHiddenTab(tab.id!);
-            } catch {
+            } catch (moveError) {
+              const moveRefused = refusalReply(moveError);
+              if (moveRefused) return moveRefused;
               promoted = null;
             }
             if (!promoted) {
@@ -387,21 +409,30 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
 
       // === Path 2: Helper-assisted capture (requires content script) ===
       if (!finalImageDataUrl) {
+        // Only an agent's tab: attaching the debugger here would show Chrome's
+        // debugging bar in a person's visible tab.
+        if (await isAgentOwnedTab(tab.id!)) await ensureDialogWatch(tab.id!);
         // Always inject helper when we need pageDetails
-        await this.injectContentScript(tab.id!, ['inject-scripts/screenshot-helper.js']);
+        await stopOnDialog(tab.id!, () =>
+          this.injectContentScript(tab.id!, ['inject-scripts/screenshot-helper.js']),
+        );
         await new Promise((resolve) => setTimeout(resolve, SCREENSHOT_CONSTANTS.SCRIPT_INIT_DELAY));
 
         // Prepare page (hide scrollbars, handle fixed elements)
-        const prepareResp = await this.sendMessageToTab(tab.id!, {
-          action: TOOL_MESSAGE_TYPES.SCREENSHOT_PREPARE_PAGE_FOR_CAPTURE,
-          options: { fullPage },
+        const prepareResp = await stopOnDialog(tab.id!, () => {
+          // The page changes its styles before it answers, so a dialog that opens
+          // in between still leaves something to reset.
+          didPreparePage = true;
+          return super.sendMessageToTab(tab.id!, {
+            action: TOOL_MESSAGE_TYPES.SCREENSHOT_PREPARE_PAGE_FOR_CAPTURE,
+            options: { fullPage },
+          });
         });
         if (!prepareResp || prepareResp.success !== true) {
           throw new Error(
             'Screenshot helper did not acknowledge page preparation. The content script may not be injected or cannot run on this page.',
           );
         }
-        didPreparePage = true;
 
         // Get page details with validation
         const rawPageDetails = await this.sendMessageToTab(tab.id!, {
@@ -546,6 +577,8 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
         }
       }
     } catch (error) {
+      const refused = refusalReply(error);
+      if (refused) return refused;
       console.error('Error during screenshot execution:', error);
       return createErrorResponse(
         `Screenshot error: ${error instanceof Error ? error.message : JSON.stringify(error)}`,
@@ -562,7 +595,11 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
             resetMessage.scrollX = originalScroll.x;
             resetMessage.scrollY = originalScroll.y;
           }
-          await this.sendMessageToTab(tab.id!, resetMessage);
+          // Sent before looking for a dialog: a page that waits on one resets
+          // itself as soon as it is answered, and the reply does not wait for that.
+          const reset = super.sendMessageToTab(tab.id!, resetMessage);
+          reset.catch(() => undefined);
+          await stopOnDialog(tab.id!, () => reset);
         } catch (err) {
           console.warn('Failed to reset page, tab might have closed:', err);
         }
