@@ -280,8 +280,8 @@ export function recheckAgentTabs(exists: TabExists): Promise<boolean> {
   return checking;
 }
 
-// Held while an open is waiting for its reply, or ownership is being retired.
-export function holdTabSlots(slots = 1): () => void {
+// Held while an open is waiting for its reply.
+function holdTabSlots(slots = 1): () => void {
   inFlight += slots;
   return () => {
     inFlight -= slots;

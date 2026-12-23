@@ -5,6 +5,10 @@ import { networkDebuggerStartTool } from '@/entrypoints/background/tools/browser
 import { navigateTool } from '@/entrypoints/background/tools/browser/common';
 import { agentTabInfo, closeAgentTab } from '@/entrypoints/background/agent-tabs';
 
+import { consoleTool } from '@/entrypoints/background/tools/browser/console';
+import { webFetcherTool } from '@/entrypoints/background/tools/browser/web-fetcher';
+import * as workatoDispatch from '@/entrypoints/background/modules/workato/tools/workato/tab-dispatch';
+
 describe('navigate reporting for tab hygiene', () => {
   beforeEach(() => {
     (chrome.tabs.query as any) = vi.fn().mockResolvedValue([]);
@@ -115,6 +119,61 @@ describe('navigate reporting for tab hygiene', () => {
     ).toMatchObject({ isError: true, content: [{ text: refusal }] });
     expect(chrome.tabs.create).not.toHaveBeenCalled();
   });
+
+  test.each([
+    ['chrome_console', consoleTool, 'captureConsoleMessages'],
+    ['chrome_get_web_content', webFetcherTool, 'injectContentScript'],
+  ])('%s reports a new tab even when the subsequent read fails', async (name, tool, method) => {
+    vi.useFakeTimers();
+    const read = vi.spyOn(tool as any, method).mockRejectedValue(new Error('fake read failure'));
+    try {
+      const result = handleCallTool({
+        name: '__mokutab_conditional_tab_tool',
+        args: { url: 'https://example.com/new', background: true },
+        tabAdmission: { name },
+      });
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(await result).toMatchObject({ isError: true, admitted_tab_ids: [401] });
+      expect(chrome.tabs.create).toHaveBeenCalledTimes(1);
+      expect(read).toHaveBeenCalled();
+    } finally {
+      read.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  test.each([true, false])(
+    'the page check reports its probe only if it remains open (%s)',
+    async (staysOpen) => {
+      const findTab = vi.spyOn(workatoDispatch, 'findWorkatoTab').mockResolvedValue({
+        tabId: 99,
+        origin: 'https://example.com',
+      } as Awaited<ReturnType<typeof workatoDispatch.findWorkatoTab>>);
+      const run = vi
+        .spyOn(workatoDispatch, 'runInWorkatoTab')
+        .mockResolvedValueOnce({ ok: true, page: { content: { layout: [1] } } })
+        .mockResolvedValueOnce([]);
+      const remove = vi.spyOn(chrome.tabs, 'remove').mockImplementation(async () => {
+        if (staysOpen) throw new Error('fake close failure');
+      });
+      try {
+        const result = await handleCallTool({
+          name: '__mokutab_conditional_tab_tool',
+          args: { page_id: 1, tabId: 99 },
+          tabAdmission: { name: 'workato_lcap_page_validate' },
+        });
+        expect(result.isError).toBe(false);
+        expect(chrome.tabs.create).toHaveBeenCalledTimes(1);
+        expect(remove).toHaveBeenCalledWith(401);
+        if (staysOpen) expect(result).toHaveProperty('admitted_tab_ids', [401]);
+        else expect(result).not.toHaveProperty('admitted_tab_ids');
+      } finally {
+        findTab.mockRestore();
+        run.mockRestore();
+        remove.mockRestore();
+      }
+    },
+  );
 
   test('opening a new tab in an existing window reports tabId, opened_new_tab, opened_tab_ids, and note', async () => {
     const res = await navigateTool.execute({

@@ -70,12 +70,12 @@ import {
   applyLease,
   bridgeLeases,
   bridgeTrackedTabs,
-  extractClosedTabIds,
   extractResultTabId,
   leaseResult,
   newLeaseId,
   newSessionKey,
   takeOpenedTabIds,
+  takeRetiredTabIds,
   toolTargetsTab,
   withLeasedTabs,
   strictTabsFromEnv,
@@ -214,10 +214,24 @@ async function sendBrowserTool(
       response.data?.isError &&
       response.data.content?.[0]?.text === `Tool ${CONDITIONAL_TAB_TOOL} not found`
     ) {
-      if (admission.refusal) return { status: 'success', data: routeError(admission.refusal) };
+      // A counted target keeps its slot even if it vanishes and the plain retry replaces it.
+      if (admission.refusal && !replacement) {
+        return { status: 'success', data: routeError(admission.refusal) };
+      }
       // The exact unknown-wrapper error means no tool ran. Keep the reservation
       // until the plain call has replied and its reported tabs are tracked.
       response = await send({ name, args }, true);
+    }
+    if (response.status === 'success' && name === CORE_TOOL_NAMES.BROWSER.CLOSE_TABS) {
+      const admissionEnabled = !!tabAdmissionInfo();
+      const { tabIds, cleaned } = takeRetiredTabIds(response.data, admissionEnabled);
+      if (!trackOnlyGuarded || admissionEnabled) {
+        for (const id of tabIds) {
+          forgetDriverTab(targetProfile, id);
+          if (targetProfile && bridgeTrackedTabs.untrack(targetProfile, id)) scheduleBridgeSweep();
+        }
+      }
+      response = { ...response, data: cleaned };
     }
     if (response.status === 'success' && record && (!trackOnlyGuarded || guarded)) {
       if (replacement) {
@@ -314,7 +328,8 @@ function fnDeps(): FnDeps {
             typeof p?.tabId === 'number' &&
             reply?.status === 'success' &&
             ((type === NativeMessageType.AGENT_TAB_CLOSE &&
-              (reply.data?.gone ?? reply.data?.closed) === true) ||
+              ((reply.data?.gone ?? reply.data?.closed) === true ||
+                reply.data?.skipped === 'kept')) ||
               (type === NativeMessageType.AGENT_TAB_INFO && reply.data?.exists === false))
           )
             forgetDriverTab(target, p.tabId);
@@ -1805,14 +1820,6 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
               bridgeTrackedTabs.touch(effectiveProfile, reported, now, sessionKey, sessionStamp);
             } else {
               bridgeTrackedTabs.touchSessionInProfile(effectiveProfile, sessionKey, now);
-            }
-          }
-          if (name === CORE_TOOL_NAMES.BROWSER.CLOSE_TABS) {
-            for (const id of extractClosedTabIds(cleaned)) {
-              forgetDriverTab(effectiveProfile, id);
-              if (effectiveProfile && bridgeTrackedTabs.untrack(effectiveProfile, id)) {
-                scheduleBridgeSweep();
-              }
             }
           }
         });
