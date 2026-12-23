@@ -105,6 +105,17 @@ import {
   isFetchToFileTool,
   prepareFetchToFileCall,
 } from './chrome-fetch-to-file';
+import {
+  CONDITIONAL_TAB_TOOL,
+  forgetDriverTab,
+  holdRetiringTab,
+  mayOpenBrowserTab,
+  recordDriverTab,
+  recheckAgentTabs,
+  reserveAgentTab,
+  reserveTabReplacement,
+  tabAdmissionInfo,
+} from './tab-admission';
 import { handleFnToolCall, isFnTool, profileDriver, type FnDeps } from './browser-functions';
 import { FnRegistry } from './fn-registry';
 import { FnRunsLog } from './fn-runs-log';
@@ -117,6 +128,116 @@ import {
   heldByPersonResult,
   viewerStreamManager,
 } from '../server/viewer-stream';
+
+const ADMISSION_INFO_TIMEOUT_MS = 1000;
+
+async function retryTabReservation(slots = 1): Promise<ReturnType<typeof reserveAgentTab>> {
+  const dropped = await profileActivity.exit(() =>
+    recheckAgentTabs(async (profile, tabId) => {
+      const payload = { tabId, existence_only: true };
+      const type = NativeMessageType.AGENT_TAB_INFO;
+      if (profile === null) {
+        assertUnnamedRouteAllowed('the legacy native-messaging host (it cannot name its profile)');
+        const reply = await nativeMessagingHostInstance.sendRequestToExtensionAndWait(
+          payload,
+          type,
+          ADMISSION_INFO_TIMEOUT_MS,
+        );
+        return reply?.status === 'success' ? reply.data?.exists : undefined;
+      }
+      const serial = profileRegistry.getConnectionSerial(profile);
+      const reply = await profileRegistry.sendRequest(
+        profile,
+        payload,
+        type,
+        ADMISSION_INFO_TIMEOUT_MS,
+      );
+      return reply?.status === 'success' && profileRegistry.getConnectionSerial(profile) === serial
+        ? reply.data?.exists
+        : undefined;
+    }),
+  );
+  if (dropped) scheduleBridgeSweep();
+  return reserveAgentTab(slots);
+}
+
+// The extension resolves reuse and checks the refusal immediately before creating a tab.
+async function sendBrowserTool(
+  name: string,
+  args: JsonObject,
+  targetProfile: string | null,
+  send: (payload: JsonObject, fixedRoute: boolean) => Promise<any>,
+  record?: (result: CallToolResult) => CallToolResult | undefined,
+  probe: boolean | string = false,
+  trackOnlyGuarded = false,
+): Promise<any> {
+  const conditional = mayOpenBrowserTab(name, args);
+  // Owner sets are handed to the person on return. Reserve the entire batch
+  // while it opens, without adding the resulting owner tabs to session hygiene.
+  const ownerBatch =
+    name === CORE_TOOL_NAMES.BROWSER.OWNER_TABS &&
+    (args.action === 'open' || args.action === 'add') &&
+    Array.isArray(args.tabs) &&
+    args.tabs.length <= 20
+      ? args.tabs.length
+      : 0;
+  const replacement =
+    conditional && name === CORE_TOOL_NAMES.BROWSER.NAVIGATE && typeof args.tabId === 'number'
+      ? reserveTabReplacement(targetProfile, args.tabId)
+      : undefined;
+  const initial = replacement
+    ? { refusal: replacement.refusal }
+    : conditional || probe || ownerBatch
+      ? reserveAgentTab(ownerBatch || 1)
+      : {};
+  const admission = initial.atCap ? await retryTabReservation(ownerBatch || 1) : initial;
+  if (!conditional && admission.refusal) {
+    const hint = typeof probe === 'string' ? ` ${probe}` : '';
+    return { status: 'success', data: routeError(admission.refusal + hint) };
+  }
+  try {
+    const guarded =
+      (conditional || probe) && (replacement || admission.release || admission.refusal);
+    let response = await send(
+      {
+        name,
+        args,
+        ...(guarded
+          ? { tabAdmission: { tool: CONDITIONAL_TAB_TOOL, refusal: admission.refusal } }
+          : {}),
+      },
+      !!guarded,
+    );
+    if (
+      guarded &&
+      response.status === 'success' &&
+      response.data?.isError &&
+      response.data.content?.[0]?.text === `Tool ${CONDITIONAL_TAB_TOOL} not found`
+    ) {
+      if (admission.refusal) return { status: 'success', data: routeError(admission.refusal) };
+      // The exact unknown-wrapper error means no tool ran. Keep the reservation
+      // until the plain call has replied and its reported tabs are tracked.
+      response = await send({ name, args }, true);
+    }
+    if (response.status === 'success' && record && (!trackOnlyGuarded || guarded)) {
+      if (replacement) {
+        const { tabIds } = takeOpenedTabIds(response.data);
+        const reported = extractResultTabId(response.data);
+        if (
+          response.data?.admitted_tab_ids?.length ||
+          (reported !== null && tabIds.includes(reported))
+        ) {
+          replacement.replaced();
+        }
+      }
+      return { ...response, data: record(response.data) };
+    }
+    return response;
+  } finally {
+    admission.release?.();
+    replacement?.release();
+  }
+}
 
 // One registry and run log per bridge process, shared by every MCP session.
 let fnDepsInstance: FnDeps | null = null;
@@ -153,12 +274,51 @@ function fnDeps(): FnDeps {
               data: heldByPersonResult(),
             };
           }
-          return profileRegistry.sendRequest(
-            target,
-            outgoing(payload, type, target),
-            type,
-            timeoutMs,
-          );
+          const send = (body: unknown) =>
+            profileRegistry.sendRequest(target, outgoing(body, type, target), type, timeoutMs);
+          if (type === NativeMessageType.AGENT_TAB_OPEN) {
+            const initial = reserveAgentTab();
+            const admission = initial.atCap ? await retryTabReservation() : initial;
+            if (admission.refusal) return { status: 'error', error: admission.refusal };
+            try {
+              const reply = await send(payload);
+              if (
+                admission.release &&
+                reply?.status === 'success' &&
+                typeof reply.data?.tabId === 'number'
+              ) {
+                recordDriverTab(target, reply.data.tabId);
+              }
+              return reply;
+            } finally {
+              admission.release?.();
+            }
+          }
+          if (type === NativeMessageType.CALL_TOOL && typeof p?.name === 'string') {
+            return sendBrowserTool(
+              p.name,
+              p.args,
+              target,
+              send,
+              (result) => {
+                const { tabIds, cleaned } = takeOpenedTabIds(result);
+                for (const id of tabIds) recordDriverTab(target, id);
+                return cleaned;
+              },
+              false,
+              true,
+            );
+          }
+          const reply = await send(payload);
+          if (
+            typeof p?.tabId === 'number' &&
+            reply?.status === 'success' &&
+            ((type === NativeMessageType.AGENT_TAB_CLOSE &&
+              (reply.data?.gone ?? reply.data?.closed) === true) ||
+              (type === NativeMessageType.AGENT_TAB_INFO && reply.data?.exists === false))
+          )
+            forgetDriverTab(target, p.tabId);
+          return reply;
         }),
       connectedProfiles: () => profileRegistry.getConnectedProfiles(),
       activeProfile: () => profileRegistry.getActiveProfile(),
@@ -449,6 +609,16 @@ function requireConnectedProfile(profile: string): void {
   }
 }
 
+function tabAdmissionPayload(payload: any): any {
+  if (!payload?.tabAdmission) return payload;
+  const { tabAdmission, ...body } = payload;
+  return {
+    ...body,
+    name: tabAdmission.tool,
+    tabAdmission: { name: body.name, refusal: tabAdmission.refusal },
+  };
+}
+
 /** The payload of a message to a profile: a tool call gains leased and held tab sets. */
 function outgoing(
   payload: any,
@@ -460,7 +630,7 @@ function outgoing(
   const next = withLeasedTabs(payload, profile);
   if (next && typeof next.name === 'string') {
     return {
-      ...next,
+      ...tabAdmissionPayload(next),
       heldTabs: viewerStreamManager.heldTabIdsIn(profile),
       readOnly: isAllowedOnHeldTab(next.name, next.args, modules),
     };
@@ -483,6 +653,8 @@ async function sendRequestToExtension(
   timeoutMs?: number,
   profile: string | null = null,
   modules: readonly BridgeModule[] = INSTALLED_MODULES,
+  forceLegacy = false,
+  pinned = profile !== null,
 ): Promise<any> {
   if (profile) {
     assertProfileAllowed(profile);
@@ -495,6 +667,13 @@ async function sendRequestToExtension(
         timeoutMs,
       );
     } catch (err: any) {
+      if (!pinned) {
+        throw new Error(
+          `${transportCode(err)}: call to the bridge default profile "${profile}" failed: ` +
+            `${err?.message || String(err)}. Connected profiles: ` +
+            `${JSON.stringify(profileRegistry.getConnectedProfiles())}. No profile is pinned for this MCP session.`,
+        );
+      }
       throw new Error(
         `${transportCode(err)}: call to pinned profile "${profile}" failed: ${err?.message || String(err)}. ` +
           `Connected profiles: ${JSON.stringify(profileRegistry.getConnectedProfiles())}. ` +
@@ -504,7 +683,7 @@ async function sendRequestToExtension(
     }
   }
 
-  const activeProfile = profileRegistry.getActiveProfile();
+  const activeProfile = forceLegacy ? null : profileRegistry.getActiveProfile();
   if (activeProfile) {
     assertProfileAllowed(activeProfile);
     try {
@@ -532,7 +711,7 @@ async function sendRequestToExtension(
   assertUnnamedRouteAllowed('the legacy native-messaging host (it cannot name its profile)');
   try {
     return await nativeMessagingHostInstance.sendRequestToExtensionAndWait(
-      messagePayload,
+      tabAdmissionPayload(messagePayload),
       messageType,
       timeoutMs,
     );
@@ -892,6 +1071,7 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       last_used: now,
       ...sessionStamp,
       ...(adopted ? { adopted: true } : {}),
+      ...(adopted && bridgeTrackedTabs.has(target, tabId) ? { adoptedTracked: true } : {}),
     };
     if (signal?.aborted) {
       // The caller gave up: nobody will ever pass this lease, and holding it
@@ -1000,25 +1180,31 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
     if (viewerStreamManager.isHeld(lease.profile, lease.tabId)) {
       return heldByPersonResult();
     }
-    leases.delete(id);
-    scheduleBridgeSweep();
-    // An adopted tab stays open unless the caller explicitly asks to close it.
-    const keep = lease.adopted ? args.keep_tab !== false : args.keep_tab === true;
-    // A kept tab is the person's from now on: the extension disarms its
-    // beforeunload guard before this call answers (an older one just declines).
-    if (keep) await releaseTabToPerson(lease.profile, lease.tabId);
-    const close = keep ? null : await closeLeaseTab(lease);
-    const closeError = close?.error ?? null;
-    // A tab that stayed open with no lease left is the person's from now on.
-    if (closeError) await releaseTabToPerson(lease.profile, lease.tabId);
-    return leaseResult({
-      released: lease.lease,
-      tabId: lease.tabId,
-      tab_closed: !keep && closeError === null,
-      ...(closeError ? { close_error: closeError } : {}),
-      // The close went through over a "Leave site?" prompt: unsaved input was dropped.
-      ...(close?.beforeunloadAccepted ? { beforeunload_accepted: true } : {}),
-    });
+    const releaseSlot = !lease.adopted || lease.adoptedTracked ? holdRetiringTab(lease) : undefined;
+    try {
+      leases.delete(id);
+      scheduleBridgeSweep();
+      // An adopted tab stays open unless the caller explicitly asks to close it.
+      const keep = lease.adopted ? args.keep_tab !== false : args.keep_tab === true;
+      // A kept tab is the person's from now on: the extension disarms its
+      // beforeunload guard before this call answers (an older one just declines).
+      if (keep) await releaseTabToPerson(lease.profile, lease.tabId);
+      const close = keep ? null : await closeLeaseTab(lease);
+      const closeError = close?.error ?? null;
+      forgetDriverTab(lease.profile, lease.tabId);
+      // A tab that stayed open with no lease left is the person's from now on.
+      if (closeError) await releaseTabToPerson(lease.profile, lease.tabId);
+      return leaseResult({
+        released: lease.lease,
+        tabId: lease.tabId,
+        tab_closed: !keep && closeError === null,
+        ...(closeError ? { close_error: closeError } : {}),
+        // The close went through over a "Leave site?" prompt: unsaved input was dropped.
+        ...(close?.beforeunloadAccepted ? { beforeunload_accepted: true } : {}),
+      });
+    } finally {
+      releaseSlot?.();
+    }
   };
 
   /** `{profile, tab_id, <each module's pin fields>, pinned_at}`, or null. */
@@ -1032,6 +1218,33 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
     summary.pinned_at = session.pinned_at;
     if (session.locked) summary.locked = true;
     return summary;
+  };
+
+  const recordOpenedTabs = (
+    result: CallToolResult | undefined,
+    profile: string | null,
+    afterTrack?: (cleaned: CallToolResult | undefined) => void,
+  ) => {
+    const { tabIds, cleaned } = takeOpenedTabIds(result);
+    if (profile === null) {
+      // The legacy stdio transport has no profile id for tab hygiene.
+      if (tabIds.length > 0 && tabAdmissionInfo()) {
+        for (const id of tabIds) recordDriverTab(null, id);
+      }
+      afterTrack?.(cleaned);
+      return cleaned;
+    }
+    const now = Date.now();
+    const newlyTracked = tabIds.filter((id) => !leases.findByTab(profile, id));
+    for (const id of newlyTracked)
+      bridgeTrackedTabs.track(profile, id, sessionKey, now, sessionStamp);
+    if (newlyTracked.length > 0) {
+      void profileActivity.exit(() => sessionTabs.group(profile, newlyTracked));
+    }
+    afterTrack?.(cleaned);
+    if (tabIds.length > 0 && closed) markSessionClosed(sessionKey, now);
+    else if (newlyTracked.length > 0) scheduleBridgeSweep(now);
+    return cleaned;
   };
 
   /**
@@ -1062,15 +1275,23 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       ) {
         return heldByPersonResult();
       }
-      const response = await sendRequestToExtension(
-        {
-          name: toolName,
-          args: nestedArgs,
-        },
-        NativeMessageType.CALL_TOOL,
-        120000,
-        routingProfile,
-        installed,
+      const response = await sendBrowserTool(
+        toolName,
+        nestedArgs,
+        targetProfile,
+        (payload, fixedRoute) =>
+          sendRequestToExtension(
+            payload,
+            NativeMessageType.CALL_TOOL,
+            120000,
+            fixedRoute ? targetProfile : routingProfile,
+            installed,
+            fixedRoute && targetProfile === null,
+            routingProfile !== null,
+          ),
+        (result) => recordOpenedTabs(result, targetProfile),
+        nestedOwner?.opensTab?.(toolName, nestedArgs),
+        true,
       );
       if (response.status === 'success') {
         return nested?.finish
@@ -1297,7 +1518,14 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
           }
         }
         // Awaited here so a rejection becomes a tool error, not a protocol error.
-        return await handleLeaseTab(routed.args, leaseTarget, signal);
+        const initial = routed.args.adopt_tab_id === undefined ? reserveAgentTab() : {};
+        const admission = initial.atCap ? await retryTabReservation() : initial;
+        if (admission.refusal) return routeError(admission.refusal);
+        try {
+          return await handleLeaseTab(routed.args, leaseTarget, signal);
+        } finally {
+          admission.release?.();
+        }
       }
       if (name === RELEASE_TAB_TOOL) {
         if (callMeta && typeof routed.args.lease === 'string') {
@@ -1557,60 +1785,57 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
             session_context: sessionSummary(),
             default_profile: profileRegistry.getActiveProfile(),
             agent_profiles: allowedProfiles(),
+            tab_admission: tabAdmissionInfo(),
           },
           servedCatalogue(),
         );
       }
 
-      const recordTabHygieneAfterCall = (result: CallToolResult | undefined): any => {
-        const { tabIds: openedIds, cleaned } = takeOpenedTabIds(result);
-        if (!effectiveProfile) return cleaned;
-        const now = Date.now();
-        let changed = false;
-        const newlyTracked: number[] = [];
-        for (const id of openedIds) {
-          if (!leases.findByTab(effectiveProfile, id)) {
-            bridgeTrackedTabs.track(effectiveProfile, id, sessionKey, now, sessionStamp);
-            newlyTracked.push(id);
-            changed = true;
+      const recordTabHygieneAfterCall = (result: CallToolResult) =>
+        recordOpenedTabs(result, effectiveProfile, (cleaned) => {
+          if (
+            effectiveProfile &&
+            typeof effectiveArgs?.tabId !== 'number' &&
+            toolTargetsTab(name) &&
+            !cleaned?.isError
+          ) {
+            const now = Date.now();
+            const reported = extractResultTabId(cleaned);
+            if (reported !== null) {
+              bridgeTrackedTabs.touch(effectiveProfile, reported, now, sessionKey, sessionStamp);
+            } else {
+              bridgeTrackedTabs.touchSessionInProfile(effectiveProfile, sessionKey, now);
+            }
           }
-        }
-        if (newlyTracked.length > 0) {
-          void profileActivity.exit(() => sessionTabs.group(effectiveProfile, newlyTracked));
-        }
-        if (typeof effectiveArgs?.tabId !== 'number' && toolTargetsTab(name) && !cleaned?.isError) {
-          const reported = extractResultTabId(cleaned);
-          if (reported !== null) {
-            bridgeTrackedTabs.touch(effectiveProfile, reported, now, sessionKey, sessionStamp);
-          } else {
-            bridgeTrackedTabs.touchSessionInProfile(effectiveProfile, sessionKey, now);
+          if (name === CORE_TOOL_NAMES.BROWSER.CLOSE_TABS) {
+            for (const id of extractClosedTabIds(cleaned)) {
+              forgetDriverTab(effectiveProfile, id);
+              if (effectiveProfile && bridgeTrackedTabs.untrack(effectiveProfile, id)) {
+                scheduleBridgeSweep();
+              }
+            }
           }
-        }
-        if (name === CORE_TOOL_NAMES.BROWSER.CLOSE_TABS) {
-          for (const id of extractClosedTabIds(cleaned)) {
-            if (bridgeTrackedTabs.untrack(effectiveProfile, id)) changed = true;
-          }
-        }
-        if (openedIds.length > 0 && closed) {
-          markSessionClosed(sessionKey, now);
-        } else if (changed) {
-          scheduleBridgeSweep(now);
-        }
-        return cleaned;
-      };
+        });
 
-      const response = await sendRequestToExtension(
-        {
-          name,
-          args: effectiveArgs,
-        },
-        NativeMessageType.CALL_TOOL,
-        120000,
-        routingProfile,
-        installed,
+      const response = await sendBrowserTool(
+        name,
+        effectiveArgs,
+        effectiveProfile,
+        (payload, fixedRoute) =>
+          sendRequestToExtension(
+            payload,
+            NativeMessageType.CALL_TOOL,
+            120000,
+            fixedRoute ? effectiveProfile : routingProfile,
+            installed,
+            fixedRoute && effectiveProfile === null,
+            routingProfile !== null,
+          ),
+        recordTabHygieneAfterCall,
+        owner?.opensTab?.(name, effectiveArgs),
       );
       if (response.status === 'success') {
-        const toolResult = recordTabHygieneAfterCall(response.data);
+        const toolResult = response.data;
         if (!closed && !toolResult?.isError && isJournalableTool(name)) {
           try {
             bridgeJournals.forSession(sessionKey).record({

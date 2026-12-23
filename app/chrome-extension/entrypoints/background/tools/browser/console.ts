@@ -1,3 +1,4 @@
+import { checkTabAdmission, recordTabCreation } from '../tab-admission';
 import { createErrorResponse, ToolResult } from '@/common/tool-handler';
 import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES } from '@mokuhub/mokutab-shared';
@@ -176,7 +177,7 @@ class ConsoleTool extends BaseBrowserToolExecutor {
         targetTab = t;
       } else if (url) {
         // Navigate to the specified URL
-        targetTab = await this.navigateToUrl(url, background === true, windowId);
+        targetTab = await this.navigateToUrl(args, url, background === true, windowId);
       } else {
         // Use current active tab
         const [activeTab] =
@@ -306,6 +307,7 @@ class ConsoleTool extends BaseBrowserToolExecutor {
   }
 
   private async navigateToUrl(
+    args: ConsoleToolParams,
     url: string,
     background = false,
     windowId?: number,
@@ -325,7 +327,9 @@ class ConsoleTool extends BaseBrowserToolExecutor {
       // Create new tab with the URL
       const createInfo: chrome.tabs.CreateProperties = { url, active: background ? false : true };
       if (typeof windowId === 'number') createInfo.windowId = windowId;
+      checkTabAdmission(args);
       const newTab = await chrome.tabs.create(createInfo);
+      recordTabCreation(args, newTab.id);
       // Wait for tab to be ready
       await this.waitForTabReady(newTab.id!);
       return newTab;

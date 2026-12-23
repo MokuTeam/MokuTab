@@ -8,6 +8,7 @@
  * existing tab) is released but stays open.
  */
 
+import { holdTabSlots } from './tab-admission';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { CORE_TOOL_NAMES, NativeMessageType } from '@mokuhub/mokutab-shared';
 import type { LeaseTable, TabLease, TrackedTab, TrackedTabTable } from './tab-leases';
@@ -200,12 +201,31 @@ export class SessionTabs {
   }
 
   private async closeAll(only: string | null): Promise<CallToolResult> {
+    const leases = this.deps.leases
+      .ownedLeases(this.deps.owner)
+      .filter((lease) => only === null || lease.profile === only);
+    const tracked = this.deps.tracked
+      .ownedTabs(this.deps.owner)
+      .filter((tab) => only === null || tab.profile === only);
+    const releaseSlots = holdTabSlots(
+      leases.filter((lease) => !lease.adopted || lease.adoptedTracked).length + tracked.length,
+    );
+    try {
+      return await this.closeOwnedTabs(leases, tracked);
+    } finally {
+      releaseSlots();
+    }
+  }
+
+  private async closeOwnedTabs(
+    leases: ReturnType<LeaseTable['ownedLeases']>,
+    tracked: ReturnType<TrackedTabTable['ownedTabs']>,
+  ): Promise<CallToolResult> {
     const closed: Array<{ profile: string; tabId: number; reason: string }> = [];
     const kept: Array<{ profile: string; tabId: number; reason: string }> = [];
     const tasks: Array<Promise<void>> = [];
 
-    for (const lease of this.deps.leases.ownedLeases(this.deps.owner)) {
-      if (only !== null && lease.profile !== only) continue;
+    for (const lease of leases) {
       this.deps.leases.delete(lease.lease);
       const { profile, tabId } = lease;
       if (lease.adopted) {
@@ -234,8 +254,7 @@ export class SessionTabs {
         }),
       );
     }
-    for (const tab of this.deps.tracked.ownedTabs(this.deps.owner)) {
-      if (only !== null && tab.profile !== only) continue;
+    for (const tab of tracked) {
       this.deps.tracked.untrack(tab.profile, tab.tabId);
       const { profile, tabId } = tab;
       tasks.push(

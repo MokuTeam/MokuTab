@@ -8,10 +8,26 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) co
 
 ### Added
 
+- **Optional limits on the tabs agents open.** `MOKUTAB_MAX_AGENT_TABS` caps the tabs agents have open at once, across all MCP sessions and Chrome profiles, and `MOKUTAB_MIN_FREE_MEMORY_MB` refuses a new tab while free memory is below a floor (Linux, including cgroup v2 limits, and Windows; not applied on macOS). Both are off by default. A refused call fails with `TabLimit` or `LowMemory` and opens nothing; no tab is ever closed to make room, and a tab a person closed stops counting. `chrome_bridge_info` shows the settings and the current count. `chrome_network_capture` can reuse an existing tab at the limit. Navigating a counted tab uses its existing slot, including with an older extension. A disconnected profile stops counting after two minutes and counts again when it reconnects. See [docs/TOOLS.md](docs/TOOLS.md).
 - **Local NetSuite team share policy and `mokutab-bridge ns-share`** ([#67](https://github.com/MokuTeam/MokuTab/issues/67)). Off by default: only a Chrome profile and account opted in together are shareable, a deny always wins, transparent mode opts in nothing, and a config that cannot be understood shares nothing. The policy is stored and shown only: publishing to and importing from teammates are not implemented yet.
+
+### Changed
+
+- **Agent screenshots no longer fill the Downloads folder.** `chrome_screenshot` saved a PNG through Chrome's downloads by default even when the image already came back in the reply, so Chrome showed the person a download notice for every agent screenshot. `savePng` now defaults to true only when neither `storeBase64` nor `out_file` is set; an explicit `savePng` is followed as before. A caller that used `storeBase64:true` and also read the PNG from `fullPath` has to pass `savePng:true` now.
 
 ### Fixed
 
+- **`chrome_screenshot` with only `out_file` writes the image.** Without `storeBase64:true` the file got the JSON metadata instead of the image, and the image went to Downloads. `out_file` now implies `storeBase64`; with an explicit `storeBase64:false` the image goes to the file only. Update the bridge and the extension together: with an older extension the PNG still lands in Downloads as well.
+
+## bridge 2.15.0 · shared 2.15.0 (2026-12-23)
+
+### Added
+
+- **A shared folder of browser functions.** The bridge also reads `<data dir>/functions-shared` (or `MOKUTAB_SHARED_FN_DIR`), a clone of a team repository that you update with `git pull`. Private functions win, the bridge never pulls, `chrome_fn_save` never writes there, and shared functions that use `vault`, focus, paste or a NetSuite session tool never run. See [docs/TOOLS.md](docs/TOOLS.md).
+
+### Fixed
+
+- **`chrome_fn_run` follow-ups respect the session lock.** A run continued with `run_id` (confirm, resume or cancel) used the profile it started in without checking the lock set by `chrome_switch_profile`, so a preview made in `work` could still be committed after the session was locked to `agent`. The follow-up now fails with `ProfileLocked`, keeps the run, and also rechecks the profile allowlist.
 - **The welcome page opens once per profile.** Chrome reports an extension loaded with `--load-extension` as a new install on every browser start, so each start opened another welcome tab and session restore piled them up. A flag in `chrome.storage.local` now decides. A profile that gets the extension as an update never sees the page; one that loads it from the command line sees it once more after the update, then never again.
 
 ## bridge 2.14.0 · shared 2.14.0 (2026-12-18)
