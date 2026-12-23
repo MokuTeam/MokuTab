@@ -354,7 +354,7 @@
     "description": "Result of returning a borrowed session"
   },
   "nsSharedReturnUnknown": {
-    "message": "Could not check this profile. Nothing was erased.",
+    "message": "Could not verify this session. Check the account in this profile. Sign out of NetSuite there, then press Return again.",
     "description": "Result of returning a borrowed session"
   },
   "nsSharedReturnNotReported": {

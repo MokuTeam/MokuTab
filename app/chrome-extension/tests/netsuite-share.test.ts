@@ -14,6 +14,9 @@ import {
   ackShared,
   limitShareKey,
   noteLoginSeen,
+  beginRotation,
+  finishRotation,
+  checkShareExpiry,
   limitToLease,
   validLease,
   KEY_TTL_MS,
@@ -284,6 +287,7 @@ describe('importShared', () => {
         take_ids: [TAKE],
         gen: 3,
         fp: await sessionFp(SECRET),
+        endsAt: expect.any(Number),
       },
     ]);
     expect(JSON.stringify(store[SHARE_MARKER_KEY])).not.toContain(SECRET);
@@ -897,13 +901,76 @@ describe('erasing', () => {
     });
   });
 
-  test('a new JSESSIONID without a login page seen is the borrowed session itself: erased, still live', async () => {
+  test('a same-user login via another host is never erased or overwritten', async () => {
     await importShared(await payload());
-    jar = [cookie('JSESSIONID', 'rotated-by-netsuite')];
-    expect(await shareMarkersLive()).toMatchObject([{ host: HOST, live: true }]);
-    const out: any = await eraseShared({ host: HOST });
-    expect(out.erased).toBe('yes');
+    fetchState = 'alive';
+    jar = [cookie('JSESSIONID', 'personal')];
+    expect((await eraseShared({ host: HOST })).erased).toBe('unknown');
+    expect(await importShared(await payload({}, blob(), 'take-0000000002'))).toMatchObject({
+      imported: false,
+      reason: 'foreign_session',
+    });
+    expect(chrome.cookies.remove).not.toHaveBeenCalled();
+  });
+
+  test('two dead login redirects that each rotate the cookie do not prevent import', async () => {
+    jar = [cookie('JSESSIONID', 'expired')];
+    let count = 0;
+    vi.mocked(fetch).mockImplementation(async () => {
+      jar = [cookie('JSESSIONID', String(++count))];
+      return {
+        ok: true,
+        status: 200,
+        url: `https://${HOST}/app/login/login.nl`,
+        body: null,
+      } as Response;
+    });
+    expect(await importShared(await payload())).toEqual({ imported: true });
+    expect(count).toBe(2);
+  });
+
+  test.each([true, false])(
+    'a confirmed rotation remains revocable, prior login page: %s',
+    async (seen) => {
+      await importShared(await payload());
+      if (seen) await noteLoginSeen(HOST);
+      const before = await beginRotation(HOST);
+      expect(before).toBeTruthy();
+      fetchState = 'alive';
+      jar = [cookie('JSESSIONID', 'rotated-by-netsuite')];
+      await finishRotation(before!, await sessionFp(jar[0].value));
+      expect(await shareMarkersLive()).toMatchObject([{ host: HOST, live: true }]);
+      expect((await eraseShared({ host: HOST })).erased).toBe('yes');
+      expect(jar).toEqual([]);
+    },
+  );
+
+  test('a login during rotation invalidates the response', async () => {
+    await importShared(await payload());
+    const before = await beginRotation(HOST);
+    await noteLoginSeen(HOST);
+    jar = [cookie('JSESSIONID', 'personal')];
+    fetchState = 'alive';
+    await finishRotation(before!, await sessionFp(jar[0].value));
+    expect((await eraseShared({ host: HOST })).erased).toBe('unknown');
+    expect(chrome.cookies.remove).not.toHaveBeenCalled();
+  });
+
+  test('expiry after rotation needs no bridge, and a stale alarm respects the newer lease', async () => {
+    const create = vi.fn();
+    Object.assign(chrome, { alarms: { create, clear: vi.fn() } });
+    await importShared(await payload());
+    const before = await beginRotation(HOST);
+    const end = before!.marker.endsAt!;
+    expect(create).toHaveBeenCalledWith(expect.any(String), { when: end });
+    jar = [cookie('JSESSIONID', 'rotated')];
+    fetchState = 'alive';
+    await finishRotation(before!, await sessionFp(jar[0].value));
+    await checkShareExpiry(HOST, end - 1);
+    expect(jar).toHaveLength(1);
+    await checkShareExpiry(HOST, end);
     expect(jar).toEqual([]);
+    expect(await shareMarkers()).toMatchObject([{ erased: true }]);
   });
 
   test('a login of a person on a page that names nobody is not erased, nor written over', async () => {

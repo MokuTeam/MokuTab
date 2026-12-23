@@ -610,7 +610,7 @@ export class NsSessionTools {
     return null;
   }
 
-  private async isBorrowed(account: NsAccount, profile: string): Promise<boolean> {
+  private async isBorrowed(account: NsAccount, profile: string): Promise<boolean | 'unknown'> {
     try {
       return (await this.deps.borrowed?.(profile, account.host)) === true;
     } catch (err: any) {
@@ -619,8 +619,8 @@ export class NsSessionTools {
       if (/unknown request type/i.test(message)) return false;
       // No extension to ask: the call fails as it does without this check.
       if (/is not connected/i.test(message)) throw err;
-      // An answer that did not come is not "not borrowed": the session is not written or published.
-      return true;
+      // A missing answer blocks writes but does not imply a teammate's session.
+      return 'unknown';
     }
   }
 
@@ -820,7 +820,14 @@ export class NsSessionTools {
     secrets: string[],
     pickAmbiguous = true,
   ): Promise<Json> {
-    if (this.deps.borrowed && (await this.isBorrowed(account, profile))) {
+    const borrowed = await this.isBorrowed(account, profile);
+    if (borrowed === 'unknown')
+      return {
+        state: 'unknown',
+        account: account.account,
+        note: 'could not check session sharing, retry when the extension responds',
+      };
+    if (borrowed) {
       return {
         state: 'borrowed',
         account: account.account,
@@ -964,7 +971,14 @@ export class NsSessionTools {
   }
 
   async publish(account: NsAccount, args: Json, profile: string, secrets: string[]): Promise<Json> {
-    if (this.deps.borrowed && (await this.isBorrowed(account, profile))) {
+    const borrowed = await this.isBorrowed(account, profile);
+    if (borrowed === 'unknown')
+      return {
+        state: 'unknown',
+        account: account.account,
+        note: 'could not check session sharing, retry when the extension responds',
+      };
+    if (borrowed) {
       return {
         state: 'borrowed',
         account: account.account,

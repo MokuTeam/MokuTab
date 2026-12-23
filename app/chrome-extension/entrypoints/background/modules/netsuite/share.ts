@@ -41,13 +41,8 @@ export interface ShareMarker {
   gen: number | string;
   /** First 8 hex of the SHA-256 of the borrowed JSESSIONID (never the value): tells it from a later login. */
   fp?: string;
-  /**
-   * A login page was visited in this profile after the import. A session that is not the borrowed
-   * one, of the same user, then cannot be told from the person's own login (unknown, never
-   * erased). Without it, the same user under another value is the borrowed session replaced by
-   * NetSuite, which it does while a session is in use.
-   */
-  login_since?: true;
+  /** Absolute deadline survives cookie replacement and worker restart. */
+  endsAt?: number;
   /** Everything of this lease was erased here; the board has not confirmed the report yet. */
   erased?: true;
 }
@@ -56,6 +51,7 @@ interface OneTimeKey {
   privateKey: CryptoKey;
   pub: string;
   created: number;
+  retry?: boolean;
   /** The session store said the take ends then: the key goes with it. */
   expires?: number;
 }
@@ -66,7 +62,6 @@ export function forgetShareKeys(): void {
   keys.clear();
 }
 
-/** The key of one take is dropped (the board did not take its public half). */
 /** The take lives `ms` more at the session store: the key (and with it the code) ends then. */
 export function limitShareKey(takeId: string, ms: number, now: number = Date.now()): void {
   const key = keys.get(takeId);
@@ -76,8 +71,9 @@ export function limitShareKey(takeId: string, ms: number, now: number = Date.now
   if (key.expires <= now) keys.delete(takeId);
 }
 
-export function dropShareKey(takeId: string): void {
-  keys.delete(takeId);
+export function retryShareKey(takeId: string): void {
+  const key = keys.get(takeId);
+  if (key) key.retry = true;
 }
 
 const enc = new TextEncoder();
@@ -120,12 +116,20 @@ export async function createShareKey(
   if (!validTakeId(takeId)) throw new Error('bad take id');
   for (const [id, key] of keys) if (now - key.created > KEY_TTL_MS) keys.delete(id);
   // One key per take: a second one would let somebody swap the key under the code.
-  if (keys.has(takeId)) throw new Error('a key for this take already exists');
+  const saved = keys.get(takeId);
+  if (saved) {
+    if (!saved.retry || (saved.expires !== undefined && saved.expires <= now)) {
+      throw new Error('a key for this take already exists');
+    }
+    saved.retry = false;
+    return { take_id: takeId, pub: saved.pub, code: await shareCode(unb64u(saved.pub), takeId) };
+  }
   const pair = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, [
     'deriveBits',
   ]);
   const raw = new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey));
   const pub = b64u(raw);
+  if (keys.has(takeId)) throw new Error('a key for this take already exists');
   keys.set(takeId, { privateKey: pair.privateKey, pub, created: now });
   return { take_id: takeId, pub, code: await shareCode(raw, takeId) };
 }
@@ -201,7 +205,9 @@ function exclusive<T>(job: () => Promise<T>): Promise<T> {
 async function readMarkers(): Promise<Record<string, ShareMarker>> {
   const stored = await chrome.storage.local.get([SHARE_MARKER_KEY]);
   const doc = stored?.[SHARE_MARKER_KEY];
-  return doc && typeof doc === 'object' && !Array.isArray(doc) ? doc : {};
+  if (doc === undefined) return {};
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) throw new Error('unreadable markers');
+  return doc;
 }
 
 async function writeMarkers(doc: Record<string, ShareMarker>): Promise<void> {
@@ -282,7 +288,7 @@ async function jsessionFps(host: string): Promise<string[]> {
 async function unchangedSince(host: string, before: string[], fp?: string): Promise<boolean> {
   const after = await jsessionFps(host);
   const unchanged = before.length === after.length && before.every((f, i) => f === after[i]);
-  return unchanged || (!!fp && after.includes(fp));
+  return unchanged || (!!fp && after.length === 1 && after[0] === fp);
 }
 
 /**
@@ -312,7 +318,8 @@ async function currentSession(
   if (!present.some((c) => /^JSESSIONID$/i.test(c.name))) return 'none';
   if (marker.fp) {
     const fps = await Promise.all(sessions.map((c) => sessionFp(c.value)));
-    if (fps.includes(marker.fp)) return 'ours';
+    if (fps.length !== 1) return 'unknown';
+    if (fps[0] === marker.fp) return 'ours';
   }
   const probe = await probeNsSession({ host }).catch(() => ({ state: 'unknown' as const }));
   if (probe.state === 'unknown') return 'unknown';
@@ -322,27 +329,10 @@ async function currentSession(
   if (probe.state === 'alive' && user && !same(user, marker.user)) {
     return marker.fp ? 'replaced' : 'other';
   }
-  // A page that names nobody (a role chooser) says nothing about whose session it is.
-  if (probe.state === 'alive' && !user && marker.fp) return 'unknown';
-  // The same user under another value: NetSuite replacing the
-  // borrowed session, or the person's own login as that user. After a login page was seen it
-  // cannot be told, so nothing is said or erased.
-  if (probe.state === 'alive' && marker.fp && marker.login_since === true) return 'unknown';
+  // The same person can sign in via SSO without any login page on the account host.
+  // Never infer ownership from a user name or from the absence of a login page.
+  if (probe.state === 'alive' && marker.fp) return 'unknown';
   return 'ours';
-}
-
-/**
- * A login page was opened on this host: if a session is borrowed here, a later session cookie
- * with another value is a person's own login (the transparent listener calls this).
- */
-export function noteLoginSeen(host: string): Promise<void> {
-  return exclusive(async () => {
-    const markers = await readMarkers();
-    const marker = markers[host];
-    if (!marker || marker.erased === true || marker.login_since === true) return;
-    markers[host] = { ...marker, login_since: true };
-    await writeMarkers(markers);
-  });
 }
 
 /**
@@ -555,6 +545,7 @@ async function importNow(payload: ShareImportPayload): Promise<ShareImportResult
     return { imported: false, reason: 'bad_cookies', erased: 'not_written' };
   }
 
+  const endsAt = Date.now() + lease * 1000;
   const present = (await chrome.cookies.getAll({ domain: host })).filter((c) => ofHost(c, host));
   if (present.length) {
     const own =
@@ -567,15 +558,26 @@ async function importNow(payload: ShareImportPayload): Promise<ShareImportResult
     // other one (a dead session, say the leftover of a login page, is cleared).
     const before = await jsessionFps(host);
     const session = marker && own ? await currentSession(host, marker) : 'other';
-    if (session === 'replaced' || session === 'other' || session === 'unknown') {
+    const foreign = session === 'replaced' || session === 'other' || session === 'unknown';
+    if (foreign) {
       const probe = await probeNsSession({ host }).catch(() => ({ state: 'unknown' as const }));
       if (probe.state !== 'dead') {
         return { imported: false, reason: 'foreign_session', erased: 'not_written' };
       }
     }
     // A login finished while the probes ran: what is there now is not what was judged.
-    if (!(await unchangedSince(host, before, marker?.fp))) {
-      return { imported: false, reason: 'foreign_session', erased: 'not_written' };
+    if (!(await unchangedSince(host, before))) {
+      // A login redirect can itself issue a new dead cookie on every probe. A single
+      // change, a live reply or an inconclusive recheck could be a concurrent login.
+      const middle = await jsessionFps(host);
+      const again =
+        foreign &&
+        !own &&
+        middle.length === 1 &&
+        (await probeNsSession({ host }).catch(() => null));
+      if (!again || again.state !== 'dead' || (await unchangedSince(host, middle))) {
+        return { imported: false, reason: 'foreign_session', erased: 'not_written' };
+      }
     }
     // Nothing was written for THIS take, whatever became of the earlier lease: say so, or the
     // board holds a take the marker does not know for good (the earlier lease keeps its marker).
@@ -596,12 +598,17 @@ async function importNow(payload: ShareImportPayload): Promise<ShareImportResult
     grant_id: payload.grant_id,
     take_ids: [...new Set([...take_ids, takeId])],
     gen: blob.gen ?? 0,
+    endsAt,
     ...(await borrowedFp(cookies, host)),
   };
+  if (Date.now() >= endsAt) return { imported: false, reason: 'bad_lease', erased: 'not_written' };
+  await scheduleExpiry(host, endsAt);
   await writeMarkers(markers);
   let written = 0;
   try {
-    written = (await writeNsCookies({ host, cookies: limitToLease(cookies, lease) })).written;
+    written = (
+      await writeNsCookies({ host, cookies: limitToLease(cookies, lease, endsAt / 1000 - lease) })
+    ).written;
   } catch {
     written = 0;
   }
@@ -613,4 +620,74 @@ async function importNow(payload: ShareImportPayload): Promise<ShareImportResult
     return { imported: false, reason: 'write_failed', erased, ...traceOf(markers[host]) };
   }
   return { imported: true };
+}
+
+// One alarm per host. A stale alarm always re-reads the current lease under the same
+// lock as imports. Erased markers stay until the bridge has reported their take ids.
+const EXPIRY = 'ns-share-expiry:';
+async function scheduleExpiry(host: string, when: number) {
+  await chrome.alarms?.create(EXPIRY + host, { when });
+}
+
+export function checkShareExpiry(host: string, now = Date.now()): Promise<void> {
+  return exclusive(async () => {
+    if (!ACCOUNT_HOST.test(host)) return;
+    const marker = (await readMarkers())[host];
+    if (!marker?.endsAt || marker.erased) return;
+    if (marker.endsAt > now) return scheduleExpiry(host, marker.endsAt);
+    await scheduleExpiry(host, now + 60_000);
+    const result = await eraseNow({ host, grant_id: marker.grant_id });
+    if (result.erased === 'yes') await chrome.alarms?.clear(EXPIRY + host);
+  });
+}
+
+export function startShareExpiry(): void {
+  chrome.alarms?.onAlarm.addListener(({ name }) => {
+    if (name.startsWith(EXPIRY))
+      void checkShareExpiry(name.slice(EXPIRY.length)).catch(() => undefined);
+  });
+  void readMarkers()
+    .then((markers) => Promise.all(Object.keys(markers).map((host) => checkShareExpiry(host))))
+    .catch(() => undefined);
+}
+
+// A login page invalidates in-flight rotation checks, never the entire lease.
+const navigation = new Map<string, number>();
+export async function noteLoginSeen(host: string): Promise<void> {
+  navigation.set(host, (navigation.get(host) ?? 0) + 1);
+}
+
+export async function beginRotation(host: string) {
+  const epoch = navigation.get(host);
+  try {
+    const marker = (await readMarkers())[host];
+    if (!marker?.fp || marker.erased) return null;
+    const fps = await jsessionFps(host);
+    if (fps.length !== 1 || fps[0] !== marker.fp) return null;
+    return { host, epoch, marker };
+  } catch {
+    return null;
+  }
+}
+
+export function finishRotation(
+  before: NonNullable<Awaited<ReturnType<typeof beginRotation>>>,
+  fp: string,
+) {
+  return exclusive(async () => {
+    const { host, epoch, marker } = before;
+    const markers = await readMarkers();
+    const current = markers[host];
+    if (
+      epoch !== navigation.get(host) ||
+      !current ||
+      current.erased ||
+      current.fp !== marker.fp ||
+      current.grant_id !== marker.grant_id ||
+      !sameIds(current.take_ids, marker.take_ids)
+    )
+      return;
+    markers[host] = { ...current, fp };
+    await writeMarkers(markers);
+  });
 }

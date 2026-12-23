@@ -12,8 +12,9 @@ import {
 } from '@mokuhub/mokutab-shared';
 import type { ExtensionModule } from '../../extension-module';
 import { logoutNs, nsTabIdentity, probeNsSession, readNsCookies, writeNsCookies } from './cookies';
-import { ackShared, eraseShared, importShared, shareMarkersLive } from './share';
+import { startShareExpiry, ackShared, eraseShared, importShared, shareMarkersLive } from './share';
 import { startNsTransparent } from './transparent';
+import { startRotationWatch } from './rotation';
 import { startNsPopup } from './popup-requests';
 
 const DESCRIPTION_KEY = 'moduleDescription_netsuite';
@@ -46,6 +47,8 @@ export const netsuiteExtensionModule: ExtensionModule = {
   // Transparent mode and the popup's sessions section: the listeners exist
   // always and act only while the module is on.
   start: () => {
+    startShareExpiry();
+    startRotationWatch();
     startNsTransparent();
     startNsPopup();
   },

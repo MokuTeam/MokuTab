@@ -118,6 +118,7 @@ export const WATCH_MS = 10 * 60_000;
 export const IDLE_POLL_MS = 60_000;
 
 export class ShareImport {
+  private readonly retry = new Map<string, { delay: number; after: number }>();
   /** Takes handed to the extension once: a repeat poll must not fetch the entry again. */
   private readonly fetched = new Set<string>();
   private readonly quietUntil = new Map<string, number>();
@@ -149,7 +150,11 @@ export class ShareImport {
         grantId: r.grantId,
         takeIds: r.takeIds,
         erased: r.erased as ErasedAnswer,
-        body: r.body,
+        // A pre-upgrade retry may have optimistically included another profile's ids.
+        body:
+          r.erased === 'yes' && r.takeIds.length
+            ? { ...r.body, take_ids: r.takeIds, take_id: r.takeIds.at(-1) }
+            : r.body,
       });
     }
   }
@@ -240,6 +245,40 @@ export class ShareImport {
     return ids.some((id) => this.importing.has(id));
   }
 
+  /** Reserve missing ids only after every connected extension has accounted for its markers.
+   * Check imports and membership again after the asynchronous reads, before sealing the ids. */
+  async closeMissing(profile: string, ids: readonly string[]): Promise<boolean> {
+    const read = this.deps.markers;
+    const profiles = new Set(this.deps.connectedProfiles());
+    if (!read || !profiles.has(profile) || this.isImporting(ids)) return false;
+    try {
+      const lists = await Promise.all([...profiles].map((p) => read(p)));
+      for (const list of lists) {
+        if (!Array.isArray(list)) return false;
+        for (const marker of list) {
+          if (
+            !Array.isArray(marker?.take_ids) ||
+            !marker.take_ids.every((id) => typeof id === 'string')
+          )
+            return false;
+          if (marker.erased !== true && marker.take_ids.some((id) => ids.includes(id)))
+            return false;
+        }
+      }
+    } catch {
+      return false;
+    }
+    const current = this.deps.connectedProfiles();
+    if (
+      current.length !== profiles.size ||
+      current.some((p) => !profiles.has(p)) ||
+      this.isImporting(ids)
+    )
+      return false;
+    this.closeTakes(ids);
+    return true;
+  }
+
   private async importOne(profile: string, take: PendingTake): Promise<void> {
     if (this.closed.has(take.take_id)) return;
     this.importing.add(take.take_id);
@@ -317,7 +356,7 @@ export class ShareImport {
   /**
    * One report to the store. Answered with open takes of the borrow (an entry whose answer was
    * lost), a `yes` is erased again and sent once more naming ours and theirs, unless one of them
-   * is being imported just now. The body that was last sent is returned, for a later repeat.
+   * is being imported just now. Persist only the original ids so a retry repeats the checks.
    */
   private async postReport(
     profile: string,
@@ -336,11 +375,14 @@ export class ShareImport {
       // The marker could not be read: not erased now, the report stays and is sent again.
       if (newer === 'unknown') return { answer, body, superseded: false };
       const again = await this.eraseOnly(profile, host, grantId);
-      if (again.erased === 'yes') {
+      if (again.erased === 'yes' && (await this.closeMissing(profile, open))) {
         const ids = [...new Set([...(Array.isArray(body.take_ids) ? body.take_ids : []), ...open])];
         this.closeTakes(ids);
-        body = { ...body, take_id: ids[ids.length - 1], take_ids: ids };
-        answer = await this.deps.store.request('POST', '/shared/return', { body, profile });
+        const extended = { ...body, take_id: ids[ids.length - 1], take_ids: ids };
+        answer = await this.deps.store.request('POST', '/shared/return', {
+          body: extended,
+          profile,
+        });
       }
     }
     return { answer, body, superseded: false };
@@ -376,6 +418,9 @@ export class ShareImport {
   private async resendReports(profile: string): Promise<void> {
     for (const [takeId, report] of [...this.unreported]) {
       if (report.profile !== profile) continue;
+      const now = (this.deps.now ?? Date.now)();
+      const last = this.retry.get(takeId);
+      if (last && last.after > now) continue;
       const sent = await this.postReport(
         profile,
         report.host,
@@ -383,6 +428,7 @@ export class ShareImport {
         report.body,
         report.erased,
       );
+      this.retry.delete(takeId);
       report.body = sent.body;
       if (sent.superseded) {
         this.unreported.delete(takeId);
@@ -392,7 +438,11 @@ export class ShareImport {
       if (!boardClosed(sent.answer)) {
         this.persistReports();
         // An answer with a status is that report's own trouble: the others still go.
-        if (sent.answer.kind === 'error') continue;
+        if (sent.answer.kind === 'error') {
+          const delay = Math.min(60_000, (last?.delay ?? 2_500) * 2);
+          this.retry.set(takeId, { delay, after: now + delay });
+          continue;
+        }
         return;
       }
       this.unreported.delete(takeId);
@@ -472,7 +522,7 @@ export class ShareImport {
     const open = out.erased === 'yes' ? openTakesOf(answer) : null;
     if (open && !this.isImporting(open)) {
       const again = await this.eraseOnly(profile, account.host, out.grant_id);
-      if (again.erased === 'yes') {
+      if (again.erased === 'yes' && (await this.closeMissing(profile, open))) {
         const ids = [...new Set([...(out.take_ids ?? []), ...open])];
         this.closeTakes(ids);
         answer = await this.deps.store.request('POST', '/shared/return', {

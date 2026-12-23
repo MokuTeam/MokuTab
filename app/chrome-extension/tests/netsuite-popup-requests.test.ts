@@ -290,6 +290,15 @@ describe('popup team sharing requests', () => {
     expect(off.asked).toEqual([]);
   });
 
+  test('a lost reply retries the same public key', async () => {
+    let calls = 0;
+    const h = env({ answer: () => ({ ok: ++calls > 1 }) });
+    const msg = { type: NS_POPUP_SHARE_KEY_MESSAGE, take_id: TAKE };
+    expect(await handleNsPopupMessage(msg, POPUP, h.env)).toMatchObject({ ok: false });
+    expect(await handleNsPopupMessage(msg, POPUP, h.env)).toMatchObject({ ok: true });
+    expect(h.asked[1].payload).toEqual(h.asked[0].payload);
+  });
+
   test('a bad take id or a bridge that refuses the key is a failure, not a code', async () => {
     const h = env({ answer: () => ({ ok: false }) });
     expect(

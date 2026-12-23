@@ -58,6 +58,8 @@ export interface ShareActionDeps {
   close?(ids: readonly string[]): void;
   /** Whether any of these takes is being imported by this bridge now. */
   importing?(ids: readonly string[]): boolean;
+  /** Check every connected profile before closing ids absent from the erase reply. */
+  closeMissing?(profile: string, ids: readonly string[]): Promise<boolean>;
   /** Test seam: whether the rejection sign is verified (COPY_CHECK_VERIFIED). */
   copyCheckVerified?: boolean;
 }
@@ -65,7 +67,7 @@ export interface ShareActionDeps {
 /** After the board did not answer a poll (an older board has no such route) this profile waits a while. */
 export const POLL_BACKOFF_MS = 60_000;
 /** A profile with no opt-in has no job to wait for but an erase: it is asked less often. */
-export const IDLE_POLL_MS = 30_000;
+export const IDLE_POLL_MS = 20_000;
 
 export interface ShareJob {
   id: string;
@@ -129,7 +131,7 @@ export class ShareActions {
       const open = job.type === 'erase' && result.erased === 'yes' ? openTakesOf(posted) : null;
       if (open && !this.deps.importing?.(open)) {
         const again = await this.run(profile, job);
-        if (again.erased === 'yes') {
+        if (again.erased === 'yes' && (await this.deps.closeMissing?.(profile, open))) {
           const ours = Array.isArray(result.take_ids) ? result.take_ids.map(String) : [];
           const ids = [...new Set([...ours, ...open])];
           this.deps.close?.(ids);
@@ -158,6 +160,11 @@ export class ShareActions {
           const takeIds = Array.isArray(result.take_ids) ? result.take_ids.map(String) : [];
           await this.deps.ack?.(profile, host, result.grant_id, takeIds).catch(() => undefined);
         }
+      }
+      // A late answer for one spent job must not delay the rest of the profile.
+      if (posted.kind === 'error' && posted.status === 404 && posted.code === 'none') {
+        this.answered.delete(job.id);
+        continue;
       }
       if (job.type === 'logout' && posted.kind !== 'ok') {
         this.answered.set(job.id, result);

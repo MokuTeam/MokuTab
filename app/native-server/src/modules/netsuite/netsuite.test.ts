@@ -237,7 +237,7 @@ describe('store client', () => {
       { borrowed: 'timeout' },
     );
     const account = { account: '1234567_SB2', host: HOST } as any;
-    expect(await tools.publishChanged(account, 'work', false)).toMatchObject({ state: 'borrowed' });
+    expect(await tools.publishChanged(account, 'work', false)).toMatchObject({ state: 'unknown' });
     expect(store.calls).toEqual([]);
     expect(browser.written).toEqual([]);
   });

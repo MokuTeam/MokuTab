@@ -211,7 +211,7 @@ describe('logout', () => {
     expect(logouts).toHaveLength(1);
   });
 
-  test('a profile with no opt-in is asked every 30 s, one with an opt-in every time', async () => {
+  test('a profile with no opt-in is asked every 20 s, one with an opt-in every time', async () => {
     let clock = 1000;
     const idle = build({ now: () => clock, policy: () => policy({ allow: [] }) });
     await idle.actions.pollOnce('work');
@@ -439,6 +439,23 @@ describe('pollOnce', () => {
     expect(acks).toEqual([]);
   });
 
+  test('a late 404 does not delay a second erase job', async () => {
+    const jobs = ['late', 'current'].map((id) => ({ id, type: 'erase', account: '1234567' }));
+    const posts: string[] = [];
+    const { actions } = build({
+      erase: async () => ({ erased: 'not_written' }),
+      store: {
+        request: async (_m: string, route: string, options: any) => {
+          if (route === '/shared/actions') return { kind: 'ok', body: { actions: jobs } };
+          posts.push(options.body.id);
+          return { kind: 'error', status: 404, code: 'none' };
+        },
+      } as any,
+    });
+    await actions.pollOnce('work');
+    expect(posts).toEqual(['late', 'current']);
+  });
+
   test('an erase result answered with open takes is sent once more naming them, and acknowledged for ours', async () => {
     const posts: any[] = [];
     const results: any[] = [];
@@ -448,6 +465,7 @@ describe('pollOnce', () => {
     const { actions } = build({
       erase: async () => ({ erased: 'yes', grant_id: 'g1', take_ids: ['t1'], gen: 3 }),
       ack: async (_p, _h, grant, ids) => void acks.push([grant, ids]),
+      closeMissing: async () => true,
       close: (ids) => void closed.push(...ids),
       store: {
         request: async (_m: string, route: string, options: any = {}) => {

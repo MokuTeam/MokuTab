@@ -15,7 +15,7 @@ import { NativeMessageType } from '@mokuhub/mokutab-shared';
 import { askBridge } from '../../bridge-channel';
 import { moduleExplicitlyOn } from '../../extension-module';
 import { ACCOUNT_HOST } from './cookies';
-import { createShareKey, dropShareKey, limitShareKey, shareMarkers } from './share';
+import { createShareKey, retryShareKey, limitShareKey, shareMarkers } from './share';
 
 export const NS_POPUP_LIST_MESSAGE = 'ns_sessions_list';
 export const NS_POPUP_OPEN_MESSAGE = 'ns_session_open';
@@ -180,14 +180,12 @@ async function handleShareMessage(
     }
     const takeId = message?.take_id;
     const made = await createShareKey(takeId);
-    const sent = await env.ask(
-      NativeMessageType.NS_SHARE_KEY,
-      { take_id: made.take_id, pub: made.pub },
-      KEY_TIMEOUT_MS,
-    );
+    const sent = await env
+      .ask(NativeMessageType.NS_SHARE_KEY, { take_id: made.take_id, pub: made.pub }, KEY_TIMEOUT_MS)
+      .catch(() => null);
     if (sent?.ok === true) return { ok: true, code: made.code };
-    // The board did not take it: a retry may make a fresh one.
-    dropShareKey(made.take_id);
+    // An answer can be lost after the store has accepted the key. It accepts the same key again.
+    retryShareKey(made.take_id);
     return fail('store_unreachable');
   } catch {
     return fail('open_failed');

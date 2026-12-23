@@ -1061,6 +1061,24 @@ describe('a report the store answers with open takes', () => {
     return { share, posts, acks, erases: () => erases };
   };
 
+  test.each(['held', 'offline', 'malformed'])(
+    'a second profile is %s: never extend yes',
+    async (state) => {
+      const t = setup([openTakes], {
+        connectedProfiles: () => ['work', 'other'],
+        markers: async (profile) => {
+          if (profile === 'work') return [];
+          if (state === 'offline') throw new Error('offline');
+          if (state === 'malformed') return [{}];
+          return [{ host: '1234567.app.netsuite.com', grant_id: GRANT, take_ids: [OPEN] }];
+        },
+      });
+      expect((await t.share.returnShared('work', '1234567')).reported).toBe(false);
+      expect(t.posts).toHaveLength(1);
+      expect(t.acks).toEqual([]);
+    },
+  );
+
   test('is sent once more, erased again, naming ours and the open ones, and acknowledged for ours', async () => {
     const t = setup([openTakes]);
     expect(await t.share.returnShared('work', '1234567')).toEqual({

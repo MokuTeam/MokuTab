@@ -63,7 +63,8 @@ function liveTools(): NsSessionTools {
       borrowed: async (profile, host) => {
         // The extension may probe the session (two fetches of up to 10 s): wait longer than that.
         const data = await ask(profile, NativeMessageType.NS_SHARE_MARKERS, {}, 30_000);
-        const list: any[] = Array.isArray(data?.markers) ? data.markers : [];
+        if (!Array.isArray(data?.markers)) throw new Error('marker list unavailable');
+        const list: any[] = data.markers;
         return list.some((m) => m?.host === host && m?.live === true);
       },
       writeCookies: async (profile, host, cookies) => {
@@ -141,7 +142,8 @@ function shareImport(): ShareImport {
         }),
       markers: async (profile) => {
         const data = await ask(profile, NativeMessageType.NS_SHARE_MARKERS, {}, 30_000);
-        return Array.isArray(data?.markers) ? data.markers : [];
+        if (!Array.isArray(data?.markers)) throw new Error('marker list unavailable');
+        return data.markers;
       },
       connectedProfiles: () => profileRegistry.getConnectedProfiles(),
       reports: fileReportStore(),
@@ -181,6 +183,7 @@ function ensureSharePoller(): void {
     }),
     ack: (profile, host, grantId, takeIds) =>
       shareImport().acknowledge(profile, host, grantId, takeIds),
+    closeMissing: (profile, ids) => shareImport().closeMissing(profile, ids),
     importing: (ids) => shareImport().isImporting(ids),
     close: (ids) => shareImport().closeTakes(ids),
   });
