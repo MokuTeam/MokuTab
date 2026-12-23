@@ -3,8 +3,9 @@ import fs from 'node:fs';
 import { NativeMessageType } from '@mokuhub/mokutab-shared';
 import { profileRegistry } from '../server/profile-registry';
 import { createToolRouter } from './register-tools';
-import { CONDITIONAL_TAB_TOOL, memoryHeadroomMb } from './tab-admission';
-import { resetBridgeTabHygiene } from './tab-hygiene';
+import { CONDITIONAL_TAB_TOOL, memoryHeadroomMb, recordDriverTab } from './tab-admission';
+import nativeMessagingHostInstance from '../native-messaging-host';
+import { resetBridgeTabHygiene, setProfileIdleMinutes } from './tab-hygiene';
 
 const CAP = 'MOKUTAB_MAX_AGENT_TABS';
 const FLOOR = 'MOKUTAB_MIN_FREE_MEMORY_MB';
@@ -16,7 +17,7 @@ function text(result: { content: unknown[] }): string {
   return `${error.code}: ${error.message}`;
 }
 
-function fakeExtension() {
+function fakeExtension({ old = false }: { old?: boolean } = {}) {
   jest.spyOn(profileRegistry, 'getConnectedProfiles').mockReturnValue(['work', 'agent']);
   jest.spyOn(profileRegistry, 'getActiveProfile').mockReturnValue('work');
   let tabId = 100;
@@ -26,10 +27,23 @@ function fakeExtension() {
       data: { tabId: tabId++, windowId: 5 },
     }),
   );
+  const info = jest.fn(
+    async (_profile: string, _tabId: number, _timeout?: number): Promise<any> => ({
+      status: 'success',
+      data: { exists: true },
+    }),
+  );
   const send = jest
     .spyOn(profileRegistry, 'sendRequest')
-    .mockImplementation(async (profile, payload: any, type) => {
+    .mockImplementation(async (profile, payload: any, type, timeout) => {
       if (type === NativeMessageType.AGENT_TAB_OPEN) return open(profile);
+      if (type === NativeMessageType.AGENT_TAB_INFO) return info(profile, payload.tabId, timeout);
+      if (old && payload?.name === CONDITIONAL_TAB_TOOL) {
+        return {
+          status: 'success',
+          data: { isError: true, content: [{ text: `Tool ${CONDITIONAL_TAB_TOOL} not found` }] },
+        };
+      }
       if (payload?.name === 'get_windows_and_tabs') {
         return {
           status: 'success',
@@ -59,7 +73,7 @@ function fakeExtension() {
       }
       return { status: 'success', data: { closed: true } };
     });
-  return { open, send };
+  return { open, send, info };
 }
 
 function deferred() {
@@ -150,6 +164,105 @@ describe('bridge tab admission', () => {
     expect(open).toHaveBeenCalledTimes(1);
     expect(results.filter((result) => !result.isError)).toHaveLength(1);
     expect(results.filter((result) => text(result).startsWith('TabLimit:'))).toHaveLength(4);
+  });
+
+  test('a person-closed function tab frees its slot', async () => {
+    process.env[CAP] = '1';
+    const { info } = fakeExtension();
+    recordDriverTab('work', 5);
+    info.mockResolvedValueOnce({ status: 'success', data: { exists: false } });
+    const router = createToolRouter();
+    expect((await router.handleToolCall('chrome_lease_tab', {})).isError).toBeFalsy();
+    expect(info).toHaveBeenCalledWith('work', 5, 1000);
+  });
+
+  test('a person-closed lease frees its slot with idle close off', async () => {
+    process.env[CAP] = '1';
+    const { info, send } = fakeExtension();
+    const router = createToolRouter();
+    setProfileIdleMinutes('work', 0);
+    const first = JSON.parse(text(await router.handleToolCall('chrome_lease_tab', {})));
+    info.mockResolvedValueOnce({ status: 'success', data: { exists: false } });
+    expect((await router.handleToolCall('chrome_lease_tab', {})).isError).toBeFalsy();
+    expect(info).toHaveBeenCalledWith('work', first.tabId, 1000);
+    expect(send.mock.calls.some(([, , type]) => type === NativeMessageType.AGENT_TAB_CLOSE)).toBe(
+      false,
+    );
+  });
+
+  test('five cap misses share one recheck and only one caller gets the freed slot', async () => {
+    process.env[CAP] = '1';
+    const { info, open } = fakeExtension();
+    const router = createToolRouter();
+    await router.handleToolCall('chrome_lease_tab', {});
+    const probe = deferred();
+    info.mockImplementationOnce(() => probe.reply);
+    const calls = Array.from({ length: 5 }, () => router.handleToolCall('chrome_lease_tab', {}));
+    expect(info).toHaveBeenCalledTimes(1);
+    probe.resolve({ status: 'success', data: { exists: false } });
+    const results = await Promise.all(calls);
+    expect(open).toHaveBeenCalledTimes(2);
+    expect(results.filter((result) => !result.isError)).toHaveLength(1);
+    expect(results.filter((result) => text(result).startsWith('TabLimit:'))).toHaveLength(4);
+  });
+
+  test('failed or timed-out checks keep counting the tab', async () => {
+    process.env[CAP] = '1';
+    const { info, open } = fakeExtension();
+    const router = createToolRouter();
+    await router.handleToolCall('chrome_lease_tab', {});
+    info.mockResolvedValueOnce({ status: 'error', data: { exists: false } });
+    expect(text(await router.handleToolCall('chrome_lease_tab', {}))).toMatch(/^TabLimit:/);
+    info.mockRejectedValueOnce(new Error('request timed out'));
+    expect(text(await router.handleToolCall('chrome_lease_tab', {}))).toMatch(/^TabLimit:/);
+    expect(open).toHaveBeenCalledTimes(1);
+  });
+
+  test('the legacy no-profile entry is probed on its own transport', async () => {
+    process.env[CAP] = '1';
+    const { info } = fakeExtension();
+    recordDriverTab(null, 5);
+    const native = jest
+      .spyOn(nativeMessagingHostInstance, 'sendRequestToExtensionAndWait')
+      .mockResolvedValueOnce({ status: 'success', data: { exists: false } });
+    expect((await createToolRouter().handleToolCall('chrome_lease_tab', {})).isError).toBeFalsy();
+    expect(native).toHaveBeenCalledWith(
+      { tabId: 5, existence_only: true },
+      NativeMessageType.AGENT_TAB_INFO,
+      1000,
+    );
+    expect(info).not.toHaveBeenCalled();
+  });
+
+  test('an older extension can navigate below the cap and its reported tab uses a slot', async () => {
+    process.env[CAP] = '1';
+    const { send } = fakeExtension({ old: true });
+    const router = createToolRouter();
+    const args = { url: 'https://example.com' };
+    expect((await router.handleToolCall('chrome_navigate', args)).isError).toBeFalsy();
+    const calls = send.mock.calls.filter((call) => call[2] === NativeMessageType.CALL_TOOL);
+    expect(calls.map(([, body]: any[]) => body.name)).toEqual([
+      CONDITIONAL_TAB_TOOL,
+      'chrome_navigate',
+    ]);
+    expect(text(await router.handleToolCall('chrome_lease_tab', {}))).toMatch(/^TabLimit:/);
+  });
+
+  test('an older extension at the cap never receives a plain retry', async () => {
+    process.env[CAP] = '1';
+    const { send } = fakeExtension({ old: true });
+    const router = createToolRouter();
+    await router.handleToolCall('chrome_lease_tab', {});
+    send.mockClear();
+    expect(
+      text(
+        await router.handleToolCall('chrome_navigate', { url: 'https://example.com', tabId: 55 }),
+      ),
+    ).toMatch(/^TabLimit:/);
+    expect(send.mock.calls.map(([, body, type]: any[]) => body.name ?? type)).toEqual([
+      NativeMessageType.AGENT_TAB_INFO,
+      CONDITIONAL_TAB_TOOL,
+    ]);
   });
 
   test('a failed open returns the slot', async () => {

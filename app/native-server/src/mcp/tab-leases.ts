@@ -204,12 +204,8 @@ export class LeaseTable {
     return this.leases.size;
   }
 
-  get agentCount(): number {
-    let count = 0;
-    for (const lease of this.leases.values()) {
-      if (!lease.adopted || lease.adoptedTracked) count++;
-    }
-    return count;
+  agentLeases(): TabLease[] {
+    return [...this.leases.values()].filter((lease) => !lease.adopted || lease.adoptedTracked);
   }
 
   /** How many leases `owner` holds: what switches that session to strict targeting. */
@@ -449,6 +445,14 @@ export class TrackedTabTable {
 
   untrack(profile: string, tabId: number): boolean {
     return this.entries.delete(this.key(profile, tabId));
+  }
+
+  get(profile: string, tabId: number): TrackedTab | undefined {
+    return this.entries.get(this.key(profile, tabId));
+  }
+
+  all(): TrackedTab[] {
+    return [...this.entries.values()];
   }
 
   has(profile: string, tabId: number): boolean {

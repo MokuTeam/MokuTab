@@ -90,11 +90,11 @@ export function memoryHeadroomMb(
 }
 
 let inFlight = 0;
-const driverTabs = new Map<string | null, Set<number>>();
+const driverTabs = new Map<string | null, Map<number, object>>();
 
 export function recordDriverTab(profile: string | null, tabId: number): void {
-  const tabs = driverTabs.get(profile) ?? new Set<number>();
-  tabs.add(tabId);
+  const tabs = driverTabs.get(profile) ?? new Map<number, object>();
+  tabs.set(tabId, {});
   driverTabs.set(profile, tabs);
 }
 
@@ -105,9 +105,9 @@ export function forgetDriverTab(profile: string | null, tabId: number): void {
 }
 
 function count(): number {
-  let total = bridgeLeases.agentCount + bridgeTrackedTabs.size + inFlight;
+  let total = bridgeLeases.agentLeases().length + bridgeTrackedTabs.size + inFlight;
   for (const [profile, tabs] of driverTabs) {
-    for (const id of tabs) {
+    for (const id of tabs.keys()) {
       const lease = profile === null ? undefined : bridgeLeases.findByTab(profile, id);
       if (
         profile === null ||
@@ -133,6 +133,67 @@ export function forgetDriverProfile(profile: string | null): void {
   driverTabs.delete(profile);
 }
 
+type TabExists = (profile: string | null, tabId: number) => Promise<boolean | undefined>;
+let checking: Promise<boolean> | undefined;
+
+/** Collapse concurrent cap misses into one round of read-only existence checks. */
+export function recheckAgentTabs(exists: TabExists): Promise<boolean> {
+  if (checking) return checking;
+  const profiles = new Map<string | null, Map<number, Array<() => boolean>>>();
+  const add = (profile: string | null, id: number, forget: () => boolean) => {
+    const tabs = profiles.get(profile) ?? new Map<number, Array<() => boolean>>();
+    const removals = tabs.get(id) ?? [];
+    removals.push(forget);
+    tabs.set(id, removals);
+    profiles.set(profile, tabs);
+  };
+
+  // Remove only entries from the snapshot. A late reply must not erase a tab
+  // recorded after a reconnect, ownership change or another open.
+  for (const lease of bridgeLeases.agentLeases()) {
+    add(
+      lease.profile,
+      lease.tabId,
+      () => bridgeLeases.get(lease.lease) === lease && bridgeLeases.delete(lease.lease),
+    );
+  }
+  for (const tab of bridgeTrackedTabs.all()) {
+    add(
+      tab.profile,
+      tab.tabId,
+      () =>
+        bridgeTrackedTabs.get(tab.profile, tab.tabId) === tab &&
+        bridgeTrackedTabs.untrack(tab.profile, tab.tabId),
+    );
+  }
+  for (const [profile, tabs] of driverTabs) {
+    for (const [id, entry] of tabs) {
+      add(profile, id, () => {
+        if (driverTabs.get(profile)?.get(id) !== entry) return false;
+        forgetDriverTab(profile, id);
+        return true;
+      });
+    }
+  }
+
+  const checks = [...profiles].flatMap(([profile, tabs]) =>
+    [...tabs].map(async ([id, removals]) => {
+      try {
+        if ((await exists(profile, id)) !== false) return false;
+        return removals.map((forget) => forget()).some(Boolean);
+      } catch {
+        return false;
+      }
+    }),
+  );
+  checking = Promise.all(checks)
+    .then((dropped) => dropped.some(Boolean))
+    .finally(() => {
+      checking = undefined;
+    });
+  return checking;
+}
+
 // Held while an open is waiting for its reply, or ownership is being retired.
 export function holdTabSlots(slots = 1): () => void {
   inFlight += slots;
@@ -145,7 +206,11 @@ const RETRY =
   'Nothing was opened. Release tabs with chrome_release_tab, reuse a lease, ' +
   'run checks one after another, or retry later.';
 
-export function reserveAgentTab(slots = 1): { refusal?: string; release?: () => void } {
+export function reserveAgentTab(slots = 1): {
+  refusal?: string;
+  release?: () => void;
+  atCap?: true;
+} {
   const max = setting(MAX_TABS);
   const floor = setting(MIN_MEMORY);
   if (max === null && floor === null) return {};
@@ -153,7 +218,10 @@ export function reserveAgentTab(slots = 1): { refusal?: string; release?: () => 
     const open = count();
     if (open + slots > max) {
       const batch = slots > 1 ? ` Requested ${slots} tabs.` : '';
-      return { refusal: `TabLimit: ${open} open or pending, limit ${max}.${batch} ${RETRY}` };
+      return {
+        atCap: true,
+        refusal: `TabLimit: ${open} open or pending, limit ${max}.${batch} ${RETRY}`,
+      };
     }
   }
   if (floor !== null) {

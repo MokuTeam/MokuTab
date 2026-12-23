@@ -111,6 +111,7 @@ import {
   holdTabSlots,
   mayOpenBrowserTab,
   recordDriverTab,
+  recheckAgentTabs,
   reserveAgentTab,
   tabAdmissionInfo,
 } from './tab-admission';
@@ -127,11 +128,43 @@ import {
   viewerStreamManager,
 } from '../server/viewer-stream';
 
+const ADMISSION_INFO_TIMEOUT_MS = 1000;
+
+async function retryTabReservation(slots = 1): Promise<ReturnType<typeof reserveAgentTab>> {
+  const dropped = await profileActivity.exit(() =>
+    recheckAgentTabs(async (profile, tabId) => {
+      const payload = { tabId, existence_only: true };
+      const type = NativeMessageType.AGENT_TAB_INFO;
+      if (profile === null) {
+        assertUnnamedRouteAllowed('the legacy native-messaging host (it cannot name its profile)');
+        const reply = await nativeMessagingHostInstance.sendRequestToExtensionAndWait(
+          payload,
+          type,
+          ADMISSION_INFO_TIMEOUT_MS,
+        );
+        return reply?.status === 'success' ? reply.data?.exists : undefined;
+      }
+      const serial = profileRegistry.getConnectionSerial(profile);
+      const reply = await profileRegistry.sendRequest(
+        profile,
+        payload,
+        type,
+        ADMISSION_INFO_TIMEOUT_MS,
+      );
+      return reply?.status === 'success' && profileRegistry.getConnectionSerial(profile) === serial
+        ? reply.data?.exists
+        : undefined;
+    }),
+  );
+  if (dropped) scheduleBridgeSweep();
+  return reserveAgentTab(slots);
+}
+
 // The extension resolves reuse and checks the refusal immediately before creating a tab.
 async function sendBrowserTool(
   name: string,
   args: JsonObject,
-  send: (payload: JsonObject) => Promise<any>,
+  send: (payload: JsonObject, fixedRoute: boolean) => Promise<any>,
   record?: (result: CallToolResult) => CallToolResult | undefined,
   probe = false,
   trackOnlyGuarded = false,
@@ -146,32 +179,33 @@ async function sendBrowserTool(
     args.tabs.length <= 20
       ? args.tabs.length
       : 0;
-  const admission = conditional || probe || ownerBatch ? reserveAgentTab(ownerBatch || 1) : {};
+  const initial = conditional || probe || ownerBatch ? reserveAgentTab(ownerBatch || 1) : {};
+  const admission = initial.atCap ? await retryTabReservation(ownerBatch || 1) : initial;
   if (!conditional && admission.refusal) {
     return { status: 'success', data: routeError(admission.refusal) };
   }
   try {
     const guarded = (conditional || probe) && (admission.release || admission.refusal);
-    const response = await send({
-      name,
-      args,
-      ...(guarded
-        ? { tabAdmission: { tool: CONDITIONAL_TAB_TOOL, refusal: admission.refusal } }
-        : {}),
-    });
+    let response = await send(
+      {
+        name,
+        args,
+        ...(guarded
+          ? { tabAdmission: { tool: CONDITIONAL_TAB_TOOL, refusal: admission.refusal } }
+          : {}),
+      },
+      !!guarded,
+    );
     if (
       guarded &&
       response.status === 'success' &&
       response.data?.isError &&
       response.data.content?.[0]?.text === `Tool ${CONDITIONAL_TAB_TOOL} not found`
     ) {
-      return {
-        status: 'success',
-        data: routeError(
-          admission.refusal ??
-            'Tab admission requires an updated MokuTab extension. Nothing was opened. Update it and retry.',
-        ),
-      };
+      if (admission.refusal) return { status: 'success', data: routeError(admission.refusal) };
+      // The exact unknown-wrapper error means no tool ran. Keep the reservation
+      // until the plain call has replied and its reported tabs are tracked.
+      response = await send({ name, args }, true);
     }
     if (response.status === 'success' && record && (!trackOnlyGuarded || guarded))
       return { ...response, data: record(response.data) };
@@ -219,7 +253,8 @@ function fnDeps(): FnDeps {
           const send = (body: unknown) =>
             profileRegistry.sendRequest(target, outgoing(body, type, target), type, timeoutMs);
           if (type === NativeMessageType.AGENT_TAB_OPEN) {
-            const admission = reserveAgentTab();
+            const initial = reserveAgentTab();
+            const admission = initial.atCap ? await retryTabReservation() : initial;
             if (admission.refusal) return { status: 'error', error: admission.refusal };
             try {
               const reply = await send(payload);
@@ -593,6 +628,7 @@ async function sendRequestToExtension(
   timeoutMs?: number,
   profile: string | null = null,
   modules: readonly BridgeModule[] = INSTALLED_MODULES,
+  forceLegacy = false,
 ): Promise<any> {
   if (profile) {
     assertProfileAllowed(profile);
@@ -614,7 +650,7 @@ async function sendRequestToExtension(
     }
   }
 
-  const activeProfile = profileRegistry.getActiveProfile();
+  const activeProfile = forceLegacy ? null : profileRegistry.getActiveProfile();
   if (activeProfile) {
     assertProfileAllowed(activeProfile);
     try {
@@ -1209,13 +1245,14 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       const response = await sendBrowserTool(
         toolName,
         nestedArgs,
-        (payload) =>
+        (payload, fixedRoute) =>
           sendRequestToExtension(
             payload,
             NativeMessageType.CALL_TOOL,
             120000,
-            routingProfile,
+            fixedRoute ? targetProfile : routingProfile,
             installed,
+            fixedRoute && targetProfile === null,
           ),
         (result) => recordOpenedTabs(result, targetProfile),
         nestedOwner?.opensTab?.(toolName, nestedArgs),
@@ -1446,7 +1483,8 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
           }
         }
         // Awaited here so a rejection becomes a tool error, not a protocol error.
-        const admission = routed.args.adopt_tab_id === undefined ? reserveAgentTab() : {};
+        const initial = routed.args.adopt_tab_id === undefined ? reserveAgentTab() : {};
+        const admission = initial.atCap ? await retryTabReservation() : initial;
         if (admission.refusal) return routeError(admission.refusal);
         try {
           return await handleLeaseTab(routed.args, leaseTarget, signal);
@@ -1747,13 +1785,14 @@ export function createToolRouter(options: ToolRouterOptions = {}): ToolRouter {
       const response = await sendBrowserTool(
         name,
         effectiveArgs,
-        (payload) =>
+        (payload, fixedRoute) =>
           sendRequestToExtension(
             payload,
             NativeMessageType.CALL_TOOL,
             120000,
-            routingProfile,
+            fixedRoute ? effectiveProfile : routingProfile,
             installed,
+            fixedRoute && effectiveProfile === null,
           ),
         recordTabHygieneAfterCall,
         owner?.opensTab?.(name, effectiveArgs),
