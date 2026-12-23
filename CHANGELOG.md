@@ -8,7 +8,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) co
 
 ### Added
 
-- **A shared folder of browser functions.** The bridge also reads `<data dir>/functions-shared` (or `MOKUTAB_SHARED_FN_DIR`), a clone of a team repository that you update with `git pull`. Private functions win, the bridge never writes there, and shared functions that use `vault`, focus or paste never run. See [docs/TOOLS.md](docs/TOOLS.md).
+- **A shared folder of browser functions.** The bridge also reads `<data dir>/functions-shared` (or `MOKUTAB_SHARED_FN_DIR`), a clone of a team repository that you update with `git pull`. Private functions win, the bridge never writes there, and shared functions that use `vault`, focus, paste or a NetSuite session tool never run. See [docs/TOOLS.md](docs/TOOLS.md).
 
 ### Fixed
 

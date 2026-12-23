@@ -555,6 +555,14 @@ export class FnRegistry {
    * out_file) but cannot commit one.
    */
   async handCommitted(name: string): Promise<string | null> {
+    // git sees only a link: what it points at changes with a teammate's pull.
+    const shared = this.shared();
+    if (
+      shared &&
+      fs.realpathSync(this.fileFor(name)).startsWith(fs.realpathSync(shared.dir) + path.sep)
+    ) {
+      return `${this.rel(this.fileFor(name))} is a link into the shared folder`;
+    }
     if (!(await this.isClean(name))) {
       return `${this.rel(this.fileFor(name))} is not committed exactly as it is on disk`;
     }

@@ -28,6 +28,7 @@ import {
 } from '@mokuhub/mokutab-shared';
 import {
   checkParams,
+  FN_BRIDGE_TOOL_ALLOWLIST,
   isHelperName,
   pausedParams,
   renderTemplate,
@@ -443,9 +444,11 @@ function handleList(args: Record<string, any>, deps: FnDeps): CallToolResult {
       continue;
     }
     const def = entry.definition as FnDefinition;
-    const haystack = `${def.name} ${def.description} ${(def.tags ?? []).join(' ')}`.toLowerCase();
+    // A typo in a teammate's file must not fail the whole list.
+    const tags = Array.isArray(def.tags) ? def.tags.map(String) : [];
+    const haystack = `${def.name} ${def.description} ${tags.join(' ')}`.toLowerCase();
     if (query && !query.split(/\s+/).every((word) => haystack.includes(word))) continue;
-    if (tag && !(def.tags ?? []).some((t) => t.toLowerCase() === tag)) continue;
+    if (tag && !tags.some((t) => t.toLowerCase() === tag)) continue;
     const runs = state[def.name];
     // Never ran successfully at all (not even a preview): hidden unless asked.
     if (!runs?.last_ok_at && !includeDrafts) {
@@ -947,10 +950,18 @@ async function handleRun(
     }
     // A teammate's commit passes handCommitted, so a shared function must never get that far:
     // it could read this person's vault.
-    if (shared && (def.vault !== undefined || usesFocusOrPaste(def))) {
+    // The bridge tools are the NetSuite session ones: they read vault items by id and move logins.
+    if (
+      shared &&
+      (def.vault !== undefined ||
+        usesFocusOrPaste(def) ||
+        def.steps.some((s) =>
+          FN_BRIDGE_TOOL_ALLOWLIST.includes((s as { tool?: string }).tool ?? ''),
+        ))
+    ) {
       return errorResult(
-        `${name} is a shared function that uses vault, focus or paste. Logins and focus functions ` +
-          `must be in the private registry (${deps.registry.dir}). Nothing was run.`,
+        `${name} is a shared function that uses vault, focus, paste or a session tool. Logins and ` +
+          `focus functions must be in the private registry (${deps.registry.dir}). Nothing was run.`,
       );
     }
     // Functions that type vault values or use focus/paste run only as a person committed them.

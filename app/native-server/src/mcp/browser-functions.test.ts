@@ -2604,6 +2604,19 @@ describe('shared functions folder', () => {
     ],
     ['focus', { target: { url: 'https://acme.example.com/', focus: true } }],
     ['paste', { steps: [{ id: 'otp', type: 'paste', selector: '#otp' }] }],
+    [
+      'a session tool',
+      {
+        steps: [
+          {
+            id: 'lock',
+            type: 'tool',
+            tool: 'netsuite_session_lock',
+            args: { account: '1234567', vault_item: 'Acme' },
+          },
+        ],
+      },
+    ],
   ])('a shared function with %s never runs, though a person committed it', async (_, extra) => {
     await pull(readFn.name, { ...readFn, ...extra });
     const open = jest.spyOn(browser.driver, 'openTab');
@@ -2611,6 +2624,24 @@ describe('shared functions folder', () => {
     expect(run.isError).toBe(true);
     expect(body(run)).toMatch(/must be in the private registry.*Nothing was run/);
     expect(open).not.toHaveBeenCalled();
+  });
+
+  test('a private link into the shared folder does not pass as hand committed', async () => {
+    const def = { ...readFn, target: { url: 'https://acme.example.com/', focus: true } };
+    await pull(def.name, def);
+    const link = deps.registry.fileFor(def.name);
+    fs.mkdirSync(path.dirname(link), { recursive: true });
+    fs.symlinkSync(new FnRegistry(shared).fileFor(def.name), link);
+    await execGit(['init', '-q'], deps.registry.dir);
+    await execGit(['add', '-A'], deps.registry.dir);
+    await execGit([...who, 'commit', '-q', '-m', 'link'], deps.registry.dir);
+    const run = await call(FN_RUN_TOOL, { name: def.name, params: { id: 1 } });
+    expect(body(run)).toMatch(/link into the shared folder.*Nothing was run/);
+  });
+
+  test('a shared file with tags that are not a list does not break the list', async () => {
+    await pull(readFn.name, { ...readFn, tags: 'team' });
+    expect(names((await list()).functions)).toEqual([readFn.name]);
   });
 
   test('a resumed run keeps the previewed definition, whatever a later pull brings', async () => {
