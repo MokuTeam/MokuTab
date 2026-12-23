@@ -12,11 +12,6 @@ vi.mock('@/entrypoints/background/tools/browser/snapshot/debugger-session', () =
 }));
 
 import { fileUploadTool } from '@/entrypoints/background/tools/browser/file-upload';
-import {
-  buildScreenshotContent,
-  screenshotTool,
-} from '@/entrypoints/background/tools/browser/screenshot';
-import { openAgentTab } from '@/entrypoints/background/agent-tabs';
 
 function text(result: { content: Array<{ type: string; text?: string }> }): string {
   return result.content.map((block) => block.text ?? '').join('\n');
@@ -75,65 +70,5 @@ describe('chrome_upload_file by uid', () => {
     expect(text(result)).toMatch(/not a file input/);
     const methods = snapshotSendCommand.mock.calls.map((call) => call[1]);
     expect(methods).not.toContain('DOM.setFileInputFiles');
-  });
-});
-
-describe('chrome_screenshot of a hidden tab', () => {
-  beforeEach(() => {
-    (chrome as any).windows = {
-      create: vi.fn().mockResolvedValue({ id: 900, tabs: [{ id: 901 }] }),
-      get: vi.fn().mockResolvedValue({ id: 900, state: 'normal' }),
-    };
-    (chrome as any).storage.session = {
-      get: vi.fn().mockResolvedValue({}),
-      set: vi.fn().mockResolvedValue(undefined),
-    };
-    (chrome.tabs.create as any) = vi.fn().mockResolvedValue({ id: 902 });
-    // A page that answers: only such a tab may move.
-    (chrome as any).scripting = { executeScript: vi.fn().mockResolvedValue([{ result: 1 }]) };
-  });
-
-  it('keeps refusing a full-page capture of a hidden tab outside the agents window', async () => {
-    await openAgentTab({});
-    (chrome.windows.create as any).mockClear();
-    (chrome.tabs.get as any) = vi
-      .fn()
-      .mockResolvedValue({ id: 5, windowId: 1, active: false, url: 'https://example.com' });
-
-    const result = await screenshotTool.execute({ name: 's', tabId: 5, fullPage: true });
-
-    expect(result.isError).toBe(true);
-    expect(text(result)).toMatch(/is not the visible tab/);
-    expect(chrome.windows.create).not.toHaveBeenCalled();
-  });
-
-  it('moves a hidden agents-window tab to its own window for a full-page capture', async () => {
-    const opened = await openAgentTab({});
-    (chrome.windows.create as any).mockReset().mockResolvedValue({ id: 950 });
-    const hidden = {
-      id: 902,
-      windowId: opened.windowId,
-      active: false,
-      url: 'https://example.com',
-    };
-    // In the agents window until the move, then in the new one.
-    (chrome.tabs.get as any) = vi.fn(async () =>
-      (chrome.windows.create as any).mock.calls.length > 0
-        ? { ...hidden, windowId: 950, active: true }
-        : hidden,
-    );
-
-    const result = await screenshotTool.execute({ name: 's', tabId: 902, fullPage: true });
-
-    expect(chrome.windows.create).toHaveBeenCalledWith({ tabId: 902, focused: false });
-    // The capture itself needs a real page; the visibility refusal must be gone.
-    expect(text(result)).not.toMatch(/is not the visible tab/);
-  });
-
-  it('reports the move in the metadata', () => {
-    const content = buildScreenshotContent({ name: 's', tabId: 902, movedToWindow: 950 });
-    expect(JSON.parse((content[0] as { text: string }).text)).toMatchObject({
-      moved_to_window: 950,
-    });
   });
 });

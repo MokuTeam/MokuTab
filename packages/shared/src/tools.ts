@@ -446,7 +446,7 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
       'storeBase64:true returns the capture as an MCP image block; the accompanying text block holds metadata only (tabId, url, name, width, height, mimeType, bytes, fileSaved, fullPath), never the base64 payload. ' +
       'storeBase64 and savePng are independent flags: setting both returns the image and writes a PNG to the Downloads folder. ' +
       'out_file writes the image bytes to an absolute path of your choosing and returns a saved_to summary; add no_inline:true to keep the image out of the response. ' +
-      'A hidden tab of the agents window (a leased tab that is not the visible one) is moved to an unfocused window of its own when the capture needs a visible tab (fullPage, selector, or a failed CDP viewport capture); the metadata then carries moved_to_window. A hidden tab outside the agents window is never moved, nor is one whose page has a JS dialog open or does not answer: the call then fails and says so.',
+      'A hidden tab (a leased tab in the minimized agents window) is captured where it is, with fullPage and selector too: it is never moved or shown. A busy page is waited for up to 60 s. The call fails at once while a JS dialog is open.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -463,7 +463,7 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
         background: {
           type: 'boolean',
           description:
-            'Attempt capture without bringing tab/window to foreground. CDP-based capture is used for simple viewport captures. For element/full-page capture, the tab may still be made active in its window without focusing the window. Default: false',
+            'Take a plain viewport capture of the visible tab through CDP too, as a hidden tab always is. No capture activates a tab or a window. Default: false',
         },
         width: { type: 'number', description: 'Width in pixels (default: 800)' },
         height: { type: 'number', description: 'Height in pixels (default: 600)' },
@@ -735,7 +735,7 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
   {
     name: CORE_TOOL_NAMES.BROWSER.RELEASE_TAB,
     description:
-      'End a lease from chrome_lease_tab and close its tab (keep_tab:true leaves the tab open). Call it when the agent is done. The answer says tab_closed:false with close_error when a person took the tab or its page kept it open, and beforeunload_accepted:true when the close dropped a "Leave site?" prompt.',
+      'End a lease from chrome_lease_tab and close its tab (keep_tab:true leaves the tab open; a tab taken with adopt_tab_id stays open unless keep_tab:false). Call it when the agent is done. The answer says tab_closed:false with close_error when a person took the tab or its page kept it open, and beforeunload_accepted:true when the close dropped a "Leave site?" prompt.',
     inputSchema: {
       type: 'object',
       properties: {

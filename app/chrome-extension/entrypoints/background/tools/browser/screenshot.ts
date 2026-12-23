@@ -10,10 +10,8 @@ import {
   compressImage,
 } from '../../../../utils/image-utils';
 import { screenshotContextManager } from '@/utils/screenshot-context';
-import { promoteToOwnWindow } from '../../agent-tabs';
-import { heldByPersonToolResult, isHeldTab } from '../../held-tabs';
 import { isAgentOwnedTab } from '../../agent-tab-registry';
-import { ensureDialogWatch, pingTab } from './dialog-tracker';
+import { watchDuringCall } from './dialog-tracker';
 import { DialogOpenError, openDialog, runUnlessDialog, stopOnDialog } from './settle';
 
 // Screenshot-specific constants
@@ -122,8 +120,6 @@ export interface ScreenshotContentInput {
   fullPath?: string;
   downloadId?: number;
   saveError?: string;
-  /** The hidden tab was moved out of the agents window into this window to be captured. */
-  movedToWindow?: number;
 }
 
 /** Decoded byte count of a base64 string, without decoding it. */
@@ -167,82 +163,103 @@ export function buildScreenshotContent(input: ScreenshotContentInput): ToolResul
   if (input.fullPath !== undefined) metadata.fullPath = input.fullPath;
   if (input.downloadId !== undefined) metadata.downloadId = input.downloadId;
   if (input.saveError !== undefined) metadata.saveError = input.saveError;
-  if (input.movedToWindow !== undefined) metadata.moved_to_window = input.movedToWindow;
 
   content.push({ type: 'text', text: JSON.stringify(metadata) });
   return content;
 }
 
-function notVisibleMessage(tabId: number): string {
-  return (
-    `Tab ${tabId} is not the visible tab of its window, so it cannot be captured this way. ` +
-    'Only a tab in the agents window is moved to a window of its own for a capture; this one ' +
-    'is not (a tab of your own window is never moved). Make it the active tab of its window, ' +
-    'or take a plain viewport screenshot, which uses CDP for hidden tabs.'
-  );
-}
-
 function dialogBlocksCaptureMessage(
   tabId: number,
   dialog: { type: string; message: string },
-  movedToWindow?: number,
 ): string {
   return (
     `A JS ${dialog.type} dialog is open on tab ${tabId}: "${dialog.message}". ` +
     'The page cannot be captured until it is answered: call chrome_handle_dialog (accept or ' +
-    'dismiss), then take the screenshot again. ' +
-    (movedToWindow === undefined
-      ? 'The tab was not moved.'
-      : `The dialog opened during the capture; the tab is in a window of its own now (${movedToWindow}).`)
+    'dismiss), then take the screenshot again.'
   );
 }
 
-/** The capture stops here, and this is its reply. */
-class CaptureRefused extends Error {
-  constructor(readonly reply: ToolResult) {
-    super('capture refused');
+/** One picture of a tab's viewport, in device pixels. */
+interface ViewportShot {
+  dataUrl: string;
+  widthCss: number;
+  heightCss: number;
+}
+
+/** What CDP sees of a tab, shown in its window or not. `timeoutMs` covers both commands together. */
+async function captureOverCdp(tabId: number, timeoutMs?: number): Promise<ViewportShot> {
+  const { cdpSessionManager } = await import('@/utils/cdp-session-manager');
+  const deadline = timeoutMs === undefined ? undefined : Date.now() + timeoutMs;
+  const timeLeft = () =>
+    deadline === undefined ? undefined : { timeoutMs: Math.max(1, deadline - Date.now()) };
+  return cdpSessionManager.withSession(tabId, 'screenshot', async () => {
+    const metrics: any = await cdpSessionManager.sendCommand(
+      tabId,
+      'Page.getLayoutMetrics',
+      {},
+      timeLeft(),
+    );
+    const viewport = metrics?.layoutViewport || metrics?.visualViewport || {};
+    const shot: any = await cdpSessionManager.sendCommand(
+      tabId,
+      'Page.captureScreenshot',
+      { format: 'png' },
+      timeLeft(),
+    );
+    const base64Data = typeof shot?.data === 'string' ? shot.data : '';
+    if (!base64Data) throw new Error('CDP Page.captureScreenshot returned empty data');
+    return {
+      dataUrl: `data:image/png;base64,${base64Data}`,
+      widthCss: Math.round(viewport.clientWidth || 800),
+      heightCss: Math.round(viewport.clientHeight || 600),
+    };
+  });
+}
+
+/**
+ * How long each try to capture a hidden tab may take; 60 s together, half of
+ * the bridge's limit for a call. A command that a page never answers because it
+ * navigated away meanwhile (a login redirect) costs one short try. A busy page
+ * is asked again until it has time.
+ */
+const HIDDEN_CAPTURE_TRIES_MS = [5_000, 10_000, 20_000, 25_000];
+/** A failure in the middle of a navigation comes at once: let the new page arrive. */
+const HIDDEN_CAPTURE_PAUSE_MS = 500;
+
+/**
+ * Capture a hidden tab where it is. It is never brought into view for that: an
+ * agent's tab stays in the minimized agents window, a person's tab behind the
+ * one they look at.
+ */
+async function captureHiddenTab(tabId: number): Promise<ViewportShot> {
+  let failure: unknown;
+  for (const timeoutMs of HIDDEN_CAPTURE_TRIES_MS) {
+    try {
+      return await captureOverCdp(tabId, timeoutMs);
+    } catch (error) {
+      failure = error;
+      // The call has ended with the dialog already.
+      if (openDialog(tabId)) break;
+      await new Promise((resolve) => setTimeout(resolve, HIDDEN_CAPTURE_PAUSE_MS));
+    }
   }
-}
-
-/** How long a hidden page may take to answer before its tab stays where it is. */
-const MOVE_PING_TIMEOUT_MS = 15_000;
-
-/**
- * A capture in a window of its own needs a page that runs scripts. A slow page
- * is waited for. One that waits for a JS dialog never answers, and the move
- * would only put that dialog in front of the person: it throws at once.
- */
-async function assertMayMove(tabId: number): Promise<void> {
-  const ping = await runUnlessDialog(tabId, () => pingTab(tabId, MOVE_PING_TIMEOUT_MS));
-  // The wait is long enough for a person to have taken the tab.
-  if (isHeldTab(tabId)) throw new CaptureRefused(heldByPersonToolResult());
-  if (ping !== 'blocked') return;
-  throw new CaptureRefused(
-    createErrorResponse(
-      `The page on tab ${tabId} did not answer for ${MOVE_PING_TIMEOUT_MS / 1000} s (it is busy, or a ` +
-        'JS dialog is open that this extension cannot see), so it cannot be captured now. The tab was ' +
-        'not moved to a window of its own. Try again later.',
-    ),
+  throw new Error(
+    `Tab ${tabId} is not the visible tab of its window and could not be captured there ` +
+      `(${failure instanceof Error ? failure.message : String(failure)}). It was not moved or shown. ` +
+      'Try again when the page is idle; DevTools must not be open on it.',
   );
 }
 
-/** Time for a tab that just got its own window to paint before captureVisibleTab. */
-const PROMOTE_PAINT_DELAY_MS = 400;
-
-/**
- * A hidden tab of the agents window gets a window of its own, where it is the
- * visible tab. Returns the moved tab and its new window, or null when the tab
- * is not in the agents window (it then keeps the not-visible error). Throws
- * DialogOpenError or CaptureRefused when the tab has to stay (assertMayMove).
- */
-async function promoteHiddenTab(
-  tabId: number,
-): Promise<{ tab: chrome.tabs.Tab; windowId: number } | null> {
-  const windowId = await promoteToOwnWindow(tabId, () => assertMayMove(tabId));
-  if (windowId === null) return null;
-  await new Promise((resolve) => setTimeout(resolve, PROMOTE_PAINT_DELAY_MS));
-  const tab = await chrome.tabs.get(tabId);
-  return { tab, windowId };
+/** How the helper path takes its pictures. */
+interface Camera {
+  /** What the tab's viewport shows now, as a data URL. */
+  shoot: () => Promise<string>;
+  /**
+   * Hidden tabs only: let the page react to what came into view. A hidden page
+   * draws a frame only when it is captured, so lazy content loads and the layout
+   * moves after a first picture, not before it.
+   */
+  settle?: () => Promise<void>;
 }
 
 /** Active in a window that is not minimized: what captureVisibleTab would show. */
@@ -283,8 +300,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
 
     // Resolve target tab (explicit or active)
     const explicit = await this.tryGetTab(args.tabId);
-    // Reassigned when a hidden agents-window tab is moved to its own window.
-    let tab = explicit || (await this.getActiveTabOrThrowInWindow(args.windowId));
+    const tab = explicit || (await this.getActiveTabOrThrowInWindow(args.windowId));
 
     // Check URL restrictions
     if (
@@ -315,31 +331,24 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
 
     // captureVisibleTab shoots whatever tab is showing in the window. When the
     // target is not that tab (a background or leased tab), only CDP can capture
-    // it, and a failure must be an error, never another tab's pixels. A hidden
-    // tab of the agents window is moved to a window of its own instead, where
-    // it is the visible tab.
-    let targetVisible = await isTabVisible(tab);
-    let movedToWindow: number | undefined;
-    const refusalReply = (e: unknown): ToolResult | null => {
-      if (e instanceof CaptureRefused) return e.reply;
-      if (!(e instanceof DialogOpenError)) return null;
-      return createErrorResponse(dialogBlocksCaptureMessage(tab.id!, e.dialog, movedToWindow));
-    };
-    if (!targetVisible && (fullPage || selector)) {
-      try {
-        const promoted = await promoteHiddenTab(tab.id!);
-        if (!promoted) return createErrorResponse(notVisibleMessage(tab.id!));
-        tab = promoted.tab;
-        movedToWindow = promoted.windowId;
-        targetVisible = true;
-      } catch (e) {
-        const refused = refusalReply(e);
-        if (refused) return refused;
-        return createErrorResponse(
-          `${notVisibleMessage(tab.id!)} Moving it to its own window failed: ${e instanceof Error ? e.message : String(e)}`,
-        );
-      }
-    }
+    // it, and a failure must be an error, never another tab's pixels.
+    const targetVisible = await isTabVisible(tab);
+    const camera: Camera = targetVisible
+      ? {
+          // Without a window id it shoots the last-focused window, which may not
+          // hold this tab at all.
+          shoot: () => chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' }),
+        }
+      : {
+          shoot: async () => (await stopOnDialog(tab.id!, () => captureHiddenTab(tab.id!))).dataUrl,
+          settle: async () => {
+            await camera.shoot();
+            await new Promise((resolve) =>
+              setTimeout(resolve, SCREENSHOT_CONSTANTS.SCROLL_DELAY_MS),
+            );
+          },
+        };
+    let endWatch: (() => Promise<void>) | undefined;
 
     try {
       const background = args.background === true || !targetVisible;
@@ -350,68 +359,26 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
       if (canUseCdpCapture) {
         try {
           const tabId = tab.id!;
-          const { cdpSessionManager } = await import('@/utils/cdp-session-manager');
-          const capture = async () => {
-            const metrics: any = await cdpSessionManager.sendCommand(
-              tabId,
-              'Page.getLayoutMetrics',
-              {},
-            );
-            const viewport = metrics?.layoutViewport ||
-              metrics?.visualViewport || {
-                clientWidth: 800,
-                clientHeight: 600,
-                pageX: 0,
-                pageY: 0,
-              };
-            const shot: any = await cdpSessionManager.sendCommand(tabId, 'Page.captureScreenshot', {
-              format: 'png',
-            });
-            const base64Data = typeof shot?.data === 'string' ? shot.data : '';
-            if (!base64Data) {
-              throw new Error('CDP Page.captureScreenshot returned empty data');
-            }
-            finalImageDataUrl = `data:image/png;base64,${base64Data}`;
-            finalImageWidthCss = Math.round(viewport.clientWidth || 800);
-            finalImageHeightCss = Math.round(viewport.clientHeight || 600);
-          };
-          await runUnlessDialog(tabId, () =>
-            cdpSessionManager.withSession(tabId, 'screenshot', capture),
+          const shot = await runUnlessDialog(tabId, () =>
+            targetVisible ? captureOverCdp(tabId) : captureHiddenTab(tabId),
           );
+          finalImageDataUrl = shot.dataUrl;
+          finalImageWidthCss = shot.widthCss;
+          finalImageHeightCss = shot.heightCss;
         } catch (e) {
-          const refused = refusalReply(e);
-          if (refused) return refused;
-          if (!targetVisible) {
-            // The helper path below shoots the visible tab, so it can only take
-            // over once this tab is the visible one. Never move a held tab.
-            if (isHeldTab(tab.id)) {
-              return heldByPersonToolResult();
-            }
-            const reason = e instanceof Error ? e.message : String(e);
-            let promoted: { tab: chrome.tabs.Tab; windowId: number } | null = null;
-            try {
-              promoted = await promoteHiddenTab(tab.id!);
-            } catch (moveError) {
-              const moveRefused = refusalReply(moveError);
-              if (moveRefused) return moveRefused;
-              promoted = null;
-            }
-            if (!promoted) {
-              throw new Error(`${notVisibleMessage(tab.id!)} CDP capture failed: ${reason}`);
-            }
-            tab = promoted.tab;
-            movedToWindow = promoted.windowId;
-            targetVisible = true;
-          }
+          // The helper path below takes over for a visible tab only.
+          if (e instanceof DialogOpenError || !targetVisible) throw e;
           console.warn('CDP viewport capture failed, falling back to helper path:', e);
         }
       }
 
       // === Path 2: Helper-assisted capture (requires content script) ===
       if (!finalImageDataUrl) {
-        // Only an agent's tab: attaching the debugger here would show Chrome's
-        // debugging bar in a person's visible tab.
-        if (await isAgentOwnedTab(tab.id!)) await ensureDialogWatch(tab.id!);
+        // Not on a person's visible tab: attaching the debugger there would show
+        // Chrome's debugging bar in it.
+        if (!targetVisible || (await isAgentOwnedTab(tab.id!))) {
+          endWatch = await watchDuringCall(tab.id!);
+        }
         // Always inject helper when we need pageDetails
         await stopOnDialog(tab.id!, () =>
           this.injectContentScript(tab.id!, ['inject-scripts/screenshot-helper.js']),
@@ -434,6 +401,9 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
           );
         }
 
+        // Before the page is measured: its size can change with the first frame.
+        await camera.settle?.();
+
         // Get page details with validation
         const rawPageDetails = await this.sendMessageToTab(tab.id!, {
           action: TOOL_MESSAGE_TYPES.SCREENSHOT_GET_PAGE_DETAILS,
@@ -443,7 +413,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
 
         if (fullPage) {
           this.logInfo('Capturing full page...');
-          finalImageDataUrl = await this._captureFullPage(tab.id!, args, pageDetails);
+          finalImageDataUrl = await this._captureFullPage(tab.id!, args, pageDetails, camera);
           // Compute final CSS size
           if (args.width && args.height) {
             finalImageWidthCss = args.width;
@@ -466,6 +436,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
             tab.id!,
             args,
             pageDetails.devicePixelRatio,
+            camera,
           );
           if (args.width && args.height) {
             finalImageWidthCss = args.width;
@@ -477,7 +448,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
         } else {
           // Visible area only
           this.logInfo('Capturing visible area...');
-          finalImageDataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+          finalImageDataUrl = await camera.shoot();
           finalImageWidthCss = pageDetails.viewportWidth;
           finalImageHeightCss = pageDetails.viewportHeight;
         }
@@ -577,8 +548,9 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
         }
       }
     } catch (error) {
-      const refused = refusalReply(error);
-      if (refused) return refused;
+      if (error instanceof DialogOpenError) {
+        return createErrorResponse(dialogBlocksCaptureMessage(tab.id!, error.dialog));
+      }
       console.error('Error during screenshot execution:', error);
       return createErrorResponse(
         `Screenshot error: ${error instanceof Error ? error.message : JSON.stringify(error)}`,
@@ -604,6 +576,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
           console.warn('Failed to reset page, tab might have closed:', err);
         }
       }
+      await endWatch?.();
     }
 
     this.logInfo('Screenshot completed!');
@@ -622,7 +595,6 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
         fullPath: results.fullPath,
         downloadId: results.downloadId,
         saveError: results.saveError,
-        movedToWindow,
       }),
       isError: false,
     };
@@ -642,16 +614,24 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
     tabId: number,
     options: ScreenshotToolParams,
     pageDpr: number,
+    camera: Camera,
   ): Promise<string> {
-    const elementDetails = await this.sendMessageToTab(tabId, {
-      action: TOOL_MESSAGE_TYPES.SCREENSHOT_GET_ELEMENT_DETAILS,
-      selector: options.selector,
-    });
+    const getElementDetails = () =>
+      this.sendMessageToTab(tabId, {
+        action: TOOL_MESSAGE_TYPES.SCREENSHOT_GET_ELEMENT_DETAILS,
+        selector: options.selector,
+      });
+    // The first answer has scrolled to the element, which can move it once more.
+    let elementDetails = await getElementDetails();
+    if (camera.settle) {
+      await camera.settle();
+      elementDetails = await getElementDetails();
+    }
 
     const dpr = elementDetails.devicePixelRatio || pageDpr || 1;
 
     // Element rect is viewport-relative, in CSS pixels
-    // captureVisibleTab captures in physical pixels
+    // The capture is in physical pixels
     const cropRectPx = {
       x: elementDetails.rect.x * dpr,
       y: elementDetails.rect.y * dpr,
@@ -662,12 +642,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
     // Small delay to ensure element is fully rendered after scrollIntoView
     await new Promise((resolve) => setTimeout(resolve, SCREENSHOT_CONSTANTS.SCRIPT_INIT_DELAY));
 
-    // captureVisibleTab without a window id shoots the last-focused window, which
-    // may not hold this tab at all.
-    const { windowId: elementWindowId } = await chrome.tabs.get(tabId);
-    const visibleCaptureDataUrl = await chrome.tabs.captureVisibleTab(elementWindowId, {
-      format: 'png',
-    });
+    const visibleCaptureDataUrl = await camera.shoot();
     if (!visibleCaptureDataUrl) {
       throw new Error('Failed to capture visible tab for element cropping');
     }
@@ -689,8 +664,8 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
     tabId: number,
     options: ScreenshotToolParams,
     initialPageDetails: any,
+    camera: Camera,
   ): Promise<string> {
-    const { windowId: fullPageWindowId } = await chrome.tabs.get(tabId);
     const dpr = initialPageDetails.devicePixelRatio;
     const totalWidthCss = options.width || initialPageDetails.totalWidth; // Use option width if provided
     const totalHeightCss = initialPageDetails.totalHeight; // Full page always uses actual height
@@ -732,6 +707,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
         });
         // Update currentScrollYCss based on actual scroll achieved
         currentScrollYCss = scrollResp.newScrollY;
+        await camera.settle?.();
       }
 
       // Ensure rendering after scroll
@@ -739,8 +715,8 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
         setTimeout(resolve, SCREENSHOT_CONSTANTS.CAPTURE_STITCH_DELAY_MS),
       );
 
-      const dataUrl = await chrome.tabs.captureVisibleTab(fullPageWindowId, { format: 'png' });
-      if (!dataUrl) throw new Error('captureVisibleTab returned empty during full page capture');
+      const dataUrl = await camera.shoot();
+      if (!dataUrl) throw new Error('The capture was empty during full page capture');
 
       const yOffsetPx = currentScrollYCss * dpr;
       capturedParts.push({ dataUrl, y: yOffsetPx });

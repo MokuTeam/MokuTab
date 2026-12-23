@@ -1,0 +1,229 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const stitched = vi.hoisted(() => ({
+  parts: [] as Array<{ dataUrl: string; y: number }>,
+  crop: null as { x: number } | null,
+}));
+// Stitching and cropping need a real canvas; what is captured, and how, does not.
+vi.mock('@/utils/image-utils', () => ({
+  createImageBitmapFromUrl: async () => ({ width: 800, height: 600 }),
+  stitchImages: async (parts: Array<{ dataUrl: string; y: number }>) => {
+    stitched.parts = parts;
+    return {};
+  },
+  cropAndResizeImage: async (_dataUrl: string, rect: { x: number }) => {
+    stitched.crop = rect;
+    return {};
+  },
+  canvasToDataURL: async () => 'data:image/png;base64,Q0FOVkFT',
+  compressImage: async (dataUrl: string) => ({ dataUrl, mimeType: 'image/jpeg' }),
+}));
+
+import { TOOL_MESSAGE_TYPES } from '@/common/message-types';
+import { openAgentTab } from '@/entrypoints/background/agent-tabs';
+import {
+  clearDialog,
+  handleDebuggerEvent,
+} from '@/entrypoints/background/tools/browser/dialog-tracker';
+import { screenshotTool } from '@/entrypoints/background/tools/browser/screenshot';
+
+/** A capture never opens a window and never moves a tab: the agents window stays minimized. */
+
+const chromeAny = globalThis.chrome as any;
+const TAB = 902;
+const never = () => new Promise<never>(() => undefined);
+
+/** Answers of the page to Page.captureScreenshot, one per try; the last one repeats. */
+let shots: Array<() => unknown>;
+let taken: number;
+let asked: string[];
+
+const capture = (extra: Record<string, unknown> = {}) =>
+  screenshotTool.execute({
+    name: 's',
+    tabId: TAB,
+    savePng: false,
+    storeBase64: true,
+    ...extra,
+  } as any);
+const textOf = (result: any): string =>
+  result.content.map((block: any) => block.text ?? '').join('\n');
+const imageOf = (result: any) => result.content.find((block: any) => block.type === 'image');
+
+beforeEach(async () => {
+  stitched.parts = [];
+  taken = 0;
+  asked = [];
+  shots = [() => ({ data: 'UE5H' })];
+  chromeAny.debugger.getTargets = vi.fn().mockResolvedValue([]);
+  chromeAny.debugger.attach = vi.fn().mockResolvedValue(undefined);
+  chromeAny.debugger.detach = vi.fn().mockResolvedValue(undefined);
+  chromeAny.debugger.sendCommand = vi.fn(async (_target: any, method: string) => {
+    if (method === 'Page.getLayoutMetrics') {
+      return { layoutViewport: { clientWidth: 800, clientHeight: 600 } };
+    }
+    if (method !== 'Page.captureScreenshot') return {};
+    const shot = shots[Math.min(taken, shots.length - 1)];
+    taken += 1;
+    return shot();
+  });
+  chromeAny.scripting = { executeScript: vi.fn().mockResolvedValue([{ result: 1 }]) };
+  chromeAny.storage.session = {
+    get: vi.fn().mockResolvedValue({}),
+    set: vi.fn().mockResolvedValue(undefined),
+  };
+  chromeAny.windows = {
+    create: vi.fn().mockResolvedValue({ id: 900, state: 'minimized', tabs: [{ id: 901 }] }),
+    get: vi.fn().mockResolvedValue({ id: 900, type: 'normal', state: 'minimized', tabs: [] }),
+    getAll: vi.fn().mockResolvedValue([]),
+    update: vi.fn().mockResolvedValue({}),
+  };
+  chromeAny.tabs.create = vi.fn().mockResolvedValue({ id: TAB });
+  chromeAny.tabs.update = vi.fn();
+  chromeAny.tabs.captureVisibleTab = vi.fn();
+  chromeAny.tabs.get = vi.fn(async (id: number) => ({
+    id,
+    windowId: 900,
+    active: false,
+    url: 'https://example.com/',
+    status: 'complete',
+  }));
+  chromeAny.tabs.sendMessage = vi.fn(async (_tabId: number, message: any) => {
+    asked.push(message.action);
+    switch (message.action) {
+      case TOOL_MESSAGE_TYPES.SCREENSHOT_GET_PAGE_DETAILS:
+        return {
+          totalWidth: 800,
+          totalHeight: 1500,
+          viewportWidth: 800,
+          viewportHeight: 600,
+          devicePixelRatio: 1,
+          currentScrollX: 0,
+          currentScrollY: 40,
+        };
+      case TOOL_MESSAGE_TYPES.SCREENSHOT_SCROLL_PAGE:
+        return { success: true, newScrollY: message.y };
+      case TOOL_MESSAGE_TYPES.SCREENSHOT_GET_ELEMENT_DETAILS:
+        return { rect: { x: 0, y: 0, width: 10, height: 10 }, devicePixelRatio: 1 };
+      default:
+        return { success: true };
+    }
+  });
+
+  await openAgentTab({ url: 'https://example.com/' });
+  chromeAny.windows.create.mockClear();
+  chromeAny.windows.update.mockClear();
+});
+
+afterEach(() => {
+  // Whatever happened, the tab stayed where it was and nothing came forward.
+  expect(chromeAny.windows.create).not.toHaveBeenCalled();
+  expect(chromeAny.windows.update).not.toHaveBeenCalled();
+  expect(chromeAny.tabs.update).not.toHaveBeenCalledWith(TAB, { active: true });
+  expect(chromeAny.tabs.captureVisibleTab).not.toHaveBeenCalled();
+  vi.useRealTimers();
+  clearDialog(TAB);
+});
+
+describe('chrome_screenshot of a hidden tab', () => {
+  it('captures the viewport in place', async () => {
+    const result = await capture();
+    expect(result.isError).toBe(false);
+    expect(imageOf(result).data).toBe('UE5H');
+  });
+
+  it('captures a page that navigated away from the first try', async () => {
+    vi.useFakeTimers();
+    // Chrome drops the command with the old page: no answer, no error.
+    shots = [never, () => ({ data: 'TkVX' })];
+
+    const pending = capture();
+    await vi.advanceTimersByTimeAsync(6_000);
+
+    expect(imageOf(await pending).data).toBe('TkVX');
+  });
+
+  it('waits for a page that is busy for a while', async () => {
+    vi.useFakeTimers();
+    shots = [never, never, () => ({ data: 'TEFURQ==' })];
+
+    const pending = capture();
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(imageOf(await pending).data).toBe('TEFURQ==');
+  });
+
+  it('gives an error, within the time the bridge has, when the page never answers', async () => {
+    vi.useFakeTimers();
+    shots = [never];
+
+    const pending = capture();
+    await vi.advanceTimersByTimeAsync(65_000);
+
+    const result = await pending;
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toMatch(/could not be captured there/);
+  });
+
+  it('keeps to that time when the page answers the first command late', async () => {
+    vi.useFakeTimers();
+    shots = [never];
+    const send = chromeAny.debugger.sendCommand;
+    chromeAny.debugger.sendCommand = vi.fn(async (target: any, method: string) => {
+      if (method === 'Page.getLayoutMetrics') await new Promise((r) => setTimeout(r, 4_000));
+      return send(target, method);
+    });
+
+    let done = false;
+    const pending = capture().finally(() => (done = true));
+    await vi.advanceTimersByTimeAsync(65_000);
+
+    expect(done).toBe(true);
+    expect((await pending).isError).toBe(true);
+  });
+
+  it('stops trying when a dialog opens', async () => {
+    vi.useFakeTimers();
+    shots = [
+      () => {
+        handleDebuggerEvent({ tabId: TAB }, 'Page.javascriptDialogOpening', {
+          type: 'alert',
+          message: 'Hi',
+        });
+        return never();
+      },
+    ];
+
+    const pending = capture();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(textOf(await pending)).toMatch(/JS alert dialog is open/);
+    await vi.advanceTimersByTimeAsync(65_000);
+    expect(taken).toBe(1);
+  });
+
+  it('captures the full page in place, part by part, and puts the page back', async () => {
+    const result = await capture({ fullPage: true });
+
+    expect(result.isError).toBe(false);
+    expect(stitched.parts.map((part) => part.y)).toEqual([0, 600, 900]);
+    expect(stitched.parts[0].dataUrl).toBe('data:image/png;base64,UE5H');
+    expect(asked.at(-1)).toBe(TOOL_MESSAGE_TYPES.SCREENSHOT_RESET_PAGE_AFTER_CAPTURE);
+  });
+
+  it('captures an element in place, where it is after the page drew a frame', async () => {
+    // The layout moves with the first frame that shows the element.
+    const answer = chromeAny.tabs.sendMessage;
+    let measured = 0;
+    chromeAny.tabs.sendMessage = vi.fn(async (tabId: number, message: any) => {
+      const reply = await answer(tabId, message);
+      if (message.action !== TOOL_MESSAGE_TYPES.SCREENSHOT_GET_ELEMENT_DETAILS) return reply;
+      measured += 1;
+      return { ...reply, rect: { ...reply.rect, x: measured === 1 ? 300 : 280 } };
+    });
+
+    const result = await capture({ selector: '#save' });
+
+    expect(result.isError).toBe(false);
+    expect(stitched.crop).toMatchObject({ x: 280 });
+  });
+});

@@ -61,6 +61,16 @@ if (window.__SCREENSHOT_HELPER_INITIALIZED__) {
     hiddenFixedElements = [];
   }
 
+  /**
+   * Answer after the page had time to react. Chrome runs the timers of a hidden
+   * page once a second, and the extension waits for a hidden page itself, so
+   * that one answers at once.
+   */
+  function answerAfter(ms, answer) {
+    if (document.hidden) answer();
+    else setTimeout(answer, ms);
+  }
+
   // Listen for messages from the extension
   chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
     // Respond to ping message
@@ -78,9 +88,9 @@ if (window.__SCREENSHOT_HELPER_INITIALIZED__) {
         hideFixedElements();
       }
       // Give styles a moment to apply
-      setTimeout(() => {
+      answerAfter(50, () => {
         sendResponse({ success: true });
-      }, 50);
+      });
       return true; // Async response
     }
 
@@ -116,14 +126,14 @@ if (window.__SCREENSHOT_HELPER_INITIALIZED__) {
       const element = document.querySelector(request.selector);
       if (element) {
         element.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' });
-        setTimeout(() => {
-          // Wait for scroll
+        // Increased delay for scrollIntoView
+        answerAfter(200, () => {
           const rect = element.getBoundingClientRect();
           sendResponse({
             rect: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
             devicePixelRatio: window.devicePixelRatio || 1,
           });
-        }, 200); // Increased delay for scrollIntoView
+        });
         return true; // Async response
       } else {
         sendResponse({ error: `Element with selector "${request.selector}" not found.` });
@@ -135,13 +145,13 @@ if (window.__SCREENSHOT_HELPER_INITIALIZED__) {
     else if (request.action === 'scrollPage') {
       window.scrollTo({ left: request.x, top: request.y, behavior: 'instant' });
       // Wait for scroll and potential reflows/lazy-loading
-      setTimeout(() => {
+      answerAfter(request.scrollDelay || 300, () => {
         sendResponse({
           success: true,
           newScrollX: window.scrollX,
           newScrollY: window.scrollY,
         });
-      }, request.scrollDelay || 300); // Configurable delay
+      });
       return true; // Async response
     }
 
