@@ -680,18 +680,29 @@ export function extractResultTabId(result: CallToolResult | undefined): number |
   return null;
 }
 
-/** Extract tab IDs closed by chrome_close_tabs so tracked entries are dropped at once. */
-export function extractClosedTabIds(result: CallToolResult | undefined): number[] {
-  if (!result || result.isError) return [];
+/** Read closed and handed-back IDs from chrome_close_tabs and strip its internal side field. */
+export function takeRetiredTabIds(
+  result: CallToolResult | undefined,
+  includeKept: boolean,
+): { tabIds: number[]; cleaned: CallToolResult | undefined } {
+  if (!result) return { tabIds: [], cleaned: result };
+  const { kept_tab_ids, ...rest } = result;
+  const ids = new Set<number>(
+    includeKept && Array.isArray(kept_tab_ids) ? kept_tab_ids.filter(isTabId) : [],
+  );
   const text = firstText(result);
-  if (!text) return [];
-  try {
-    const parsed = JSON.parse(text);
-    if (Array.isArray(parsed?.closedTabIds)) {
-      return parsed.closedTabIds.filter(isTabId);
+  if (!result.isError && text) {
+    try {
+      const parsed = JSON.parse(text);
+      if (Array.isArray(parsed?.closedTabIds)) {
+        for (const id of parsed.closedTabIds.filter(isTabId)) ids.add(id);
+      }
+      if (includeKept && Array.isArray(parsed?.keptTabIds)) {
+        for (const id of parsed.keptTabIds.filter(isTabId)) ids.add(id);
+      }
+    } catch {
+      // Ignore non-JSON replies.
     }
-  } catch {
-    // Ignore non-JSON replies.
   }
-  return [];
+  return { tabIds: [...ids], cleaned: 'kept_tab_ids' in result ? rest : result };
 }

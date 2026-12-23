@@ -4,7 +4,7 @@
  * auto-closing.
  */
 
-import { forgetDriverProfile, holdRetiringTab } from './tab-admission';
+import { forgetDriverProfile, forgetDriverTab, holdRetiringTab } from './tab-admission';
 import { randomUUID } from 'node:crypto';
 import { NativeMessageType, type TabHygieneSettingPayload } from '@mokuhub/mokutab-shared';
 import { profileActivity } from '../server/profile-activity';
@@ -220,6 +220,7 @@ export async function releaseTabToPerson(
   timeoutMs = RELEASE_NOTICE_TIMEOUT_MS,
 ): Promise<boolean> {
   if (bridgeLeases.findByTab(profile, tabId)) return false;
+  forgetDriverTab(profile, tabId);
   if (!profileRegistry.getConnectedProfiles().includes(profile)) {
     queueRelease(profile, tabId);
     return false;
@@ -343,6 +344,7 @@ export async function sweepBridgeTabs(now = Date.now()): Promise<void> {
           }).then(async (outcome) => {
             // Forgotten with the tab open (pinned, kept, visited by the user).
             if (outcome === 'forget') await releaseTabToPerson(lease.profile, lease.tabId);
+            if (outcome === 'closed') forgetDriverTab(lease.profile, lease.tabId);
             if (outcome !== 'retry') return;
             if (profileRunIds.get(lease.profile) !== runIdBefore) return;
             if (
@@ -369,6 +371,7 @@ export async function sweepBridgeTabs(now = Date.now()): Promise<void> {
             lastUsed: tracked.last_used,
           }).then(async (outcome) => {
             if (outcome === 'forget') await releaseTabToPerson(tracked.profile, tracked.tabId);
+            if (outcome === 'closed') forgetDriverTab(tracked.profile, tracked.tabId);
             if (outcome !== 'retry') return;
             if (profileRunIds.get(tracked.profile) !== runIdBefore) return;
             if (bridgeLeases.findByTab(tracked.profile, tracked.tabId)) return;

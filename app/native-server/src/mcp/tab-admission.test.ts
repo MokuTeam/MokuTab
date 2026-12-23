@@ -12,6 +12,7 @@ import {
   recordDriverTab,
 } from './tab-admission';
 import nativeMessagingHostInstance from '../native-messaging-host';
+import { bridgeLeases, bridgeTrackedTabs } from './tab-leases';
 import { resetBridgeTabHygiene, setProfileIdleMinutes } from './tab-hygiene';
 
 const CAP = 'MOKUTAB_MAX_AGENT_TABS';
@@ -60,6 +61,9 @@ function fakeExtension({ old = false }: { old?: boolean } = {}) {
             ],
           },
         };
+      }
+      if (type === NativeMessageType.AGENT_TAB_NAVIGATE) {
+        return { status: 'success', data: { exists: true, url: payload.url } };
       }
       if (type === NativeMessageType.CALL_TOOL) {
         const { name, args, tabAdmission } = payload;
@@ -419,34 +423,90 @@ describe('bridge tab admission', () => {
     ).toBeFalsy();
   });
 
-  test('a disconnected profile stops counting after its grace and counts again on reconnect', async () => {
-    process.env[CAP] = '1';
-    fakeExtension();
-    const now = jest.spyOn(Date, 'now').mockReturnValue(1000);
-    const socket = () => Object.assign(new EventEmitter(), { send: jest.fn(), readyState: 1 });
-    profileRegistry.register('agent', socket());
-    const router = createToolRouter();
-    recordDriverTab('agent', 55);
-    profileRegistry.deregister('agent');
+  test.each(['kept', 'active_focused', 'held'])(
+    'session close handles a %s tab while another close is pending',
+    async (skipped) => {
+      process.env[CAP] = '2';
+      const { send } = fakeExtension();
+      const owner = createToolRouter();
+      const other = createToolRouter();
+      const first = JSON.parse(text(await owner.handleToolCall('chrome_lease_tab', {})));
+      await owner.handleToolCall('chrome_lease_tab', {});
+      const pending = deferred();
+      send
+        .mockResolvedValueOnce({ status: 'success', data: { gone: false, skipped } })
+        .mockImplementationOnce(() => pending.reply);
+      const closing = owner.handleToolCall('chrome_session_tabs', { action: 'close' });
+      try {
+        expect(text(await other.handleToolCall('chrome_lease_tab', {}))).toMatch(
+          skipped === 'kept' ? /"lease":/ : /^TabLimit: 2 /,
+        );
+        expect(bridgeLeases.get(first.lease) !== undefined).toBe(skipped !== 'kept');
+      } finally {
+        pending.resolve({ status: 'success', data: { gone: true } });
+        await closing;
+      }
+    },
+  );
+
+  test('an overlapping driver entry and session close share one slot', async () => {
+    process.env[CAP] = '2';
+    const { send } = fakeExtension();
+    const owner = createToolRouter();
+    const other = createToolRouter();
+    const first = JSON.parse(text(await owner.handleToolCall('chrome_lease_tab', {})));
+    recordDriverTab('work', first.tabId);
+    const pending = deferred();
+    send.mockImplementationOnce(() => pending.reply);
+    const closing = owner.handleToolCall('chrome_session_tabs', { action: 'close' });
     try {
-      now.mockReturnValue(120999);
-      expect(text(await router.handleToolCall('chrome_lease_tab', { profile: 'work' }))).toMatch(
-        /^TabLimit:/,
-      );
-      now.mockReturnValue(121000);
-      expect(
-        (await router.handleToolCall('chrome_lease_tab', { profile: 'work' })).isError,
-      ).toBeFalsy();
-      profileRegistry.register('agent', socket());
-      expect(
-        JSON.parse(text(await router.handleToolCall('chrome_bridge_info', {}))).tab_admission
-          .agent_tabs,
-      ).toBe(2);
+      expect((await other.handleToolCall('chrome_lease_tab', {})).isError).toBeFalsy();
+      expect(text(await other.handleToolCall('chrome_lease_tab', {}))).toMatch(/^TabLimit: 2 /);
     } finally {
-      forgetDriverProfile('agent');
-      profileRegistry.deregister('agent');
+      pending.resolve({ status: 'success', data: { gone: true } });
+      await closing;
     }
+    expect((await other.handleToolCall('chrome_lease_tab', {})).isError).toBeFalsy();
   });
+
+  test.each(['driver', 'lease', 'tracked'])(
+    'a disconnected profile counts a %s tab through its grace and again on reconnect',
+    async (kind) => {
+      process.env[CAP] = '1';
+      fakeExtension();
+      const now = jest.spyOn(Date, 'now').mockReturnValue(1000);
+      const socket = () => Object.assign(new EventEmitter(), { send: jest.fn(), readyState: 1 });
+      profileRegistry.register('agent', socket());
+      const router = createToolRouter();
+      if (kind === 'driver') recordDriverTab('agent', 55);
+      if (kind === 'lease') await router.handleToolCall('chrome_lease_tab', { profile: 'agent' });
+      if (kind === 'tracked') {
+        await router.handleToolCall('chrome_navigate', {
+          profile: 'agent',
+          url: 'https://example.com',
+        });
+      }
+      profileRegistry.deregister('agent');
+      try {
+        now.mockReturnValue(120999);
+        expect(text(await router.handleToolCall('chrome_lease_tab', { profile: 'work' }))).toMatch(
+          /^TabLimit:/,
+        );
+        now.mockReturnValue(121000);
+        expect(
+          (await router.handleToolCall('chrome_lease_tab', { profile: 'work' })).isError,
+        ).toBeFalsy();
+        profileRegistry.register('agent', socket());
+        expect(
+          JSON.parse(text(await router.handleToolCall('chrome_bridge_info', {}))).tab_admission
+            .agent_tabs,
+        ).toBe(2);
+      } finally {
+        forgetDriverProfile('agent');
+        profileRegistry.deregister('agent');
+      }
+    },
+  );
 
   test('a cap recheck preserves the lease owner strict targeting', async () => {
     process.env[CAP] = '1';
@@ -501,6 +561,111 @@ describe('bridge tab admission', () => {
     }
   });
 
+  test('function windows handed to the person stop counting', async () => {
+    process.env[CAP] = '2';
+    const { send } = fakeExtension();
+    const reply = send.getMockImplementation()!;
+    send.mockImplementation(async (profile, payload: any, type, timeout) => {
+      if (type === NativeMessageType.AGENT_TAB_CLOSE) {
+        return { status: 'success', data: { gone: false, skipped: 'kept' } };
+      }
+      return reply(profile, payload, type, timeout);
+    });
+    const router = createToolRouter();
+    const definition = {
+      name: 'example.read',
+      description: 'Read an example page',
+      kind: 'read',
+      params: { type: 'object', properties: {} },
+      target: { url: 'https://example.com' },
+      steps: [{ id: 'finish', type: 'finish', value: { ok: true } }],
+    };
+    for (let run = 0; run < 2; run++) {
+      const result = await router.handleToolCall('chrome_fn_run', { definition });
+      expect(JSON.parse(text(result))).toMatchObject({ status: 'ok' });
+    }
+    expect(
+      send.mock.calls.filter(([, , type]) => type === NativeMessageType.AGENT_TAB_CLOSE),
+    ).toHaveLength(2);
+    expect((await router.handleToolCall('chrome_lease_tab', {})).isError).toBeFalsy();
+  });
+
+  test.each([
+    { isError: false, limits: true },
+    { isError: true, limits: true },
+    { isError: false, limits: false },
+  ])(
+    'bulk close handles a handoff with close error $isError and limits $limits',
+    async ({ isError, limits }) => {
+      if (limits) process.env[CAP] = '2';
+      const { send } = fakeExtension();
+      const router = createToolRouter();
+      await router.handleToolCall('chrome_navigate', { url: 'https://example.com' });
+      recordDriverTab('work', 101);
+      send.mockResolvedValueOnce({
+        status: 'success',
+        data: isError
+          ? {
+              isError,
+              content: [{ type: 'text', text: 'fake close failure' }],
+              kept_tab_ids: [100, 101],
+            }
+          : { content: [{ type: 'text', text: JSON.stringify({ keptTabIds: [100, 101] }) }] },
+      });
+      const close = await router.handleToolCall('chrome_close_tabs', { tabIds: [100, 101] });
+      expect(close).not.toHaveProperty('kept_tab_ids');
+      expect(bridgeTrackedTabs.has('work', 100)).toBe(!limits);
+      if (!limits) return;
+      expect(JSON.parse(text(await router.handleToolCall('chrome_bridge_info', {})))).toMatchObject(
+        { tab_admission: { agent_tabs: 0 } },
+      );
+    },
+  );
+
+  test('page save at capacity suggests skipping its render check', async () => {
+    process.env[CAP] = '1';
+    const { send } = fakeExtension();
+    const router = createToolRouter();
+    await createToolRouter().handleToolCall('chrome_lease_tab', {});
+    const args = { tabId: 55, page_id: 1, content: {} };
+    expect(text(await router.handleToolCall('workato_lcap_page_save', args))).toMatch(
+      /^TabLimit:.*Pass skip_render_check: true/,
+    );
+    expect(send.mock.calls.some(([, body]: any[]) => body.name === 'workato_lcap_page_save')).toBe(
+      false,
+    );
+    expect(
+      (
+        await router.handleToolCall('workato_lcap_page_save', {
+          ...args,
+          skip_render_check: true,
+        })
+      ).isError,
+    ).toBeFalsy();
+    expect(send.mock.lastCall?.[1]).toMatchObject({ name: 'workato_lcap_page_save' });
+  });
+
+  test.each([
+    ['chrome_console', { url: 'https://example.com' }],
+    ['chrome_get_web_content', { url: 'https://example.com' }],
+    ['workato_lcap_page_validate', { page_id: 1 }],
+  ])('a tab reported by %s fills the remaining slot', async (name, args) => {
+    process.env[CAP] = '1';
+    const { send } = fakeExtension();
+    const router = createToolRouter();
+    send.mockResolvedValueOnce({
+      status: 'success',
+      data: { content: [{ text: 'example' }], admitted_tab_ids: [200] },
+    });
+    expect((await router.handleToolCall(name, args)).isError).toBeFalsy();
+    expect(send.mock.calls[0]?.[1]).toMatchObject({
+      name: CONDITIONAL_TAB_TOOL,
+      tabAdmission: { name },
+    });
+    expect(bridgeTrackedTabs.has('work', 200)).toBe(true);
+    expect(text(await router.handleToolCall('chrome_lease_tab', {}))).toMatch(/^TabLimit: 1 /);
+  });
+
   test('a failed open returns the slot', async () => {
     process.env[CAP] = '1';
     const { open } = fakeExtension();
@@ -509,6 +674,39 @@ describe('bridge tab admission', () => {
     expect(text(await router.handleToolCall('chrome_lease_tab', {}))).toContain('fake open failed');
     expect((await router.handleToolCall('chrome_lease_tab', {})).isError).toBeFalsy();
     expect(open).toHaveBeenCalledTimes(2);
+  });
+
+  test('a lease open reply arriving after the transport timeout loses its tab id', async () => {
+    process.env[CAP] = '1';
+    jest.useFakeTimers();
+    const send = jest.fn<(message: string) => void>();
+    const socket = Object.assign(new EventEmitter(), { send, readyState: 1 });
+    profileRegistry.register('agent', socket);
+    try {
+      const router = createToolRouter();
+      const opening = router.handleToolCall('chrome_lease_tab', { profile: 'agent' });
+      await jest.advanceTimersByTimeAsync(0);
+      const request = send.mock.calls
+        .map(([raw]) => JSON.parse(raw))
+        .find((message) => message.type === NativeMessageType.AGENT_TAB_OPEN);
+      expect(request).toBeDefined();
+      await jest.advanceTimersByTimeAsync(20_000);
+      expect(text(await opening)).toContain('timed out after 20000ms');
+      socket.emit(
+        'message',
+        JSON.stringify({
+          responseToRequestId: request.requestId,
+          payload: { status: 'success', data: { tabId: 200, windowId: 5 } },
+        }),
+      );
+      expect(bridgeLeases.findByTab('agent', 200)).toBeUndefined();
+      expect(JSON.parse(text(await router.handleToolCall('chrome_bridge_info', {})))).toMatchObject(
+        { tab_admission: { agent_tabs: 0 } },
+      );
+    } finally {
+      profileRegistry.deregister('agent');
+      jest.useRealTimers();
+    }
   });
 
   test('an aborted open returns the slot after cleanup', async () => {
@@ -567,16 +765,57 @@ describe('bridge tab admission', () => {
   });
 
   const linuxTest = process.platform === 'linux' ? test : test.skip;
+  linuxTest.each(['counted', 'uncounted', 'implicit', 'replaced'])(
+    'older extension navigation under low memory with a %s target',
+    async (kind) => {
+      process.env[CAP] = '1';
+      mockLinuxMemory();
+      const { send } = fakeExtension({ old: true });
+      const router = createToolRouter();
+      const counted = kind === 'counted' || kind === 'replaced';
+      const first = counted
+        ? JSON.parse(text(await router.handleToolCall('chrome_lease_tab', {})))
+        : undefined;
+      process.env[FLOOR] = '251';
+      const reply = send.getMockImplementation()!;
+      send.mockImplementation(async (profile, payload: any, type, timeout) => {
+        if (payload.name === 'chrome_navigate') {
+          return {
+            status: 'success',
+            data:
+              kind === 'replaced'
+                ? {
+                    content: [{ type: 'text', text: JSON.stringify({ tabId: 200 }) }],
+                    opened_tab_ids: [200],
+                  }
+                : { content: [{ text: 'reused' }] },
+          };
+        }
+        return reply(profile, payload, type, timeout);
+      });
+      const result = await router.handleToolCall('chrome_navigate', {
+        url: 'https://example.com',
+        ...(counted ? { lease: first.lease } : kind === 'uncounted' ? { tabId: 55 } : {}),
+      });
+      const plain = send.mock.calls.filter(([, body]: any[]) => body.name === 'chrome_navigate');
+      expect(plain).toHaveLength(counted ? 1 : 0);
+      if (counted) {
+        expect(result.isError).toBeFalsy();
+        expect(plain[0]?.[1]).toMatchObject({ args: { tabId: first.tabId } });
+        expect(
+          JSON.parse(text(await router.handleToolCall('chrome_bridge_info', {}))),
+        ).toMatchObject({ tab_admission: { agent_tabs: 1 } });
+        expect(bridgeTrackedTabs.has('work', 200)).toBe(kind === 'replaced');
+      } else {
+        expect(text(result)).toMatch(/^LowMemory:/);
+      }
+    },
+  );
+
   linuxTest('the memory floor refuses an open even with the count limit off', async () => {
     process.env[FLOOR] = '251';
     const { open } = fakeExtension();
-    const actualRead = fs.readFileSync;
-    const read = jest.spyOn(fs, 'readFileSync');
-    const fakeRead = linuxFiles();
-    read.mockImplementation(((file: string, ...args: unknown[]) =>
-      typeof file === 'string' && (file.startsWith('/proc/') || file.startsWith('/cg/'))
-        ? fakeRead(file)
-        : (actualRead as any)(file, ...args)) as typeof fs.readFileSync);
+    mockLinuxMemory();
     const router = createToolRouter();
     expect(text(await router.handleToolCall('chrome_lease_tab', {}))).toMatch(
       /^LowMemory: 250 MB headroom, floor 251 MB\./,
@@ -594,6 +833,16 @@ describe('bridge tab admission', () => {
     expect((await router.handleToolCall('chrome_lease_tab', {})).isError).toBeFalsy();
   });
 });
+
+function mockLinuxMemory() {
+  const actualRead = fs.readFileSync;
+  const read = jest.spyOn(fs, 'readFileSync');
+  const fakeRead = linuxFiles();
+  read.mockImplementation(((file: string, ...args: unknown[]) =>
+    typeof file === 'string' && (file.startsWith('/proc/') || file.startsWith('/cg/'))
+      ? fakeRead(file)
+      : (actualRead as any)(file, ...args)) as typeof fs.readFileSync);
+}
 
 function linuxFiles(overrides: Record<string, string | undefined> = {}) {
   const mib = 1024 * 1024;

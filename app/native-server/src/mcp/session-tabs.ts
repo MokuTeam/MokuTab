@@ -8,7 +8,7 @@
  * existing tab) is released but stays open.
  */
 
-import { holdTabSlots } from './tab-admission';
+import { forgetDriverTab, holdRetiringTab } from './tab-admission';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { CORE_TOOL_NAMES, NativeMessageType } from '@mokuhub/mokutab-shared';
 import type { LeaseTable, TabLease, TrackedTab, TrackedTabTable } from './tab-leases';
@@ -207,77 +207,76 @@ export class SessionTabs {
     const tracked = this.deps.tracked
       .ownedTabs(this.deps.owner)
       .filter((tab) => only === null || tab.profile === only);
-    const releaseSlots = holdTabSlots(
-      leases.filter((lease) => !lease.adopted || lease.adoptedTracked).length + tracked.length,
-    );
-    try {
-      return await this.closeOwnedTabs(leases, tracked);
-    } finally {
-      releaseSlots();
-    }
-  }
-
-  private async closeOwnedTabs(
-    leases: ReturnType<LeaseTable['ownedLeases']>,
-    tracked: ReturnType<TrackedTabTable['ownedTabs']>,
-  ): Promise<CallToolResult> {
     const closed: Array<{ profile: string; tabId: number; reason: string }> = [];
     const kept: Array<{ profile: string; tabId: number; reason: string }> = [];
     const tasks: Array<Promise<void>> = [];
 
     for (const lease of leases) {
+      const releaseSlot =
+        !lease.adopted || lease.adoptedTracked ? holdRetiringTab(lease) : undefined;
       this.deps.leases.delete(lease.lease);
       const { profile, tabId } = lease;
       if (lease.adopted) {
         kept.push({ profile, tabId, reason: 'adopted tab: lease released, tab left open' });
-        tasks.push(this.releaseToPerson(profile, tabId));
+        tasks.push(this.releaseToPerson(profile, tabId).finally(releaseSlot));
         continue;
       }
       tasks.push(
-        this.deps.closeLeaseTab(lease).then((outcome) => {
-          if (outcome.status === 'closed') {
-            closed.push({ profile, tabId, reason: 'leased by this session' });
-            return;
-          }
-          // A tab the user took over (pinned or listed) is no longer the
-          // session's: the lease stays released, or a profile with idle close
-          // off would hold it, and refuse calls without a lease, for good.
-          // Any other tab is still the session's: the lease goes back, so the
-          // sweep retries.
-          if (!(outcome.status === 'kept' && outcome.release)) this.deps.leases.add(lease);
-          kept.push({
-            profile,
-            tabId,
-            reason:
-              outcome.status === 'kept' ? outcome.reason : `could not close: ${outcome.error}`,
-          });
-        }),
+        this.deps
+          .closeLeaseTab(lease)
+          .then((outcome) => {
+            if (outcome.status === 'closed') {
+              forgetDriverTab(profile, tabId);
+              closed.push({ profile, tabId, reason: 'leased by this session' });
+              return;
+            }
+            // A tab the user took over (pinned or listed) is no longer the
+            // session's: the lease stays released, or a profile with idle close
+            // off would hold it, and refuse calls without a lease, for good.
+            // Any other tab is still the session's: the lease goes back, so the
+            // sweep retries.
+            if (outcome.status === 'kept' && outcome.release) forgetDriverTab(profile, tabId);
+            else this.deps.leases.add(lease);
+            kept.push({
+              profile,
+              tabId,
+              reason:
+                outcome.status === 'kept' ? outcome.reason : `could not close: ${outcome.error}`,
+            });
+          })
+          .finally(releaseSlot),
       );
     }
     for (const tab of tracked) {
+      const releaseSlot = holdRetiringTab(tab);
       this.deps.tracked.untrack(tab.profile, tab.tabId);
       const { profile, tabId } = tab;
       tasks.push(
-        this.deps.closeTrackedTab(profile, tabId, tab.last_used).then(async (outcome) => {
-          if (outcome === 'closed')
-            closed.push({ profile, tabId, reason: 'opened by this session' });
-          else if (outcome === 'forget') {
-            await this.releaseToPerson(profile, tabId);
-            kept.push({
-              profile,
-              tabId,
-              reason: 'left open: already closed, visited by the user, pinned or on the keep list',
-            });
-          } else {
-            // Back in the table with fresh use, as the idle sweep does on a retry.
-            this.deps.tracked.restore(tab, Date.now());
-            kept.push({
-              profile,
-              tabId,
-              reason: 'in use (active in a focused window) or unreachable',
-            });
-          }
-        }),
+        this.deps
+          .closeTrackedTab(profile, tabId, tab.last_used)
+          .then(async (outcome) => {
+            if (outcome === 'closed') {
+              forgetDriverTab(profile, tabId);
+              closed.push({ profile, tabId, reason: 'opened by this session' });
+            } else if (outcome === 'forget') {
+              await this.releaseToPerson(profile, tabId);
+              kept.push({
+                profile,
+                tabId,
+                reason:
+                  'left open: already closed, visited by the user, pinned or on the keep list',
+              });
+            } else {
+              // Back in the table with fresh use, as the idle sweep does on a retry.
+              this.deps.tracked.restore(tab, Date.now());
+              kept.push({
+                profile,
+                tabId,
+                reason: 'in use (active in a focused window) or unreachable',
+              });
+            }
+          })
+          .finally(releaseSlot),
       );
     }
     await Promise.all(tasks);

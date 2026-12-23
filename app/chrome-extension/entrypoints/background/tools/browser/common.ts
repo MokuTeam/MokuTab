@@ -636,6 +636,7 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
   async execute(args: CloseTabsToolParams): Promise<ToolResult> {
     const { tabIds, url } = args;
     let urlPattern = url;
+    let keptTabIds: number[] = [];
     console.log(`Attempting to close tabs with options:`, args);
 
     try {
@@ -699,6 +700,7 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
         try {
           if (close.length > 0) await chrome.tabs.remove(close);
         } finally {
+          keptTabIds = kept;
           await handKeptTabsToPerson(kept);
         }
 
@@ -763,6 +765,7 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
         try {
           if (close.length > 0) await chrome.tabs.remove(close);
         } finally {
+          keptTabIds = kept;
           await handKeptTabsToPerson(kept);
         }
 
@@ -793,9 +796,12 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
       );
     } catch (error) {
       console.error('Error in CloseTabsTool.execute:', error);
-      return createErrorResponse(
-        `Error closing tabs: ${error instanceof Error ? error.message : String(error)}`,
-      );
+      return {
+        ...createErrorResponse(
+          `Error closing tabs: ${error instanceof Error ? error.message : String(error)}`,
+        ),
+        ...(keptTabIds.length > 0 ? { kept_tab_ids: keptTabIds } : {}),
+      };
     }
   }
 }

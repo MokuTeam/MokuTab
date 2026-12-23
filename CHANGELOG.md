@@ -16,6 +16,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) co
 
 ### Fixed
 
+- **Tab limits free slots when agent tabs go back to the person.** A function window taken over by the person stops counting when the run's close is skipped. Closing a session's tabs keeps one slot per tab until that tab's cleanup finishes. Under low memory, an older extension can still navigate a counted tab.
+
 - **`chrome_screenshot` with only `out_file` writes the image.** Without `storeBase64:true` the file got the JSON metadata instead of the image, and the image went to Downloads. `out_file` now implies `storeBase64`; with an explicit `storeBase64:false` the image goes to the file only. Update the bridge and the extension together: with an older extension the PNG still lands in Downloads as well.
 
 ## bridge 2.15.0 · shared 2.15.0 (2026-12-23)
