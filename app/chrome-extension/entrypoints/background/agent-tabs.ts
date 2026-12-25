@@ -651,9 +651,18 @@ function waitTabComplete(
 export async function agentTabInfo(args: {
   tabId?: unknown;
   wait_complete_ms?: unknown;
+  existence_only?: unknown;
 }): Promise<AgentTabInfo> {
   const tabId = args?.tabId;
   if (typeof tabId !== 'number') throw new Error('tabId must be a number.');
+  if (args.existence_only === true) {
+    // A failed get alone can also mean Chrome is unavailable. A successful
+    // inventory confirms absence without treating an API error as a closed tab.
+    const exists =
+      !!(await getTabOrNull(tabId)) ||
+      (await chrome.tabs.query({})).some((tab) => tab.id === tabId);
+    return { tabId, exists };
+  }
   const wait = waitMs(args?.wait_complete_ms, 0);
   if (wait === 0) return describeTabWithFocus(tabId, await getTabOrNull(tabId));
   const waited = await waitTabComplete(tabId, wait);

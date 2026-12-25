@@ -770,6 +770,17 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
             },
           });
         }
+      } else if (message.type === NativeMessageType.AGENT_TAB_INFO && message.requestId) {
+        let payload: Record<string, unknown>;
+        try {
+          payload = { status: 'success', data: await agentTabInfo(message.payload ?? {}) };
+        } catch (error) {
+          payload = {
+            status: 'error',
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+        nativePort?.postMessage({ responseToRequestId: message.requestId, payload });
       } else if (message.type === LEGACY_FLOW_LIST_REQUEST && message.requestId) {
         // Compatibility shim for bridges before 2.0 (see LEGACY_FLOW_LIST_REQUEST).
         nativePort?.postMessage({
