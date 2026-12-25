@@ -569,25 +569,34 @@ describe('dialog-tracker beforeunload handling (agent tabs vs owner tabs)', () =
     }
   });
 
-  it('CloseTabsTool leaves a tab a person took open, hands it over and says so', async () => {
-    registerAgentTab(740);
-    registerAgentTab(741);
-    guardedTabMocks('guard-16', 100);
-    await handAgentTabToPersonForNow(740);
-    chromeAny.tabs.get = vi.fn(async (id: number) => ({ id, windowId: 100 }));
-    chromeAny.tabs.remove = vi.fn(async () => undefined);
-    try {
-      const res = await closeTabsTool.execute({ tabIds: [740, 741] });
-      const parsed = JSON.parse((res.content[0] as any).text);
-      expect(parsed).toMatchObject({ success: true, closedTabIds: [741], keptTabIds: [740] });
-      expect(parsed.kept_reason).toMatch(/a person took/);
-      expect(chromeAny.tabs.remove).toHaveBeenCalledWith([741]);
-      expect(isReleasedAgentTab(740)).toBe(true);
-    } finally {
-      handleTabRemoved(740);
-      handleTabRemoved(741);
-    }
-  });
+  it.each([false, true])(
+    'CloseTabsTool reports the handoff even if another tab fails to close (%s)',
+    async (fails) => {
+      registerAgentTab(740);
+      registerAgentTab(741);
+      guardedTabMocks('guard-16', 100);
+      await handAgentTabToPersonForNow(740);
+      chromeAny.tabs.get = vi.fn(async (id: number) => ({ id, windowId: 100 }));
+      chromeAny.tabs.remove = vi.fn(async () => {
+        if (fails) throw new Error('fake close failure');
+      });
+      try {
+        const res = await closeTabsTool.execute({ tabIds: [740, 741] });
+        if (fails) {
+          expect(res).toMatchObject({ isError: true, kept_tab_ids: [740] });
+        } else {
+          const parsed = JSON.parse((res.content[0] as any).text);
+          expect(parsed).toMatchObject({ success: true, closedTabIds: [741], keptTabIds: [740] });
+          expect(parsed.kept_reason).toMatch(/a person took/);
+        }
+        expect(chromeAny.tabs.remove).toHaveBeenCalledWith([741]);
+        expect(isReleasedAgentTab(740)).toBe(true);
+      } finally {
+        handleTabRemoved(740);
+        handleTabRemoved(741);
+      }
+    },
+  );
 
   it('a Cancel that lands while a close attaches the debugger keeps the tab open', async () => {
     registerAgentTab(744);

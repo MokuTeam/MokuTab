@@ -1,3 +1,4 @@
+import { checkTabAdmission, recordTabCreation } from '../tab-admission';
 import { createErrorResponse, ToolResult } from '@/common/tool-handler';
 import { readTabIdleCloseMinutes, type TabIdleCloseMinutes } from '@/common/tab-hygiene';
 import { BaseBrowserToolExecutor } from '../base-browser';
@@ -392,6 +393,8 @@ class NavigateTool extends BaseBrowserToolExecutor {
         );
       }
 
+      checkTabAdmission(args);
+
       // 2. If URL is not already open, decide how to open it based on options
       const openInNewWindow = newWindow || typeof width === 'number' || typeof height === 'number';
 
@@ -406,6 +409,7 @@ class NavigateTool extends BaseBrowserToolExecutor {
           focused: quiet ? false : true,
         });
 
+        for (const tab of newWindow?.tabs ?? []) recordTabCreation(args, tab.id);
         if (newWindow && newWindow.id !== undefined) {
           console.log(`URL opened in new Window ID: ${newWindow.id}`);
 
@@ -467,6 +471,7 @@ class NavigateTool extends BaseBrowserToolExecutor {
             windowId: targetWindow.id,
             active: quiet ? false : true,
           });
+          recordTabCreation(args, newTab.id);
           if (!quiet) {
             await chrome.windows.update(targetWindow.id, { focused: true });
           }
@@ -519,6 +524,7 @@ class NavigateTool extends BaseBrowserToolExecutor {
             focused: true,
           });
 
+          for (const tab of fallbackWindow?.tabs ?? []) recordTabCreation(args, tab.id);
           if (fallbackWindow && fallbackWindow.id !== undefined) {
             console.log(`URL opened in fallback new Window ID: ${fallbackWindow.id}`);
 
@@ -630,6 +636,7 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
   async execute(args: CloseTabsToolParams): Promise<ToolResult> {
     const { tabIds, url } = args;
     let urlPattern = url;
+    let keptTabIds: number[] = [];
     console.log(`Attempting to close tabs with options:`, args);
 
     try {
@@ -693,6 +700,7 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
         try {
           if (close.length > 0) await chrome.tabs.remove(close);
         } finally {
+          keptTabIds = kept;
           await handKeptTabsToPerson(kept);
         }
 
@@ -757,6 +765,7 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
         try {
           if (close.length > 0) await chrome.tabs.remove(close);
         } finally {
+          keptTabIds = kept;
           await handKeptTabsToPerson(kept);
         }
 
@@ -787,9 +796,12 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
       );
     } catch (error) {
       console.error('Error in CloseTabsTool.execute:', error);
-      return createErrorResponse(
-        `Error closing tabs: ${error instanceof Error ? error.message : String(error)}`,
-      );
+      return {
+        ...createErrorResponse(
+          `Error closing tabs: ${error instanceof Error ? error.message : String(error)}`,
+        ),
+        ...(keptTabIds.length > 0 ? { kept_tab_ids: keptTabIds } : {}),
+      };
     }
   }
 }

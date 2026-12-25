@@ -88,6 +88,8 @@ export interface TabLease {
    * on expiry and release keeps it unless keep_tab:false is explicit.
    */
   adopted?: boolean;
+  /** An adopted tab that was already tracked as agent-opened. */
+  adoptedTracked?: boolean;
   /** Timestamp when the owning session's close grace expires, if closed. */
   grace_until?: number;
   pane?: string | null;
@@ -200,6 +202,10 @@ export class LeaseTable {
 
   get size(): number {
     return this.leases.size;
+  }
+
+  agentLeases(): TabLease[] {
+    return [...this.leases.values()].filter((lease) => !lease.adopted || lease.adoptedTracked);
   }
 
   /** How many leases `owner` holds: what switches that session to strict targeting. */
@@ -441,6 +447,14 @@ export class TrackedTabTable {
     return this.entries.delete(this.key(profile, tabId));
   }
 
+  get(profile: string, tabId: number): TrackedTab | undefined {
+    return this.entries.get(this.key(profile, tabId));
+  }
+
+  all(): TrackedTab[] {
+    return [...this.entries.values()];
+  }
+
   has(profile: string, tabId: number): boolean {
     return this.entries.has(this.key(profile, tabId));
   }
@@ -628,17 +642,15 @@ export function takeOpenedTabIds(result: CallToolResult | undefined): {
   cleaned: CallToolResult | undefined;
 } {
   if (!result || typeof result !== 'object') return { tabIds: [], cleaned: result };
-  const raw = result as CallToolResult & { opened_tab_ids?: unknown };
-  const hasField = Object.prototype.hasOwnProperty.call(raw, 'opened_tab_ids');
+  const raw = result as CallToolResult & { opened_tab_ids?: unknown; admitted_tab_ids?: unknown };
+  const { opened_tab_ids, admitted_tab_ids, ...rest } = raw;
   const ids = new Set<number>();
-  if (!raw.isError && Array.isArray(raw.opened_tab_ids)) {
-    for (const id of raw.opened_tab_ids) {
-      if (isTabId(id)) ids.add(id);
-    }
+  for (const field of [raw.isError ? undefined : opened_tab_ids, admitted_tab_ids]) {
+    if (!Array.isArray(field)) continue;
+    for (const id of field) if (isTabId(id)) ids.add(id);
   }
-  if (!hasField) return { tabIds: [...ids], cleaned: result };
-  const { opened_tab_ids: _stripped, ...rest } = raw;
-  return { tabIds: [...ids], cleaned: rest };
+  const hasField = 'opened_tab_ids' in raw || 'admitted_tab_ids' in raw;
+  return { tabIds: [...ids], cleaned: hasField ? rest : result };
 }
 
 /**
@@ -668,18 +680,29 @@ export function extractResultTabId(result: CallToolResult | undefined): number |
   return null;
 }
 
-/** Extract tab IDs closed by chrome_close_tabs so tracked entries are dropped at once. */
-export function extractClosedTabIds(result: CallToolResult | undefined): number[] {
-  if (!result || result.isError) return [];
+/** Read closed and handed-back IDs from chrome_close_tabs and strip its internal side field. */
+export function takeRetiredTabIds(
+  result: CallToolResult | undefined,
+  includeKept: boolean,
+): { tabIds: number[]; cleaned: CallToolResult | undefined } {
+  if (!result) return { tabIds: [], cleaned: result };
+  const { kept_tab_ids, ...rest } = result;
+  const ids = new Set<number>(
+    includeKept && Array.isArray(kept_tab_ids) ? kept_tab_ids.filter(isTabId) : [],
+  );
   const text = firstText(result);
-  if (!text) return [];
-  try {
-    const parsed = JSON.parse(text);
-    if (Array.isArray(parsed?.closedTabIds)) {
-      return parsed.closedTabIds.filter(isTabId);
+  if (!result.isError && text) {
+    try {
+      const parsed = JSON.parse(text);
+      if (Array.isArray(parsed?.closedTabIds)) {
+        for (const id of parsed.closedTabIds.filter(isTabId)) ids.add(id);
+      }
+      if (includeKept && Array.isArray(parsed?.keptTabIds)) {
+        for (const id of parsed.keptTabIds.filter(isTabId)) ids.add(id);
+      }
+    } catch {
+      // Ignore non-JSON replies.
     }
-  } catch {
-    // Ignore non-JSON replies.
   }
-  return [];
+  return { tabIds: [...ids], cleaned: 'kept_tab_ids' in result ? rest : result };
 }
