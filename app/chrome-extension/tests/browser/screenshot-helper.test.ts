@@ -9,7 +9,7 @@ const source = readFileSync(
 );
 
 /** Loads the helper into a page and returns a function that sends it a message. */
-function loadHelper() {
+function loadHelper(element?: any) {
   let listener: (message: any, sender: any, reply: (value: any) => void) => unknown = () => false;
   const chrome = { runtime: { onMessage: { addListener: (fn: any) => (listener = fn) } } };
   const window: any = { scrollX: 0, scrollY: 0 };
@@ -18,7 +18,11 @@ function loadHelper() {
     window.scrollY = top;
   };
   // Chrome can call a covered window hidden: the page must not decide by it.
-  const document = { hidden: true, documentElement: { style: { overflow: '' } } };
+  const document = {
+    hidden: true,
+    documentElement: { style: { overflow: '' } },
+    querySelector: () => element ?? null,
+  };
   new Function('window', 'document', 'chrome', source)(window, document, chrome);
   return (message: any) => {
     const reply = vi.fn();
@@ -57,5 +61,32 @@ describe('screenshot helper in the page', () => {
     expect(reply).not.toHaveBeenCalled();
     vi.advanceTimersByTime(1);
     expect(reply).toHaveBeenCalledWith(scrolled);
+  });
+
+  it('scrolls a list back that it moved to show the element', () => {
+    const list: any = { scrollLeft: 0, scrollTop: 120, parentElement: null };
+    list.scrollTo = vi.fn(({ left, top }: { left: number; top: number }) => {
+      list.scrollLeft = left;
+      list.scrollTop = top;
+    });
+    const box: any = { scrollLeft: 0, scrollTop: 0, scrollTo: vi.fn(), parentElement: list };
+    const send = loadHelper({
+      parentElement: box,
+      scrollIntoView: () => (list.scrollTop = 900),
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 10, height: 10 }),
+    });
+    const details = { action: TOOL_MESSAGE_TYPES.SCREENSHOT_GET_ELEMENT_DETAILS, selector: '#x' };
+
+    // A hidden page is asked twice; the second time the list is moved already.
+    send({ ...details, answerAtOnce: true });
+    send({ ...details, answerAtOnce: true });
+    send({
+      action: TOOL_MESSAGE_TYPES.SCREENSHOT_RESET_PAGE_AFTER_CAPTURE,
+      scrollX: 0,
+      scrollY: 0,
+    });
+
+    expect(list.scrollTop).toBe(120);
+    expect(box.scrollTo).not.toHaveBeenCalled();
   });
 });

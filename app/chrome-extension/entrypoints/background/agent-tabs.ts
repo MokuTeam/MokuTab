@@ -146,10 +146,9 @@ async function rememberAgentWindow(id: number): Promise<void> {
 async function openMinimizedAgentsWindow(): Promise<number> {
   const win = await chrome.windows.create({
     url: AGENT_WINDOW_PLACEHOLDER_URL,
+    // No `focused: false` here: a visible Chrome then ignores `minimized` and the
+    // window flashes up in front of the person.
     state: 'minimized',
-    // Without it Chrome counts the new window as the last active one, and a link
-    // opened from outside Chrome lands in it, out of sight.
-    focused: false,
   });
   if (!win || typeof win.id !== 'number') {
     throw new Error('Chrome did not return the new agents window.');

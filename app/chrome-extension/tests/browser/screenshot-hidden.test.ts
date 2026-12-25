@@ -44,6 +44,7 @@ let taken: number;
 /** The document in the tab; a navigation gives another one. */
 let doc: string;
 let asked: string[];
+let onDetach: ReturnType<typeof vi.fn>;
 
 const capture = (extra: Record<string, unknown> = {}) =>
   screenshotTool.execute({
@@ -64,6 +65,8 @@ beforeEach(async () => {
   chromeAny.webNavigation.getFrame = vi.fn(async () => ({ documentId: doc }));
   asked = [];
   shots = [() => ({ data: 'UE5H' })];
+  onDetach = vi.fn();
+  chromeAny.debugger.onDetach = { addListener: onDetach, removeListener: vi.fn() };
   chromeAny.debugger.getTargets = vi.fn().mockResolvedValue([]);
   chromeAny.debugger.attach = vi.fn().mockResolvedValue(undefined);
   chromeAny.debugger.detach = vi.fn().mockResolvedValue(undefined);
@@ -331,6 +334,87 @@ describe('chrome_screenshot of a hidden tab', () => {
     expect(chromeAny.tabs.reload).toHaveBeenCalledTimes(1);
     expect(chromeAny.tabs.reload).toHaveBeenCalledWith(TAB);
   });
+
+  it.each([
+    ['viewport', {}],
+    ['full page', { fullPage: true }],
+  ])('does not load a sleeping page of the person for a %s capture', async (_name, extra) => {
+    releaseAgentTabOwnership(TAB);
+    const get = chromeAny.tabs.get;
+    chromeAny.tabs.get = vi.fn(async (id: number) => ({ ...(await get(id)), discarded: true }));
+    chromeAny.tabs.reload = vi.fn();
+    chromeAny.debugger.attach.mockClear();
+
+    const result = await capture(extra);
+
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toMatch(/asleep.*nothing was done/);
+    expect(chromeAny.tabs.reload).not.toHaveBeenCalled();
+    expect(chromeAny.debugger.attach).not.toHaveBeenCalled();
+  });
+
+  /** The person presses Cancel on Chrome's debugging bar: the command in flight fails. */
+  const pressCancel = () => {
+    for (const [listener] of onDetach.mock.calls) listener({ tabId: TAB }, 'canceled_by_user');
+    throw new Error('Detached while handling command.');
+  };
+
+  it.each([
+    ['viewport', {}, 1],
+    ['full page', { fullPage: true }, 3],
+    ['element', { selector: '#save' }, 2],
+  ])('stops a %s capture when the person presses Cancel', async (_name, extra, picture) => {
+    releaseAgentTabOwnership(TAB);
+    shots = [...Array.from({ length: picture - 1 }, () => () => ({ data: 'UE5H' })), pressCancel];
+
+    const result = await capture(extra);
+
+    expect(textOf(result)).toMatch(/pressed Cancel/);
+    expect(taken).toBe(picture);
+  });
+
+  it('does not touch a frozen tab again after Cancel', async () => {
+    releaseAgentTabOwnership(TAB);
+    const get = chromeAny.tabs.get;
+    chromeAny.tabs.get = vi.fn(async (id: number) => ({ ...(await get(id)), frozen: true }));
+    shots = [pressCancel];
+
+    await capture();
+
+    const states = chromeAny.debugger.sendCommand.mock.calls
+      .filter(([, method]: any[]) => method === 'Page.setWebLifecycleState')
+      .map(([, , params]: any[]) => params.state);
+    expect(states).toEqual(['active']);
+  });
+
+  it.each([
+    ["a person's", 'stops', () => releaseAgentTabOwnership(TAB), true],
+    ["an agent's", 'goes on', () => undefined, false],
+  ])(
+    'when %s tab is opened during a full-page capture, it %s',
+    async (_who, _does, give, stops) => {
+      give();
+      let opened = false;
+      const get = chromeAny.tabs.get;
+      chromeAny.tabs.get = vi.fn(async (id: number) => ({ ...(await get(id)), active: opened }));
+      chromeAny.windows.get = vi.fn().mockResolvedValue({ id: 900, state: 'normal' });
+      shots = [
+        () => ({ data: 'UE5H' }),
+        () => {
+          opened = true;
+          return { data: 'UE5H' };
+        },
+        () => ({ data: 'UE5H' }),
+      ];
+
+      const result = await capture({ fullPage: true });
+
+      expect(result.isError).toBe(stops);
+      if (stops) expect(textOf(result)).toMatch(/opened tab 902 during the capture/);
+      expect(asked.includes(TOOL_MESSAGE_TYPES.SCREENSHOT_SCROLL_PAGE)).toBe(!stops);
+      expect(asked.at(-1)).toBe(TOOL_MESSAGE_TYPES.SCREENSHOT_RESET_PAGE_AFTER_CAPTURE);
+    },
+  );
 
   it.each([
     ["an agent's", 'and leaves it awake', () => undefined, false],

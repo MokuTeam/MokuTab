@@ -208,7 +208,7 @@ Phase 2 (built). While a person holds control of a tab (`holder.kind === "person
 - Calls waiting in a tab's execution queue re-check `held_by_person` right before running; a call already executing when `take` arrives finishes without cancellation.
 - Auto-close and session-close cleanup leave held tabs open.
 - `chrome_network_capture` with `action: "stop"` stays refused on a held tab because stopping tears down active capture listeners and buffers, mutating capture state.
-- Plain `chrome_screenshot` (no `fullPage` or `selector`) uses CDP viewport capture on hidden tabs without moving them; if CDP capture fails on a hidden held tab, the extension refuses the hidden-tab window-move fallback with `held_by_person` instead of moving the tab.
+- Plain `chrome_screenshot` (no `fullPage` or `selector`) captures a hidden held tab over CDP where it is. No screenshot moves or shows a tab.
 - Read-only and observe-only calls stay allowed while a tab is held:
   - Every tool declared with `readOnlyHint: true` (for example `chrome_read_page`, `chrome_snapshot`, `chrome_search_page`, `chrome_find_elements`, `get_windows_and_tabs`).
   - `chrome_screenshot` without `fullPage` or `selector` (plain viewport screenshot).

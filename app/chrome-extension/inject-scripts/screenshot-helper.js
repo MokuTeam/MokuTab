@@ -12,6 +12,8 @@ if (window.__SCREENSHOT_HELPER_INITIALIZED__) {
   // Save original styles
   let originalOverflowStyle = '';
   let hiddenFixedElements = [];
+  // Where lists around the captured element stood before it was scrolled into view
+  let scrolledParents = [];
 
   /**
    * Get fixed/sticky positioned elements
@@ -59,6 +61,27 @@ if (window.__SCREENSHOT_HELPER_INITIALIZED__) {
       item.element.style.display = item.originalDisplay || '';
     });
     hiddenFixedElements = [];
+  }
+
+  /**
+   * Remember how far each element around this one is scrolled, once per capture
+   */
+  function rememberParentScroll(element) {
+    for (let el = element.parentElement; el; el = el.parentElement) {
+      if (scrolledParents.some((item) => item.element === el)) continue;
+      scrolledParents.push({ element: el, left: el.scrollLeft, top: el.scrollTop });
+    }
+  }
+
+  /**
+   * Scroll them back
+   */
+  function restoreParentScroll() {
+    scrolledParents.forEach(({ element, left, top }) => {
+      if (element.scrollLeft === left && element.scrollTop === top) return;
+      element.scrollTo({ left, top, behavior: 'instant' });
+    });
+    scrolledParents = [];
   }
 
   /**
@@ -126,6 +149,7 @@ if (window.__SCREENSHOT_HELPER_INITIALIZED__) {
     else if (request.action === 'getElementDetails') {
       const element = document.querySelector(request.selector);
       if (element) {
+        rememberParentScroll(element);
         element.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' });
         // Increased delay for scrollIntoView
         answerAfter(request, 200, () => {
@@ -160,6 +184,7 @@ if (window.__SCREENSHOT_HELPER_INITIALIZED__) {
     else if (request.action === 'resetPageAfterCapture') {
       document.documentElement.style.overflow = originalOverflowStyle;
       showFixedElements();
+      restoreParentScroll();
       if (typeof request.scrollX !== 'undefined' && typeof request.scrollY !== 'undefined') {
         window.scrollTo({ left: request.scrollX, top: request.scrollY, behavior: 'instant' });
       }

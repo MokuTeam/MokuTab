@@ -268,7 +268,6 @@ describe('agent tabs', () => {
     expect(chrome.windows.create).toHaveBeenCalledWith({
       url: AGENT_WINDOW_PLACEHOLDER_URL,
       state: 'minimized',
-      focused: false,
     });
     expect(chrome.tabs.create).toHaveBeenNthCalledWith(1, {
       windowId: 900,
@@ -331,7 +330,6 @@ describe('agent tabs', () => {
     expect(chrome.windows.create).toHaveBeenCalledWith({
       url: AGENT_WINDOW_PLACEHOLDER_URL,
       state: 'minimized',
-      focused: false,
     });
   });
 
