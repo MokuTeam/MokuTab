@@ -496,6 +496,29 @@ describe('chrome_screenshot of a hidden tab', () => {
     expect((await capture()).isError).toBe(false);
   });
 
+  it('takes no picture any more once the person has opened the tab', async () => {
+    releaseAgentTabOwnership(TAB);
+    let opened = false;
+    const get = chromeAny.tabs.get;
+    chromeAny.tabs.get = vi.fn(async (id: number) => ({ ...(await get(id)), active: opened }));
+    chromeAny.windows.get = vi.fn().mockResolvedValue({ id: 900, state: 'normal' });
+    const answer = chromeAny.tabs.sendMessage;
+    let before = 0;
+    chromeAny.tabs.sendMessage = vi.fn(async (tabId: number, message: any) => {
+      if (message.action === TOOL_MESSAGE_TYPES.SCREENSHOT_SCROLL_PAGE) {
+        opened = true;
+        before = taken;
+      }
+      return answer(tabId, message);
+    });
+
+    const result = await capture({ fullPage: true });
+
+    expect(textOf(result)).toMatch(/opened tab 902 during the capture/);
+    expect(taken).toBe(before);
+    expect(asked.at(-1)).toBe(TOOL_MESSAGE_TYPES.SCREENSHOT_RESET_PAGE_AFTER_CAPTURE);
+  });
+
   it('ends the tries on a busy page once the person opens the tab', async () => {
     vi.useFakeTimers();
     releaseAgentTabOwnership(TAB);

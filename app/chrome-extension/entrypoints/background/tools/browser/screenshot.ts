@@ -10,6 +10,7 @@ import {
   compressImage,
 } from '../../../../utils/image-utils';
 import { screenshotContextManager } from '@/utils/screenshot-context';
+import { layOutAgentTab } from '../../agent-tabs';
 import { isAgentTab, onDialogOpened, watchDuringCall } from './dialog-tracker';
 import { DialogOpenError, openDialog, runUnlessDialog, stopOnDialog } from './settle';
 
@@ -308,24 +309,25 @@ async function captureOverCdp(
 
 /**
  * How long each try to capture a hidden tab may take; 60 s together, half of
- * the bridge's limit for a call. A command that a page never answers because it
- * navigated away meanwhile (a login redirect) costs one short try. A busy page
- * is asked again until it has time.
+ * the bridge's limit for a call. The first one is short: Chrome can leave a
+ * capture without an answer, because the page navigated away meanwhile (a login
+ * redirect) or for no visible reason, and then answers the next one at once. A
+ * busy page is asked again until it has time.
  */
-const HIDDEN_CAPTURE_TRIES_MS = [5_000, 10_000, 20_000, 25_000];
+const HIDDEN_CAPTURE_TRIES_MS = [1_000, 5_000, 10_000, 20_000, 24_000];
 /** One try on a visible tab: the helper path needs the rest of the time after it. */
 const VISIBLE_CAPTURE_TRY_MS = 30_000;
 
 /**
  * Capture a hidden tab where it is. It is never brought into view for that: an
  * agent's tab stays in the minimized agents window, a person's tab behind the
- * one they look at. `mayRetry` throws when another try makes no sense.
+ * one they look at. `mayGoOn` throws when no picture may be taken any more.
  */
 async function captureHiddenTab(
   tabId: number,
   deadline: number,
   cancelWatch: CancelWatch,
-  mayRetry?: () => Promise<void>,
+  mayGoOn?: () => Promise<void>,
 ): Promise<ViewportShot> {
   let failure: unknown;
   // The dialog ends the call. No more tries then, also when it is answered soon.
@@ -335,6 +337,7 @@ async function captureHiddenTab(
   });
   try {
     for (const tryMs of HIDDEN_CAPTURE_TRIES_MS) {
+      await mayGoOn?.();
       const timeoutMs = Math.min(tryMs, deadline - Date.now());
       if (timeoutMs <= 0) throw captureTooLongError();
       cancelWatch.check();
@@ -346,7 +349,6 @@ async function captureHiddenTab(
       if (dialogOpened) break;
       await pause(AFTER_FAILURE_PAUSE_MS);
       cancelWatch.check();
-      await mayRetry?.();
     }
   } finally {
     stopWatching();
@@ -597,7 +599,10 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
     let endWatch: (() => Promise<void>) | undefined;
 
     try {
-      if (!targetVisible) putBackToSleep = await wakeHiddenTab(tab);
+      if (!targetVisible) {
+        if (tab.width === 0) await layOutAgentTab(tab.id!);
+        putBackToSleep = await wakeHiddenTab(tab);
+      }
       cancelWatch.check();
 
       const background = args.background === true || !targetVisible;

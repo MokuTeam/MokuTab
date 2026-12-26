@@ -447,7 +447,7 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
       'storeBase64 and savePng are independent flags: setting both returns the image and writes a PNG to the Downloads folder. ' +
       'Prefer storeBase64 or out_file: a PNG in Downloads makes Chrome show a download notice to the person, and is written by default only when neither is set. ' +
       'out_file writes the image bytes to an absolute path of your choosing and returns a saved_to summary; add no_inline:true to keep the image out of the response. ' +
-      'A hidden tab (a leased tab in the minimized agents window) is captured where it is, with fullPage and selector too: it is never moved or shown. A busy page is waited for up to 60 s, and a whole capture ends after 100 s. The call fails at once while a JS dialog is open, and with fullPage or selector when the page is replaced during the capture. A tab of the person that Chrome put to sleep (discarded) is not loaded again: the call fails and says so.',
+      'A hidden tab (a leased tab in the minimized agents window) is captured where it is, with fullPage and selector too: it is never moved, and not shown (on Windows its window shows for an instant before the first capture). A busy page is waited for up to 60 s, and a whole capture ends after 100 s. The call fails at once while a JS dialog is open, and with fullPage or selector when the page is replaced during the capture. A tab of the person that Chrome put to sleep (discarded) is not loaded again: the call fails and says so.',
     inputSchema: {
       type: 'object',
       properties: {

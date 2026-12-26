@@ -424,6 +424,42 @@ export async function openAgentTab(args: AgentTabOpenArgs): Promise<AgentTab> {
   }
 }
 
+/** Make the tab the active one of the agents window while that shows for an instant. */
+async function showAgentTabOnce(tabId: number): Promise<void> {
+  const windowId = await rememberedAgentWindow();
+  if (windowId === null) return;
+  const win = await chrome.windows.get(windowId, { populate: true });
+  const tab = win.tabs?.find(({ id }) => id === tabId);
+  if (tab?.width !== 0) return;
+  const front = win.tabs?.find(({ active }) => active)?.id;
+  const minimized = win.state === 'minimized';
+  await chrome.tabs.update(tabId, { active: true });
+  try {
+    if (minimized) await chrome.windows.update(windowId, { state: 'normal', focused: false });
+  } finally {
+    if (minimized) await chrome.windows.update(windowId, { state: 'minimized' });
+    if (front !== undefined && front !== tabId) await chrome.tabs.update(front, { active: true });
+  }
+}
+
+/** One at a time: each needs its own tab to be the active one. */
+let layingOut: Promise<void> = Promise.resolve();
+
+/**
+ * Give an agent's hidden tab a size. On Windows Chrome does not lay out a window
+ * that was created minimized: its tabs are 0 pixels wide, and a capture of them
+ * gets no answer. Once such a tab was in front in a window on the screen, it can
+ * be captured for good, and tabs that open in that window later can be too. So
+ * the agents window shows for an instant, without the focus. Nothing happens to
+ * a tab that has a size or is outside the agents window. Never throws.
+ */
+export function layOutAgentTab(tabId: number): Promise<void> {
+  layingOut = layingOut
+    .then(() => showAgentTabOnce(tabId))
+    .catch((error) => console.warn('Could not lay out the agent tab:', error));
+  return layingOut;
+}
+
 export interface AgentTabInfo {
   exists: boolean;
   tabId: number;
