@@ -275,7 +275,7 @@ export class ViewerCaptureManager {
       existing.quality = quality;
       if (changed && existing.mode === 'screencast') {
         await cdpSessionManager
-          .sendCommand(tabId, 'Page.startScreencast', {
+          .startScreencast(tabId, VIEWER_CDP_OWNER, {
             format: 'jpeg',
             quality,
             maxWidth,
@@ -376,7 +376,7 @@ export class ViewerCaptureManager {
       entry.mode = isVisible ? 'screencast' : 'screenshot';
 
       if (entry.mode === 'screencast') {
-        await cdpSessionManager.sendCommand(tabId, 'Page.startScreencast', {
+        await cdpSessionManager.startScreencast(tabId, VIEWER_CDP_OWNER, {
           format: 'jpeg',
           quality,
           maxWidth,
@@ -627,7 +627,7 @@ export class ViewerCaptureManager {
           .sendCommand(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: false })
           .catch(() => {});
       }
-      await cdpSessionManager.sendCommand(tabId, 'Page.stopScreencast').catch(() => {});
+      await cdpSessionManager.stopScreencast(tabId, VIEWER_CDP_OWNER).catch(() => {});
       await cdpSessionManager.detach(tabId, VIEWER_CDP_OWNER).catch(() => {});
     }
   }
@@ -832,13 +832,13 @@ export class ViewerCaptureManager {
     }
     entry.lastScreencastAckAt = null;
     try {
-      await cdpSessionManager.sendCommand(entry.tabId, 'Page.stopScreencast');
+      await cdpSessionManager.stopScreencast(entry.tabId, VIEWER_CDP_OWNER);
     } catch {
       // Ignore stop errors if screencast was already stopped.
     }
     if (entry.stopped || entry.mode !== 'screencast') return;
     try {
-      await cdpSessionManager.sendCommand(entry.tabId, 'Page.startScreencast', {
+      await cdpSessionManager.startScreencast(entry.tabId, VIEWER_CDP_OWNER, {
         format: 'jpeg',
         quality: entry.quality,
         maxWidth: entry.maxWidth,
@@ -922,7 +922,7 @@ export class ViewerCaptureManager {
     }
     entry.lastScreencastAckAt = null;
     void cdpSessionManager
-      .sendCommand(entry.tabId, 'Page.startScreencast', {
+      .startScreencast(entry.tabId, VIEWER_CDP_OWNER, {
         format: 'jpeg',
         quality: entry.quality,
         maxWidth: entry.maxWidth,
@@ -948,7 +948,7 @@ export class ViewerCaptureManager {
     entry.lastScreencastAckAt = null;
     if (entry.mode === 'screenshot') return;
     entry.mode = 'screenshot';
-    void cdpSessionManager.sendCommand(entry.tabId, 'Page.stopScreencast').catch(() => {});
+    void cdpSessionManager.stopScreencast(entry.tabId, VIEWER_CDP_OWNER).catch(() => {});
     this.startScreenshotLoop(entry);
   }
 

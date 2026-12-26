@@ -28,6 +28,9 @@ const LONG_METHODS = new Set([
   'Accessibility.getFullAXTree',
 ]);
 
+/** The cheapest screencast there is, for an owner that only needs the page to draw. */
+const ANY_FRAMES = { format: 'jpeg', quality: 1, maxWidth: 16, maxHeight: 16, everyNthFrame: 1 };
+
 export interface SendCommandOptions {
   /** Reject when Chrome has not answered within this many ms. */
   timeoutMs?: number;
@@ -43,6 +46,11 @@ function commandTimeout(method: string, params: any, options?: SendCommandOption
 
 class CDPSessionManager {
   private sessions = new Map<number, TabSessionState>();
+  /**
+   * Who uses the screencast of a tab. Chrome has one per session: a second start
+   * fails, and one stop ends it for everybody.
+   */
+  private screencasts = new Map<number, Set<OwnerTag>>();
 
   constructor() {
     // The browser ends a session on its own when the user clicks Cancel on the
@@ -53,6 +61,7 @@ class CDPSessionManager {
       chrome.debugger.onDetach.addListener((source) => {
         if (typeof source.tabId !== 'number') return;
         this.sessions.delete(source.tabId);
+        this.screencasts.delete(source.tabId);
         this.tabOps.delete(source.tabId);
       });
     } catch {
@@ -143,6 +152,7 @@ class CDPSessionManager {
 
       // We are the last owner
       this.sessions.delete(tabId);
+      this.screencasts.delete(tabId);
       try {
         if (state.attachedByUs) {
           await chrome.debugger.detach({ tabId });
@@ -184,6 +194,45 @@ class CDPSessionManager {
     return await this.withSession<T>(tabId, `send:${method}`, async () => {
       return this.sendWithTimeout<T>(tabId, method, params, timeoutMs);
     });
+  }
+
+  /**
+   * Start the tab's screencast for one owner. With `params` a running one starts
+   * again with them. Without, any frames will do, and a running one is shared.
+   */
+  async startScreencast(
+    tabId: number,
+    owner: OwnerTag,
+    params?: object,
+    options?: SendCommandOptions,
+  ): Promise<void> {
+    const users = this.screencasts.get(tabId) ?? new Set<OwnerTag>();
+    const running = users.size > 0;
+    users.add(owner);
+    this.screencasts.set(tabId, users);
+    if (running && !params) return;
+    try {
+      if (running) await this.sendCommand(tabId, 'Page.stopScreencast', undefined, options);
+      await this.sendCommand(tabId, 'Page.startScreencast', params ?? ANY_FRAMES, options);
+    } catch (error) {
+      users.delete(owner);
+      throw error;
+    }
+  }
+
+  /** End one owner's use of the screencast. It stops with its last user. */
+  async stopScreencast(
+    tabId: number,
+    owner: OwnerTag,
+    options?: SendCommandOptions,
+  ): Promise<void> {
+    const users = this.screencasts.get(tabId);
+    users?.delete(owner);
+    if (users && users.size > 0) return;
+    this.screencasts.delete(tabId);
+    // It ended with the session, and a command would attach the debugger again.
+    if (!this.isAttached(tabId)) return;
+    await this.sendCommand(tabId, 'Page.stopScreencast', undefined, options);
   }
 
   private sendWithTimeout<T>(

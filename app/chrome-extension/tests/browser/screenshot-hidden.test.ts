@@ -26,6 +26,7 @@ import {
   releaseAgentTabOwnership,
 } from '@/entrypoints/background/agent-tab-registry';
 import {
+  __resetBeforeUnloadStateForTest,
   clearDialog,
   handleDebuggerEvent,
 } from '@/entrypoints/background/tools/browser/dialog-tracker';
@@ -37,6 +38,8 @@ import { screenshotContextManager } from '@/utils/screenshot-context';
 const chromeAny = globalThis.chrome as any;
 const TAB = 902;
 const never = () => new Promise<never>(() => undefined);
+/** The listeners that the modules registered when they were loaded. */
+const onDetachAtLoad = [...chromeAny.debugger.onDetach.addListener.mock.calls];
 
 /** Answers of the page to Page.captureScreenshot, one per try; the last one repeats. */
 let shots: Array<() => unknown>;
@@ -44,6 +47,7 @@ let taken: number;
 /** The document in the tab; a navigation gives another one. */
 let doc: string;
 let asked: string[];
+let scrolledTo: number[];
 let onDetach: ReturnType<typeof vi.fn>;
 
 const capture = (extra: Record<string, unknown> = {}) =>
@@ -64,6 +68,7 @@ beforeEach(async () => {
   doc = 'DOC-1';
   chromeAny.webNavigation.getFrame = vi.fn(async () => ({ documentId: doc }));
   asked = [];
+  scrolledTo = [];
   shots = [() => ({ data: 'UE5H' })];
   onDetach = vi.fn();
   chromeAny.debugger.onDetach = { addListener: onDetach, removeListener: vi.fn() };
@@ -114,6 +119,7 @@ beforeEach(async () => {
           currentScrollY: 40,
         };
       case TOOL_MESSAGE_TYPES.SCREENSHOT_SCROLL_PAGE:
+        scrolledTo.push(message.y);
         return { success: true, newScrollY: message.y };
       case TOOL_MESSAGE_TYPES.SCREENSHOT_GET_ELEMENT_DETAILS:
         return { rect: { x: 0, y: 0, width: 10, height: 10 }, devicePixelRatio: 1 };
@@ -127,7 +133,7 @@ beforeEach(async () => {
   chromeAny.windows.update.mockClear();
 });
 
-afterEach(() => {
+afterEach(async () => {
   // Whatever happened, the tab stayed where it was and nothing came forward.
   expect(chromeAny.windows.create).not.toHaveBeenCalled();
   expect(chromeAny.windows.update).not.toHaveBeenCalled();
@@ -135,6 +141,7 @@ afterEach(() => {
   expect(chromeAny.tabs.captureVisibleTab).not.toHaveBeenCalled();
   vi.useRealTimers();
   clearDialog(TAB);
+  await __resetBeforeUnloadStateForTest();
   __resetAgentWindowForTest();
   __resetAgentTabRegistryForTest();
 });
@@ -189,7 +196,7 @@ describe('chrome_screenshot of a hidden tab', () => {
   });
 
   it.each([
-    ['full page', { fullPage: true }, 6],
+    ['full page', { fullPage: true }, 7],
     ['element', { selector: '#save' }, 3],
   ])('gives no %s picture made of two documents', async (_name, extra, lastPicture) => {
     vi.useFakeTimers();
@@ -303,6 +310,8 @@ describe('chrome_screenshot of a hidden tab', () => {
 
     expect(result.isError).toBe(false);
     expect(stitched.parts.map((part) => part.y)).toEqual([0, 600, 900]);
+    // The page stood at 40 px: the first part is taken at the top all the same.
+    expect(scrolledTo).toEqual([0, 600, 900]);
     expect(stitched.parts[0].dataUrl).toBe('data:image/png;base64,UE5H');
     expect(asked.at(-1)).toBe(TOOL_MESSAGE_TYPES.SCREENSHOT_RESET_PAGE_AFTER_CAPTURE);
   });
@@ -336,26 +345,38 @@ describe('chrome_screenshot of a hidden tab', () => {
   });
 
   it.each([
-    ['viewport', {}],
-    ['full page', { fullPage: true }],
-  ])('does not load a sleeping page of the person for a %s capture', async (_name, extra) => {
-    releaseAgentTabOwnership(TAB);
-    const get = chromeAny.tabs.get;
-    chromeAny.tabs.get = vi.fn(async (id: number) => ({ ...(await get(id)), discarded: true }));
-    chromeAny.tabs.reload = vi.fn();
-    chromeAny.debugger.attach.mockClear();
+    ['viewport', {}, { discarded: true }],
+    ['full page', { fullPage: true }, { discarded: true }],
+    // Restored with the browser, not loaded yet, and not always "discarded".
+    ['viewport', {}, { discarded: false, status: 'unloaded' }],
+  ])(
+    'does not load a sleeping page of the person for a %s capture',
+    async (_name, extra, state) => {
+      releaseAgentTabOwnership(TAB);
+      const get = chromeAny.tabs.get;
+      chromeAny.tabs.get = vi.fn(async (id: number) => ({ ...(await get(id)), ...state }));
+      chromeAny.tabs.reload = vi.fn();
+      chromeAny.debugger.attach.mockClear();
 
-    const result = await capture(extra);
+      const result = await capture(extra);
 
-    expect(result.isError).toBe(true);
-    expect(textOf(result)).toMatch(/asleep.*nothing was done/);
-    expect(chromeAny.tabs.reload).not.toHaveBeenCalled();
-    expect(chromeAny.debugger.attach).not.toHaveBeenCalled();
-  });
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toMatch(/asleep.*nothing was done/);
+      expect(chromeAny.tabs.reload).not.toHaveBeenCalled();
+      expect(chromeAny.debugger.attach).not.toHaveBeenCalled();
+    },
+  );
 
-  /** The person presses Cancel on Chrome's debugging bar: the command in flight fails. */
+  const reportCancel = () => {
+    const listeners = [...onDetachAtLoad, ...onDetach.mock.calls];
+    for (const [listener] of listeners) listener({ tabId: TAB }, 'canceled_by_user');
+  };
+  /**
+   * The person presses Cancel on Chrome's debugging bar. Chrome fails the
+   * commands in flight first and reports the detach after that.
+   */
   const pressCancel = () => {
-    for (const [listener] of onDetach.mock.calls) listener({ tabId: TAB }, 'canceled_by_user');
+    setTimeout(reportCancel, 0);
     throw new Error('Detached while handling command.');
   };
 
@@ -365,12 +386,137 @@ describe('chrome_screenshot of a hidden tab', () => {
     ['element', { selector: '#save' }, 2],
   ])('stops a %s capture when the person presses Cancel', async (_name, extra, picture) => {
     releaseAgentTabOwnership(TAB);
-    shots = [...Array.from({ length: picture - 1 }, () => () => ({ data: 'UE5H' })), pressCancel];
+    shots = [
+      ...Array.from({ length: picture - 1 }, () => () => ({ data: 'UE5H' })),
+      () => {
+        chromeAny.debugger.attach.mockClear();
+        return pressCancel();
+      },
+    ];
 
     const result = await capture(extra);
 
     expect(textOf(result)).toMatch(/pressed Cancel/);
     expect(taken).toBe(picture);
+    expect(chromeAny.debugger.attach).not.toHaveBeenCalled();
+  });
+
+  it('stops when the person presses Cancel between two tries', async () => {
+    shots = [
+      () => {
+        setTimeout(reportCancel, 200);
+        throw new Error('The page is navigating');
+      },
+    ];
+
+    expect(textOf(await capture())).toMatch(/pressed Cancel/);
+    expect(taken).toBe(1);
+  });
+
+  it('gives no picture when the person pressed Cancel during a plain capture', async () => {
+    shots = [
+      () => {
+        reportCancel();
+        return { data: 'UE5H' };
+      },
+    ];
+
+    expect(textOf(await capture())).toMatch(/pressed Cancel/);
+  });
+
+  /** The tab is the one that its window shows. */
+  const showTab = () => {
+    let shown = true;
+    const get = chromeAny.tabs.get;
+    chromeAny.tabs.get = vi.fn(async (id: number) => ({ ...(await get(id)), active: shown }));
+    chromeAny.windows.get = vi.fn().mockResolvedValue({ id: 900, state: 'normal' });
+    return () => {
+      shown = false;
+    };
+  };
+
+  it('does not attach to a visible tab again after Cancel', async () => {
+    showTab();
+    shots = [
+      () => {
+        chromeAny.debugger.attach.mockClear();
+        return pressCancel();
+      },
+    ];
+
+    const result = await capture({ background: true });
+
+    expect(textOf(result)).toMatch(/pressed Cancel/);
+    expect(chromeAny.debugger.attach).not.toHaveBeenCalled();
+  });
+
+  it('never takes another tab for a visible one that the person left meanwhile', async () => {
+    const leave = showTab();
+    shots = [
+      () => {
+        leave();
+        throw new Error('No answer');
+      },
+    ];
+
+    const result = await capture({ background: true });
+
+    // captureVisibleTab is not called at all, see afterEach.
+    expect(textOf(result)).toMatch(/not the visible tab of its window any more/);
+  });
+
+  it.each([
+    ['viewport', {}, 1],
+    ['full page', { fullPage: true }, 7],
+  ])('makes a page that does not change draw for a %s capture', async (_name, extra, pictures) => {
+    // Chrome leaves the capture of a hidden static page without an answer.
+    let screencast = false;
+    const send = chromeAny.debugger.sendCommand;
+    chromeAny.debugger.sendCommand = vi.fn(async (target: any, method: string) => {
+      if (method === 'Page.startScreencast') screencast = true;
+      if (method === 'Page.stopScreencast') screencast = false;
+      if (method === 'Page.captureScreenshot' && !screencast) return never();
+      return send(target, method);
+    });
+
+    const result = await capture(extra);
+
+    expect(result.isError).toBe(false);
+    expect(taken).toBe(pictures);
+    expect(screencast).toBe(false);
+  });
+
+  it('captures without a screencast when Chrome refuses one', async () => {
+    const send = chromeAny.debugger.sendCommand;
+    chromeAny.debugger.sendCommand = vi.fn(async (target: any, method: string) => {
+      if (method === 'Page.startScreencast') throw new Error('Screencast is already active');
+      return send(target, method);
+    });
+
+    expect((await capture()).isError).toBe(false);
+  });
+
+  it('ends the tries on a busy page once the person opens the tab', async () => {
+    vi.useFakeTimers();
+    releaseAgentTabOwnership(TAB);
+    let opened = false;
+    const get = chromeAny.tabs.get;
+    chromeAny.tabs.get = vi.fn(async (id: number) => ({ ...(await get(id)), active: opened }));
+    chromeAny.windows.get = vi.fn().mockResolvedValue({ id: 900, state: 'normal' });
+    shots = [
+      () => {
+        opened = true;
+        return never();
+      },
+    ];
+
+    let result: any;
+    void capture({ fullPage: true }).then((value) => (result = value));
+    await vi.advanceTimersByTimeAsync(7_000);
+
+    expect(textOf(result)).toMatch(/opened tab 902 during the capture/);
+    expect(taken).toBe(1);
+    expect(asked.at(-1)).toBe(TOOL_MESSAGE_TYPES.SCREENSHOT_RESET_PAGE_AFTER_CAPTURE);
   });
 
   it('does not touch a frozen tab again after Cancel', async () => {
@@ -399,7 +545,6 @@ describe('chrome_screenshot of a hidden tab', () => {
       chromeAny.tabs.get = vi.fn(async (id: number) => ({ ...(await get(id)), active: opened }));
       chromeAny.windows.get = vi.fn().mockResolvedValue({ id: 900, state: 'normal' });
       shots = [
-        () => ({ data: 'UE5H' }),
         () => {
           opened = true;
           return { data: 'UE5H' };

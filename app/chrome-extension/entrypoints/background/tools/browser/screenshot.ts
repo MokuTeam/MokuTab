@@ -218,9 +218,19 @@ async function documentIdOf(tabId: number): Promise<string | undefined> {
   return (await chrome.webNavigation.getFrame({ tabId, frameId: 0 }))?.documentId;
 }
 
+const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/**
+ * After a failed capture: in the middle of a navigation the failure comes at
+ * once and the new page must arrive first. And when the person presses Cancel,
+ * Chrome fails the commands in flight before it reports the Cancel.
+ */
+const AFTER_FAILURE_PAUSE_MS = 500;
+
 /**
  * Notices when the person presses Cancel on Chrome's debugging bar: they want
- * the debugger gone, so a capture must not attach it again.
+ * the debugger gone, so a capture must not attach it again. Check it right
+ * before each attach, and after a failure only once the pause above is over.
  */
 function watchForCancel(tabId: number) {
   let canceled = false;
@@ -240,32 +250,59 @@ function watchForCancel(tabId: number) {
   };
 }
 
-/** What CDP sees of a tab, shown in its window or not. `timeoutMs` covers both commands together. */
-async function captureOverCdp(tabId: number, timeoutMs: number): Promise<ViewportShot> {
+type CancelWatch = ReturnType<typeof watchForCancel>;
+
+const SCREENCAST_STOP_TIMEOUT_MS = 1_000;
+
+/**
+ * What CDP sees of a tab, shown in its window or not. `timeoutMs` covers all
+ * commands together.
+ */
+async function captureOverCdp(
+  tabId: number,
+  timeoutMs: number,
+  hidden: boolean,
+): Promise<ViewportShot> {
   const { cdpSessionManager } = await import('@/utils/cdp-session-manager');
   const deadline = Date.now() + timeoutMs;
   const timeLeft = () => ({ timeoutMs: Math.max(1, deadline - Date.now()) });
   return cdpSessionManager.withSession(tabId, 'screenshot', async () => {
-    const metrics: any = await cdpSessionManager.sendCommand(
-      tabId,
-      'Page.getLayoutMetrics',
-      {},
-      timeLeft(),
-    );
-    const viewport = metrics?.layoutViewport || metrics?.visualViewport || {};
-    const shot: any = await cdpSessionManager.sendCommand(
-      tabId,
-      'Page.captureScreenshot',
-      { format: 'png' },
-      timeLeft(),
-    );
-    const base64Data = typeof shot?.data === 'string' ? shot.data : '';
-    if (!base64Data) throw new Error('CDP Page.captureScreenshot returned empty data');
-    return {
-      dataUrl: `data:image/png;base64,${base64Data}`,
-      widthCss: Math.round(viewport.clientWidth || 800),
-      heightCss: Math.round(viewport.clientHeight || 600),
-    };
+    // A hidden page that does not change draws no frame, and a capture of it can
+    // wait for one until its time is up (seen on Linux). A screencast makes the
+    // page draw, and it stays hidden.
+    if (hidden) {
+      await cdpSessionManager
+        .startScreencast(tabId, 'screenshot', undefined, timeLeft())
+        .catch((error) => console.warn('Capturing without a screencast:', error));
+    }
+    try {
+      const metrics: any = await cdpSessionManager.sendCommand(
+        tabId,
+        'Page.getLayoutMetrics',
+        {},
+        timeLeft(),
+      );
+      const viewport = metrics?.layoutViewport || metrics?.visualViewport || {};
+      const shot: any = await cdpSessionManager.sendCommand(
+        tabId,
+        'Page.captureScreenshot',
+        { format: 'png' },
+        timeLeft(),
+      );
+      const base64Data = typeof shot?.data === 'string' ? shot.data : '';
+      if (!base64Data) throw new Error('CDP Page.captureScreenshot returned empty data');
+      return {
+        dataUrl: `data:image/png;base64,${base64Data}`,
+        widthCss: Math.round(viewport.clientWidth || 800),
+        heightCss: Math.round(viewport.clientHeight || 600),
+      };
+    } finally {
+      if (hidden) {
+        await cdpSessionManager
+          .stopScreencast(tabId, 'screenshot', { timeoutMs: SCREENCAST_STOP_TIMEOUT_MS })
+          .catch(() => undefined);
+      }
+    }
   });
 }
 
@@ -278,8 +315,6 @@ async function captureOverCdp(tabId: number, timeoutMs: number): Promise<Viewpor
 const HIDDEN_CAPTURE_TRIES_MS = [5_000, 10_000, 20_000, 25_000];
 /** One try on a visible tab: the helper path needs the rest of the time after it. */
 const VISIBLE_CAPTURE_TRY_MS = 30_000;
-/** A failure in the middle of a navigation comes at once: let the new page arrive. */
-const HIDDEN_CAPTURE_PAUSE_MS = 500;
 
 /**
  * Capture a hidden tab where it is. It is never brought into view for that: an
@@ -289,7 +324,8 @@ const HIDDEN_CAPTURE_PAUSE_MS = 500;
 async function captureHiddenTab(
   tabId: number,
   deadline: number,
-  mayRetry: () => Promise<void>,
+  cancelWatch: CancelWatch,
+  mayRetry?: () => Promise<void>,
 ): Promise<ViewportShot> {
   let failure: unknown;
   // The dialog ends the call. No more tries then, also when it is answered soon.
@@ -301,14 +337,16 @@ async function captureHiddenTab(
     for (const tryMs of HIDDEN_CAPTURE_TRIES_MS) {
       const timeoutMs = Math.min(tryMs, deadline - Date.now());
       if (timeoutMs <= 0) throw captureTooLongError();
+      cancelWatch.check();
       try {
-        return await captureOverCdp(tabId, timeoutMs);
+        return await captureOverCdp(tabId, timeoutMs, true);
       } catch (error) {
         failure = error;
       }
       if (dialogOpened) break;
-      await mayRetry();
-      await new Promise((resolve) => setTimeout(resolve, HIDDEN_CAPTURE_PAUSE_MS));
+      await pause(AFTER_FAILURE_PAUSE_MS);
+      cancelWatch.check();
+      await mayRetry?.();
     }
   } finally {
     stopWatching();
@@ -330,11 +368,25 @@ async function setLifecycleState(
   tabId: number,
   state: 'active' | 'frozen',
   timeoutMs: number,
-): Promise<void> {
+): Promise<boolean> {
   const { cdpSessionManager } = await import('@/utils/cdp-session-manager');
-  await cdpSessionManager
-    .sendCommand(tabId, 'Page.setWebLifecycleState', { state }, { timeoutMs })
-    .catch((error) => console.warn(`Could not set the tab ${state}:`, error));
+  try {
+    await cdpSessionManager.sendCommand(
+      tabId,
+      'Page.setWebLifecycleState',
+      { state },
+      { timeoutMs },
+    );
+    return true;
+  } catch (error) {
+    console.warn(`Could not set the tab ${state}:`, error);
+    return false;
+  }
+}
+
+/** Without its page: dropped to save memory, or restored with the browser and not loaded yet. */
+function isUnloaded(tab: chrome.tabs.Tab): boolean {
+  return tab.discarded || tab.status === 'unloaded';
 }
 
 /**
@@ -347,11 +399,11 @@ async function setLifecycleState(
  */
 async function wakeHiddenTab(tab: chrome.tabs.Tab): Promise<(() => Promise<void>) | undefined> {
   const tabId = tab.id!;
-  if (tab.discarded) {
+  if (isUnloaded(tab)) {
     if (!(await isAgentTab(tabId))) {
       throw new Error(
-        `Tab ${tabId} is asleep: Chrome unloaded its page to save memory. It is not an agent's tab, and a ` +
-          'capture would have to load the page again, so nothing was done. Lease a tab with its URL ' +
+        `Tab ${tabId} is asleep: Chrome has not loaded its page. It is not an agent's tab, and a ` +
+          'capture would have to load the page, so nothing was done. Lease a tab with its URL ' +
           '(chrome_lease_tab), or let the person open the tab first.',
       );
     }
@@ -359,13 +411,15 @@ async function wakeHiddenTab(tab: chrome.tabs.Tab): Promise<(() => Promise<void>
     const deadline = Date.now() + WAKE_TIMEOUT_MS;
     while (Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, WAKE_CHECK_MS));
-      const { discarded, status } = await chrome.tabs.get(tabId);
-      if (!discarded && status === 'complete') break;
+      const now = await chrome.tabs.get(tabId);
+      if (!isUnloaded(now) && now.status === 'complete') break;
     }
     return undefined;
   }
   if (!tab.frozen) return undefined;
-  await setLifecycleState(tabId, 'active', WAKE_TIMEOUT_MS);
+  if (!(await setLifecycleState(tabId, 'active', WAKE_TIMEOUT_MS))) {
+    await pause(AFTER_FAILURE_PAUSE_MS);
+  }
   if (await isAgentTab(tabId)) return undefined;
   return async () => {
     // Not when the person opened the tab meanwhile, and not under a dialog.
@@ -478,6 +532,26 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
     const assertMayGoOn = async (): Promise<void> => {
       cancelWatch.check();
       await assertSameDocument();
+      await assertStillHidden();
+    };
+    const shootVisibleTab = async (): Promise<string> => {
+      // captureVisibleTab takes whatever tab the window shows at that moment.
+      const assertStillShown = async (): Promise<void> => {
+        const now = await chrome.tabs.get(tab.id!);
+        if (now.windowId === tab.windowId && (await isTabVisible(now))) return;
+        throw new Error(
+          `Tab ${tab.id} is not the visible tab of its window any more (the person switched to another tab ` +
+            'or minimized the window), so there is no picture. Take the screenshot again.',
+        );
+      };
+      await assertStillShown();
+      const dataUrl = await within(deadline, () =>
+        // Without a window id it shoots the last-focused window, which may not
+        // hold this tab at all.
+        chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' }),
+      );
+      await assertStillShown();
+      return dataUrl;
     };
     const page: PageAccess = {
       ask: async (message, onSend) => {
@@ -499,14 +573,13 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
         }
       },
       shoot: async () => {
-        // Without a window id captureVisibleTab shoots the last-focused window,
-        // which may not hold this tab at all.
         const dataUrl = targetVisible
-          ? await within(deadline, () =>
-              chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' }),
-            )
-          : (await stopOnDialog(tab.id!, () => captureHiddenTab(tab.id!, deadline, assertMayGoOn)))
-              .dataUrl;
+          ? await shootVisibleTab()
+          : (
+              await stopOnDialog(tab.id!, () =>
+                captureHiddenTab(tab.id!, deadline, cancelWatch, assertMayGoOn),
+              )
+            ).dataUrl;
         await assertMayGoOn();
         return dataUrl;
       },
@@ -525,6 +598,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
 
     try {
       if (!targetVisible) putBackToSleep = await wakeHiddenTab(tab);
+      cancelWatch.check();
 
       const background = args.background === true || !targetVisible;
       // CDP path: background=true with simple viewport capture (no fullPage, no selector)
@@ -536,15 +610,17 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
           const tabId = tab.id!;
           const shot = await runUnlessDialog(tabId, () =>
             targetVisible
-              ? captureOverCdp(tabId, VISIBLE_CAPTURE_TRY_MS)
-              : captureHiddenTab(tabId, deadline, async () => cancelWatch.check()),
+              ? captureOverCdp(tabId, VISIBLE_CAPTURE_TRY_MS, false)
+              : captureHiddenTab(tabId, deadline, cancelWatch),
           );
+          cancelWatch.check();
           finalImageDataUrl = shot.dataUrl;
           finalImageWidthCss = shot.widthCss;
           finalImageHeightCss = shot.heightCss;
         } catch (e) {
           // The helper path below takes over for a visible tab only.
           if (e instanceof DialogOpenError || !targetVisible) throw e;
+          await pause(AFTER_FAILURE_PAUSE_MS);
           cancelWatch.check();
           console.warn('CDP viewport capture failed, falling back to helper path:', e);
         }
@@ -871,14 +947,16 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
     let currentScrollYCss = 0;
     let capturedHeightPx = 0;
     let partIndex = 0;
+    // The first part is the top of the page, wherever the page stands now.
+    let inPlace =
+      initialPageDetails.currentScrollX === 0 && initialPageDetails.currentScrollY === 0;
 
     while (capturedHeightPx < totalHeightPx && partIndex < SCREENSHOT_CONSTANTS.MAX_CAPTURE_PARTS) {
       this.logInfo(
         `Capturing part ${partIndex + 1}... (${Math.round((capturedHeightPx / totalHeightPx) * 100)}%)`,
       );
 
-      if (currentScrollYCss > 0) {
-        // Don't scroll for the first part if already at top
+      if (!inPlace) {
         const scrollResp = await page.ask({
           action: TOOL_MESSAGE_TYPES.SCREENSHOT_SCROLL_PAGE,
           x: 0,
@@ -889,6 +967,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
         currentScrollYCss = scrollResp.newScrollY;
         await page.settle?.();
       }
+      inPlace = false;
 
       // Ensure rendering after scroll
       await new Promise((resolve) =>

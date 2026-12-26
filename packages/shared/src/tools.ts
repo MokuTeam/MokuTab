@@ -84,7 +84,7 @@ export const CORE_TOOL_NAMES = {
  * Core tools that change nothing: not the page, not the browser, not the
  * bridge's own state. Served with readOnlyHint, which lets a client run them
  * side by side and repeat one after a dropped connection. A tool that can
- * navigate (chrome_get_web_content with url), move a tab (chrome_screenshot),
+ * navigate (chrome_get_web_content with url), scroll the page (chrome_screenshot),
  * consume a buffer (chrome_console) or run caller code is not on the list.
  */
 export const CORE_READ_ONLY_TOOL_NAMES: readonly string[] = [
