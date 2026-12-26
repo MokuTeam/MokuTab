@@ -75,3 +75,66 @@ describe('the screencast of a tab with two users', () => {
     expect(chromeAny.debugger.attach).not.toHaveBeenCalled();
   });
 });
+
+describe('captures of a tab', () => {
+  /** The captures that Chrome works on now, each with the way to end it. */
+  let running: Array<{ clip: boolean; end: () => void }>;
+
+  beforeEach(() => {
+    running = [];
+    chromeAny.debugger.sendCommand = vi.fn((_target: any, method: string, params: any) =>
+      method === 'Page.captureScreenshot'
+        ? new Promise((resolve) => {
+            const entry = {
+              clip: 'clip' in params,
+              end: () => {
+                running.splice(running.indexOf(entry), 1);
+                resolve({ data: 'UE5H' });
+              },
+            };
+            running.push(entry);
+          })
+        : Promise.resolve({}),
+    );
+  });
+  afterEach(() => vi.useRealTimers());
+
+  const viewer = () =>
+    cdpSessionManager.sendCommand(TAB, 'Page.captureScreenshot', { clip: { scale: 0.5 } });
+  const screenshot = () => cdpSessionManager.sendCommand(TAB, 'Page.captureScreenshot', {});
+  const flush = async () => {
+    for (let i = 0; i < 10; i += 1) await Promise.resolve();
+  };
+
+  it('take turns: two at a time leave the page shrunk and shifted', async () => {
+    const all = [viewer(), screenshot(), viewer()];
+    const order: boolean[] = [];
+    for (let i = 0; i < 3; i += 1) {
+      await flush();
+      expect(running).toHaveLength(1);
+      order.push(running[0].clip);
+      running[0].end();
+    }
+    await Promise.all(all);
+    expect(order).toEqual([true, false, true]);
+  });
+
+  it('do not wait for one that never ends', async () => {
+    vi.useFakeTimers();
+    void viewer().catch(() => undefined);
+    void screenshot();
+    await vi.advanceTimersByTimeAsync(1_900);
+    expect(running.map(({ clip }) => clip)).toEqual([true]);
+
+    await vi.advanceTimersByTimeAsync(200);
+    expect(running.map(({ clip }) => clip)).toEqual([true, false]);
+    for (const entry of [...running]) entry.end();
+  });
+
+  it('of different tabs run at the same time', async () => {
+    void viewer();
+    void cdpSessionManager.sendCommand(TAB + 1, 'Page.captureScreenshot', {});
+    await vi.waitFor(() => expect(running).toHaveLength(2));
+    for (const entry of [...running]) entry.end();
+  });
+});

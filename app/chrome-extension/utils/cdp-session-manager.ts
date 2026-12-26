@@ -28,6 +28,9 @@ const LONG_METHODS = new Set([
   'Accessibility.getFullAXTree',
 ]);
 
+/** How long a capture waits for another one of the same tab, which may never end. */
+const CAPTURE_TURN_MS = 2_000;
+
 /** The cheapest screencast there is, for an owner that only needs the page to draw. */
 const ANY_FRAMES = { format: 'jpeg', quality: 1, maxWidth: 16, maxHeight: 16, everyNthFrame: 1 };
 
@@ -51,6 +54,8 @@ class CDPSessionManager {
    * fails, and one stop ends it for everybody.
    */
   private screencasts = new Map<number, Set<OwnerTag>>();
+  /** The last capture of each tab, settled or not. */
+  private captures = new Map<number, Promise<void>>();
 
   constructor() {
     // The browser ends a session on its own when the user clicks Cancel on the
@@ -186,14 +191,46 @@ class CDPSessionManager {
     options?: SendCommandOptions,
   ): Promise<T> {
     const timeoutMs = commandTimeout(method, params, options);
+    const send = () => {
+      const run = () => this.sendWithTimeout<T>(tabId, method, params, timeoutMs);
+      return method === 'Page.captureScreenshot' ? this.inTurn(tabId, run) : run();
+    };
     const state = this.getState(tabId);
     if (state && state.attachedByUs) {
-      return this.sendWithTimeout<T>(tabId, method, params, timeoutMs);
+      return send();
     }
     // Fallback: temporary session
-    return await this.withSession<T>(tabId, `send:${method}`, async () => {
-      return this.sendWithTimeout<T>(tabId, method, params, timeoutMs);
+    return await this.withSession<T>(tabId, `send:${method}`, send);
+  }
+
+  /**
+   * Captures of one tab take turns. One with a clip and a scale (the viewer,
+   * zoom) changes how the page is shown while it runs. A second one at that
+   * moment takes the change for the normal state and puts it back at its end:
+   * the page stays shrunk and shifted, also for the person who opens the tab,
+   * until the debugger is gone.
+   */
+  private async inTurn<T>(tabId: number, capture: () => Promise<T>): Promise<T> {
+    const previous = this.captures.get(tabId);
+    let finish: () => void = () => undefined;
+    const turn = new Promise<void>((resolve) => {
+      finish = resolve;
     });
+    this.captures.set(tabId, turn);
+    try {
+      if (previous) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const enough = new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, CAPTURE_TURN_MS);
+        });
+        await Promise.race([previous, enough]);
+        clearTimeout(timer);
+      }
+      return await capture();
+    } finally {
+      finish();
+      if (this.captures.get(tabId) === turn) this.captures.delete(tabId);
+    }
   }
 
   /**
