@@ -16,7 +16,6 @@ import {
   closeAgentTab,
   navigateAgentTab,
   openAgentTab,
-  promoteToOwnWindow,
   syncBridgeRun,
 } from '@/entrypoints/background/agent-tabs';
 import {
@@ -528,25 +527,14 @@ describe('agent tabs', () => {
       expect((chrome.windows as any).remove).not.toHaveBeenCalled();
     });
 
-    it('a tab a person drags out of the agents window gets its prompts back; a capture moving it does not', async () => {
+    it('a tab a person drags out of the agents window gets its prompts back', async () => {
       const exec = vi.fn(async () => []);
       const savedScripting = (chrome as any).scripting;
       (chrome as any).scripting = { executeScript: exec };
       try {
         const a = await openAgentTab({ url: 'https://a.example/' });
-        const b = await openAgentTab({ url: 'https://b.example/' });
-        await openAgentTab({ url: 'https://c.example/' }); // keeps the agents window open
+        await openAgentTab({ url: 'https://b.example/' }); // keeps the agents window open
         (chrome.tabs.get as any) = vi.fn(async (id: number) => ({ id, windowId: 900 }));
-        (chrome.windows.create as any).mockImplementationOnce(
-          async ({ tabId }: { tabId: number }) => {
-            windowTabs = windowTabs.filter((t) => t.id !== tabId);
-            fireTabDetached(tabId, { oldWindowId: 900, oldPosition: 2 });
-            return { id: 960, type: 'normal' };
-          },
-        );
-        await expect(promoteToOwnWindow(b.tabId)).resolves.toBe(960);
-        await flush();
-        expect(exec).not.toHaveBeenCalled();
 
         windowTabs = windowTabs.filter((t) => t.id !== a.tabId);
         fireTabDetached(a.tabId, { oldWindowId: 900, oldPosition: 1 });
@@ -774,28 +762,5 @@ describe('agent tabs', () => {
     (chrome.tabs.remove as any) = vi.fn().mockResolvedValue(undefined);
     (chrome.tabs.get as any) = vi.fn().mockResolvedValue({ id: 5 });
     await expect(closeAgentTab(5)).resolves.toEqual({ closed: true, gone: false });
-  });
-
-  it('moves a tab of the agents window to an unfocused window of its own', async () => {
-    const opened = await openAgentTab({});
-    (chrome.tabs.get as any) = vi.fn().mockResolvedValue({ id: 902, windowId: opened.windowId });
-    (chrome.windows.create as any).mockResolvedValue({ id: 950 });
-    await expect(promoteToOwnWindow(902)).resolves.toBe(950);
-    expect(chrome.windows.create).toHaveBeenLastCalledWith({ tabId: 902, focused: false });
-  });
-
-  it('never moves a tab outside the agents window', async () => {
-    await openAgentTab({});
-    (chrome.tabs.get as any) = vi.fn().mockResolvedValue({ id: 5, windowId: 1 });
-    (chrome.windows.create as any).mockClear();
-    await expect(promoteToOwnWindow(5)).resolves.toBeNull();
-    expect(chrome.windows.create).not.toHaveBeenCalled();
-  });
-
-  it('moves nothing when the agents window is gone', async () => {
-    (chrome.windows.get as any).mockRejectedValue(new Error('No window with id'));
-    (chrome.tabs.get as any) = vi.fn().mockResolvedValue({ id: 902, windowId: 900 });
-    await expect(promoteToOwnWindow(902)).resolves.toBeNull();
-    expect(chrome.windows.create).not.toHaveBeenCalled();
   });
 });

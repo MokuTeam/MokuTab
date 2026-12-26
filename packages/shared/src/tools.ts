@@ -84,7 +84,7 @@ export const CORE_TOOL_NAMES = {
  * Core tools that change nothing: not the page, not the browser, not the
  * bridge's own state. Served with readOnlyHint, which lets a client run them
  * side by side and repeat one after a dropped connection. A tool that can
- * navigate (chrome_get_web_content with url), move a tab (chrome_screenshot),
+ * navigate (chrome_get_web_content with url), scroll the page (chrome_screenshot),
  * consume a buffer (chrome_console) or run caller code is not on the list.
  */
 export const CORE_READ_ONLY_TOOL_NAMES: readonly string[] = [
@@ -447,7 +447,7 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
       'storeBase64 and savePng are independent flags: setting both returns the image and writes a PNG to the Downloads folder. ' +
       'Prefer storeBase64 or out_file: a PNG in Downloads makes Chrome show a download notice to the person, and is written by default only when neither is set. ' +
       'out_file writes the image bytes to an absolute path of your choosing and returns a saved_to summary; add no_inline:true to keep the image out of the response. ' +
-      'A hidden tab of the agents window (a leased tab that is not the visible one) is moved to an unfocused window of its own when the capture needs a visible tab (fullPage, selector, or a failed CDP viewport capture); the metadata then carries moved_to_window. A hidden tab outside the agents window is never moved.',
+      'A hidden tab (a leased tab in the minimized agents window) is captured where it is, with fullPage and selector too: it is never moved, and not shown (on Windows its window shows for an instant before the first capture). A busy page is waited for up to 60 s, and a whole capture ends after 100 s. The call fails at once while a JS dialog is open, and with fullPage or selector when the page is replaced during the capture. A tab of the person that Chrome put to sleep (discarded) is not loaded again: the call fails and says so.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -464,7 +464,7 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
         background: {
           type: 'boolean',
           description:
-            'Attempt capture without bringing tab/window to foreground. CDP-based capture is used for simple viewport captures. For element/full-page capture, the tab may still be made active in its window without focusing the window. Default: false',
+            'Take a plain viewport capture of the visible tab through CDP too, as a hidden tab always is. No capture activates a tab or a window. Default: false',
         },
         width: { type: 'number', description: 'Width in pixels (default: 800)' },
         height: { type: 'number', description: 'Height in pixels (default: 600)' },
@@ -633,7 +633,7 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
   {
     name: CORE_TOOL_NAMES.BROWSER.LEASE_TAB,
     description:
-      "Get a tab of your own for parallel work: several agents sharing one Chrome profile (in one MCP session or in several) must each lease a tab and pass the returned `lease` on every browser call, instead of relying on the active tab. Opens the tab in a separate, unfocused agents window. Screenshots that need a visible tab move a hidden agents-window tab to a window of its own by themselves; own_window:true (that window up front) is still the choice for chrome_computer mouse/keyboard input, which a hidden tab drops. The bridge turns `lease` into the right profile and tabId, never activates or focuses the tab, and while this MCP session holds any lease it REFUSES tab-targeting calls that carry neither `lease` nor tabId. A leased tab is off limits to every other MCP session of this bridge: a call that names it without the lease is refused (TabLeased), and a Workato call that names no tab never picks it. Whoever passes the lease uses the tab. Calls that drive a page run one at a time per tab; read-only Workato calls overlap. Leases end with chrome_release_tab, when the tab is closed, after the profile's idle timeout (default 30 minutes, set in the extension popup), or shortly after the MCP session closes. Returns {lease, tabId, windowId, profile}. To name this session's tabs (a Chrome tab group) or close all of them at once, use chrome_session_tabs. For pages the human owner should look at, use chrome_owner_tabs instead: those tabs outlive the session.",
+      "Get a tab of your own for parallel work: several agents sharing one Chrome profile (in one MCP session or in several) must each lease a tab and pass the returned `lease` on every browser call, instead of relying on the active tab. Opens the tab in a separate, unfocused agents window. Screenshots, fullPage and selector included, work on the hidden tab where it is; own_window:true is for chrome_computer mouse/keyboard input, which a hidden tab drops. The bridge turns `lease` into the right profile and tabId, never activates or focuses the tab, and while this MCP session holds any lease it REFUSES tab-targeting calls that carry neither `lease` nor tabId. A leased tab is off limits to every other MCP session of this bridge: a call that names it without the lease is refused (TabLeased), and a Workato call that names no tab never picks it. Whoever passes the lease uses the tab. Calls that drive a page run one at a time per tab; read-only Workato calls overlap. Leases end with chrome_release_tab, when the tab is closed, after the profile's idle timeout (default 30 minutes, set in the extension popup), or shortly after the MCP session closes. Returns {lease, tabId, windowId, profile}. To name this session's tabs (a Chrome tab group) or close all of them at once, use chrome_session_tabs. For pages the human owner should look at, use chrome_owner_tabs instead: those tabs outlive the session.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -646,7 +646,7 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
         own_window: {
           type: 'boolean',
           description:
-            'Open the tab in its own unfocused window so it is visible from the start (chrome_computer input, screenshots). Default false: a shared agents window; a screenshot that needs a visible tab moves it out then.',
+            'Open the tab in its own unfocused window so it is visible from the start: chrome_computer mouse and keyboard input needs that, screenshots do not. Default false: a shared, minimized agents window.',
           default: false,
         },
       },
@@ -736,7 +736,7 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
   {
     name: CORE_TOOL_NAMES.BROWSER.RELEASE_TAB,
     description:
-      'End a lease from chrome_lease_tab and close its tab (keep_tab:true leaves the tab open). Call it when the agent is done. The answer says tab_closed:false with close_error when a person took the tab or its page kept it open, and beforeunload_accepted:true when the close dropped a "Leave site?" prompt.',
+      'End a lease from chrome_lease_tab and close its tab (keep_tab:true leaves the tab open; a tab taken with adopt_tab_id stays open unless keep_tab:false). Call it when the agent is done. The answer says tab_closed:false with close_error when a person took the tab or its page kept it open, and beforeunload_accepted:true when the close dropped a "Leave site?" prompt.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1322,7 +1322,8 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
     name: CORE_TOOL_NAMES.BROWSER.JAVASCRIPT,
     description:
       'Execute JavaScript code in a browser tab and return the result. Uses CDP Runtime.evaluate with awaitPromise and returnByValue; automatically falls back to chrome.scripting.executeScript if the debugger is busy. Inline output is sanitized (sensitive data redacted) and truncated by default; an explicit out_file gets the returned value itself, unredacted. ' +
-      'For work that outlasts one call (a page busy 40+ s), start it with async_job:true, which returns {job_id, state:"running"} at once, then poll with job_id (+ wait_ms): state is running, busy (the page main thread is blocked, poll again), done (result as usual), error, or lost (the page navigated or reloaded, outcome unknown). A finished job can be read once more within 60 s, then it is dropped. Jobs need CDP (no fallback).',
+      'For work that outlasts one call (a page busy 40+ s), start it with async_job:true, which returns {job_id, state:"running"} at once, then poll with job_id (+ wait_ms): state is running, busy (the page main thread is blocked, poll again), done (result as usual), error, or lost (the page navigated or reloaded, outcome unknown). A finished job can be read once more within 60 s, then it is dropped. Jobs need CDP (no fallback). ' +
+      'A JS dialog (alert, confirm, prompt) that is open or opens during the run ends the call at once with error kind dialog_open and the dialog: answer it with chrome_handle_dialog.',
     inputSchema: {
       type: 'object',
       properties: {

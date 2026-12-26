@@ -1283,7 +1283,7 @@ describe('ViewerCaptureManager', () => {
     expect((uiWithWindow.content?.[0] as any)?.text || '').not.toContain('held_by_person');
   });
 
-  test('allows plain chrome_screenshot on a held tab and refuses hidden-tab move fallback on CDP failure', async () => {
+  test('allows plain chrome_screenshot on a held tab and never moves a hidden one on CDP failure', async () => {
     vi.useRealTimers();
     (chrome.tabs as any).captureVisibleTab = vi.fn(
       async () => 'data:image/png;base64,iVBORw0KGgo=',
@@ -1296,15 +1296,16 @@ describe('ViewerCaptureManager', () => {
     });
     expect((shotRes.content?.[0] as any)?.text || '').not.toContain('held_by_person');
 
-    (chrome.tabs.get as any).mockImplementationOnce(async (tabId: number) => ({
+    (chrome.tabs.get as any).mockImplementation(async (tabId: number) => ({
       id: tabId,
       windowId: 10,
       active: false,
       url: 'https://example.com/hidden',
       title: 'Hidden',
     }));
-    sendCommandMock.mockImplementationOnce(async () => {
-      throw new Error('cdp capture failed');
+    sendCommandMock.mockImplementation(async (_target: any, method: string) => {
+      if (method === 'Page.getLayoutMetrics') throw new Error('cdp capture failed');
+      return {};
     });
     const hiddenShotFallback = await handleCallTool({
       name: 'chrome_screenshot',
@@ -1313,8 +1314,8 @@ describe('ViewerCaptureManager', () => {
       readOnly: true,
     });
     expect(hiddenShotFallback.isError).toBe(true);
-    expect(JSON.parse((hiddenShotFallback.content[0] as any).text).error.code).toBe(
-      'held_by_person',
+    expect((hiddenShotFallback.content[0] as any).text).toMatch(
+      /could not be captured there \(cdp capture failed\)/,
     );
     expect((chrome.windows as any).create).not.toHaveBeenCalled();
   });

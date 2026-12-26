@@ -5,9 +5,8 @@
  * focusing anything, so agents working in parallel do not fight over the
  * user's active tab. By default every agent tab lives in one shared "agents"
  * window per profile; own_window gives a tab a window of its own, which keeps
- * it the visible tab of that window (screenshots, chrome_computer). A capture
- * that needs a visible tab moves a hidden agents-window tab out on its own
- * (promoteToOwnWindow), so own_window is an optimisation, not a requirement.
+ * it the visible tab of that window: chrome_computer mouse and keyboard input
+ * needs that, screenshots do not.
  */
 
 import {
@@ -147,6 +146,8 @@ async function rememberAgentWindow(id: number): Promise<void> {
 async function openMinimizedAgentsWindow(): Promise<number> {
   const win = await chrome.windows.create({
     url: AGENT_WINDOW_PLACEHOLDER_URL,
+    // No `focused: false` here: a visible Chrome then ignores `minimized` and the
+    // window flashes up in front of the person.
     state: 'minimized',
   });
   if (!win || typeof win.id !== 'number') {
@@ -186,8 +187,6 @@ function retryAgentsWindowCloseLater(): void {
     void closeAgentsWindowIfEmpty();
   }, AGENTS_WINDOW_RETRY_MS);
 }
-/** Tabs this extension is moving out of the agents window (promoteToOwnWindow). */
-const movingOutOfAgentsWindow = new Set<number>();
 
 /** Bound on each windows API wait around the agents window, so a stuck call blocks nothing. */
 const AGENTS_WINDOW_CALL_TIMEOUT_MS = 5_000;
@@ -325,17 +324,15 @@ function watchAgentsWindowTabs(): void {
     /* tabs API unavailable in tests */
   }
   try {
-    // A capture moves a tab out to a window of its own (promoteToOwnWindow). A
-    // tab that leaves any other way was taken by a person: its page gets its
-    // own prompts back. It stays registered, so the agent's next navigate or
-    // close arms the guard again.
+    // Only a person moves a tab out of the agents window: its page gets its own
+    // prompts back. It stays registered, so the agent's next navigate or close
+    // arms the guard again.
     chrome.tabs.onDetached.addListener((tabId, info) => {
       void (async () => {
         // A worker woken by this event may not know its agents window yet.
         const windowId = agentWindowId ?? (await storedAgentWindowId());
         if (windowId === null || info?.oldWindowId !== windowId) return;
-        if (movingOutOfAgentsWindow.has(tabId)) movingOutOfAgentsWindow.delete(tabId);
-        else void handAgentTabToPersonForNow(tabId);
+        void handAgentTabToPersonForNow(tabId);
         if (agentWindowId === null) await rememberedAgentWindow();
         void closeAgentsWindowIfEmpty();
       })();
@@ -372,7 +369,6 @@ export function __resetAgentWindowForTest(): void {
   if (agentsWindowRetryTimer !== null) clearTimeout(agentsWindowRetryTimer);
   agentsWindowRetryTimer = null;
   agentsWindowRetriesLeft = AGENTS_WINDOW_RETRIES;
-  movingOutOfAgentsWindow.clear();
   bridgeRunSync = Promise.resolve();
 }
 
@@ -428,34 +424,40 @@ export async function openAgentTab(args: AgentTabOpenArgs): Promise<AgentTab> {
   }
 }
 
-/**
- * Move a tab out of the shared agents window into an unfocused window of its
- * own, where it is the visible tab (captureVisibleTab only shoots that one).
- * Returns the new window id, or null when the tab is not in the agents window:
- * a tab anywhere else is the user's (or adopted from the user) and stays put.
- */
-export async function promoteToOwnWindow(tabId: number): Promise<number | null> {
+/** Make the tab the active one of the agents window while that shows for an instant. */
+async function showAgentTabOnce(tabId: number): Promise<void> {
   const windowId = await rememberedAgentWindow();
-  if (windowId === null) return null;
-  let tab: chrome.tabs.Tab;
+  if (windowId === null) return;
+  const win = await chrome.windows.get(windowId, { populate: true });
+  const tab = win.tabs?.find(({ id }) => id === tabId);
+  if (tab?.width !== 0) return;
+  const front = win.tabs?.find(({ active }) => active)?.id;
+  const minimized = win.state === 'minimized';
+  await chrome.tabs.update(tabId, { active: true });
   try {
-    tab = await chrome.tabs.get(tabId);
-  } catch {
-    return null;
-  }
-  if (tab.windowId !== windowId) return null;
-  movingOutOfAgentsWindow.add(tabId);
-  let win: chrome.windows.Window | undefined;
-  try {
-    win = await chrome.windows.create({ tabId, focused: false });
+    if (minimized) await chrome.windows.update(windowId, { state: 'normal', focused: false });
   } finally {
-    // The detach event normally clears the mark; this covers one that never comes.
-    setTimeout(() => movingOutOfAgentsWindow.delete(tabId), 2_000);
+    if (minimized) await chrome.windows.update(windowId, { state: 'minimized' });
+    if (front !== undefined && front !== tabId) await chrome.tabs.update(front, { active: true });
   }
-  if (!win || typeof win.id !== 'number') {
-    throw new Error('Chrome did not return the window the tab was moved to.');
-  }
-  return win.id;
+}
+
+/** One at a time: each needs its own tab to be the active one. */
+let layingOut: Promise<void> = Promise.resolve();
+
+/**
+ * Give an agent's hidden tab a size. On Windows Chrome does not lay out a window
+ * that was created minimized: its tabs are 0 pixels wide, and a capture of them
+ * gets no answer. Once such a tab was in front in a window on the screen, it can
+ * be captured for good, and tabs that open in that window later can be too. So
+ * the agents window shows for an instant, without the focus. Nothing happens to
+ * a tab that has a size or is outside the agents window. Never throws.
+ */
+export function layOutAgentTab(tabId: number): Promise<void> {
+  layingOut = layingOut
+    .then(() => showAgentTabOnce(tabId))
+    .catch((error) => console.warn('Could not lay out the agent tab:', error));
+  return layingOut;
 }
 
 export interface AgentTabInfo {

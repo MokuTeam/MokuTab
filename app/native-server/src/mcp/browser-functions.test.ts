@@ -1941,7 +1941,7 @@ describe('target.focus and paste step', () => {
     expect(JSON.stringify(body(errRes))).not.toContain(secretCode);
   });
 
-  test('paste without focus leaves focus and windowId unset, keeps selector in element errors, and tolerates promoted windows', async () => {
+  test('paste without focus leaves focus and windowId unset, keeps selector in element errors, and tolerates a moved tab', async () => {
     const h = driverHarness();
     h.setPasteOutcome({
       ok: false,
@@ -1995,10 +1995,10 @@ describe('target.focus and paste step', () => {
     });
     expect(JSON.stringify(body(missingRes))).not.toContain('849201');
 
-    // A non-focus own_window: false function whose tab was promoted to a new window still navigates.
-    const promotedDriver = h.localDeps.driverFor('work');
+    // A non-focus own_window: false function whose tab went to another window still navigates.
+    const movedDriver = h.localDeps.driverFor('work');
     const nonFocusFn: FnDefinition = {
-      name: 'acme.read.promoted',
+      name: 'acme.read.moved',
       description: 'Non-focus navigation after window promotion',
       kind: 'read',
       target: { url: 'https://acme.example.com/start', own_window: false },
@@ -2012,16 +2012,16 @@ describe('target.focus and paste step', () => {
       return reply;
     };
     const runner = new FnRunner(profileDriver('work', nonFocusSend));
-    const state = newRunState('Rpromoted', nonFocusFn, [], {});
+    const state = newRunState('Rmoved', nonFocusFn, [], {});
     expect(await runner.open(state)).toBeNull();
-    // Simulate promoteToOwnWindow moving the tab to another window id before navigate.
+    // The person moves the tab to another window before the navigate.
     h.tabs.get(state.tabId!)!.windowId = 9999;
     const navOutcome = await runner.run(state);
     expect(navOutcome).toMatchObject({
       status: 'done',
       value: null,
     });
-    await promotedDriver.closeTab(state.tabId!);
+    await movedDriver.closeTab(state.tabId!);
   });
 
   test('fails fast when an older extension ignores focused open or does not know AGENT_TAB_PASTE', async () => {
