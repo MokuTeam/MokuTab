@@ -17,6 +17,7 @@
  */
 
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
+import { sanitizeText } from '@/utils/output-sanitizer';
 import {
   hydrateAgentTabRegistry,
   isAgentOwnedTab,
@@ -30,6 +31,7 @@ import { isHeldTab, onHoldStart } from '../../held-tabs';
 
 export interface TrackedDialog {
   type: string;
+  /** Redacted like any page text: it goes into tool results. */
   message: string;
   /** true when CDP reported it; false when the page merely stopped answering. */
   confirmed: boolean;
@@ -315,6 +317,15 @@ export async function isTakenByPerson(tabId: number): Promise<boolean> {
   await takenTabsLoaded;
   return takenByPerson.has(tabId);
 }
+
+/**
+ * Whether the tab is an agent's to work in: owned by one and not taken by a
+ * person. A taken tab stays in the registry, so isAgentOwnedTab alone still
+ * says yes for it.
+ */
+export async function isAgentTab(tabId: number): Promise<boolean> {
+  return !(await isTakenByPerson(tabId)) && (await isAgentOwnedTab(tabId));
+}
 let listenersRegistered = false;
 
 const PING_TIMEOUT_MS = 400;
@@ -339,6 +350,25 @@ export function consumeBeforeUnloadAccepted(tabId: number): boolean {
   return beforeUnloadAccepted.delete(tabId);
 }
 
+/** Callers waiting on work that a dialog on the tab would block. */
+const dialogListeners = new Map<number, Set<(dialog: TrackedDialog) => void>>();
+
+/** Call `listener` when Chrome reports a dialog opening on the tab. Returns the unsubscribe. */
+export function onDialogOpened(
+  tabId: number,
+  listener: (dialog: TrackedDialog) => void,
+): () => void {
+  const listeners = dialogListeners.get(tabId) ?? new Set();
+  listeners.add(listener);
+  dialogListeners.set(tabId, listeners);
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size === 0 && dialogListeners.get(tabId) === listeners) {
+      dialogListeners.delete(tabId);
+    }
+  };
+}
+
 /** chrome.debugger.onEvent handler: CDP dialog events from any of our sessions. */
 export function handleDebuggerEvent(
   source: chrome.debugger.Debuggee,
@@ -349,7 +379,7 @@ export function handleDebuggerEvent(
   if (typeof tabId !== 'number') return;
   if (method === 'Page.javascriptDialogOpening') {
     const type = String(params?.type ?? 'alert');
-    const message = String(params?.message ?? '');
+    const message = sanitizeText(String(params?.message ?? '')).text;
     if (
       type === 'beforeunload' &&
       bridgeHandsTabsBack &&
@@ -362,14 +392,12 @@ export function handleDebuggerEvent(
         .catch(() => undefined);
       return;
     }
-    dialogs.set(tabId, {
-      type,
-      message,
-      confirmed: true,
-      at: Date.now(),
-    });
+    const dialog: TrackedDialog = { type, message, confirmed: true, at: Date.now() };
+    dialogs.set(tabId, dialog);
+    for (const listener of [...(dialogListeners.get(tabId) ?? [])]) listener(dialog);
   } else if (method === 'Page.javascriptDialogClosed') {
     dialogs.delete(tabId);
+    if (watchedForDialog.has(tabId)) scheduleWatchRelease(tabId, WATCH_AFTER_ANSWER_MS);
   }
 }
 
@@ -380,6 +408,7 @@ export function handleTabRemoved(tabId: number): void {
   forgetGuardScript(tabId);
   cancelWatchTimer(tabId);
   watching.delete(tabId);
+  watchedForDialog.delete(tabId);
 }
 
 function registerListeners(): void {
@@ -420,6 +449,10 @@ registerListeners();
 const WATCH_OWNER = 'dialog-watch';
 const WATCH_IDLE_MS = 60_000;
 const WATCH_ENABLE_TIMEOUT_MS = 1500;
+/** Long enough for a second dialog of the same script (confirm, then confirm again). */
+const WATCH_AFTER_ANSWER_MS = 1_000;
+/** A person's tabs whose watch exists only until the dialog on them is answered. */
+const watchedForDialog = new Set<number>();
 const watchTimers = new Map<number, ReturnType<typeof setTimeout>>();
 const watching = new Set<number>();
 
@@ -431,7 +464,7 @@ function cancelWatchTimer(tabId: number): void {
   }
 }
 
-function scheduleWatchRelease(tabId: number): void {
+function scheduleWatchRelease(tabId: number, idleMs = WATCH_IDLE_MS): void {
   cancelWatchTimer(tabId);
   watchTimers.set(
     tabId,
@@ -443,6 +476,7 @@ function scheduleWatchRelease(tabId: number): void {
         scheduleWatchRelease(tabId);
         return;
       }
+      watchedForDialog.delete(tabId);
       if (!watching.delete(tabId)) return;
       // Another owner (the viewer) can keep the debugger session alive, and
       // the guard script with it: take the script out before letting go.
@@ -450,7 +484,7 @@ function scheduleWatchRelease(tabId: number): void {
         .catch(() => undefined)
         .then(() => cdpSessionManager.detach(tabId, WATCH_OWNER))
         .catch(() => undefined);
-    }, WATCH_IDLE_MS),
+    }, idleMs),
   );
 }
 
@@ -548,6 +582,7 @@ async function armBeforeUnloadGuardOnAttachedTab(tabId: number): Promise<void> {
 
 /** Arm the dialog watch on a tab (idempotent). Never throws. */
 export async function ensureDialogWatch(tabId: number): Promise<void> {
+  watchedForDialog.delete(tabId);
   try {
     await attachWatch(tabId);
     // Enable while the page still answers; do not hang on a page that does not.
@@ -557,15 +592,62 @@ export async function ensureDialogWatch(tabId: number): Promise<void> {
         .catch(() => undefined),
       delay(WATCH_ENABLE_TIMEOUT_MS),
     ]);
-    await takenTabsLoaded;
-    if (!takenByPerson.has(tabId) && (await isAgentOwnedTab(tabId))) {
-      await armBeforeUnloadGuardOnAttachedTab(tabId);
-    }
+    if (await isAgentTab(tabId)) await armBeforeUnloadGuardOnAttachedTab(tabId);
   } catch {
     // Another debugger (DevTools) owns the tab: dialogs are still reported by
     // pingTab/probeDialog, just not answerable by us.
   }
   scheduleWatchRelease(tabId);
+}
+
+/**
+ * Keep the session on a person's tab until the dialog a call saw is answered,
+ * and not longer. A watch that a click or fill tool armed keeps its own time.
+ */
+async function watchUntilAnswered(tabId: number): Promise<void> {
+  const armedByTool = watching.has(tabId) && !watchedForDialog.has(tabId);
+  await ensureDialogWatch(tabId);
+  if (armedByTool) return;
+  watchedForDialog.add(tabId);
+  // Answered while the watch was being armed: no close event comes any more.
+  if (!dialogs.get(tabId)?.confirmed) scheduleWatchRelease(tabId, WATCH_AFTER_ANSWER_MS);
+}
+
+/** Session owner that watches a tab for the length of one call. */
+const CALL_WATCH_OWNER = 'dialog-call';
+
+/**
+ * Watch a tab for dialogs while one call works on it. Returns the function
+ * that ends the watch. An agent's tab keeps the idle watch afterwards, so a
+ * dialog its page opens a moment later is still reported. On a person's tab the
+ * debugger goes with the call: it stays only while a dialog that the call saw
+ * is open, because no other client could answer that one. Never throws.
+ */
+export async function watchDuringCall(tabId: number): Promise<() => Promise<void>> {
+  const agentTab = await isAgentTab(tabId);
+  if (agentTab) await ensureDialogWatch(tabId);
+  try {
+    await cdpSessionManager.attach(tabId, CALL_WATCH_OWNER);
+  } catch {
+    // Another debugger (DevTools) owns the tab: no dialog events here.
+    return async () => undefined;
+  }
+  if (!agentTab) {
+    await Promise.race([
+      cdpSessionManager
+        .sendCommand(tabId, 'Page.enable', undefined, { timeoutMs: WATCH_ENABLE_TIMEOUT_MS })
+        .catch(() => undefined),
+      delay(WATCH_ENABLE_TIMEOUT_MS),
+    ]);
+  }
+  return async () => {
+    // Takes its own hold on the session before this one lets go. Not awaited:
+    // the blocked page would only delay the reply.
+    if (dialogs.get(tabId)?.confirmed) {
+      void (agentTab ? ensureDialogWatch(tabId) : watchUntilAnswered(tabId));
+    }
+    await cdpSessionManager.detach(tabId, CALL_WATCH_OWNER).catch(() => undefined);
+  };
 }
 
 /**
@@ -894,6 +976,7 @@ try {
     if (typeof source.tabId === 'number') {
       cancelWatchTimer(source.tabId);
       watching.delete(source.tabId);
+      watchedForDialog.delete(source.tabId);
       forgetGuardScript(source.tabId);
       // The person pressed Cancel on Chrome's debugging bar (it stops every
       // session of this extension): the pages a person can see get their own
@@ -915,6 +998,7 @@ export async function __resetBeforeUnloadStateForTest(): Promise<void> {
   watchTimers.clear();
   const ids = [...watching];
   watching.clear();
+  watchedForDialog.clear();
   for (const id of ids) {
     await cdpSessionManager.detach(id, WATCH_OWNER).catch(() => undefined);
   }
@@ -928,6 +1012,15 @@ export function getDialog(tabId: number): TrackedDialog | null {
 /** Forget a tab's dialog: it was answered, or the tab proved responsive. */
 export function clearDialog(tabId: number): void {
   dialogs.delete(tabId);
+}
+
+/**
+ * Forget a dialog that a person answered by hand. Chrome reports that only to an
+ * attached session, so when the session is gone the page is asked: one that
+ * answers has no dialog open. Call it before refusing a call over a dialog.
+ */
+export async function recheckDialog(tabId: number): Promise<void> {
+  if (dialogs.get(tabId)?.confirmed && !cdpSessionManager.isAttached(tabId)) await pingTab(tabId);
 }
 
 /** Record a dialog seen some other way (tests, or a caller that saw the event). */
@@ -956,7 +1049,13 @@ export function pingTab(
       settled = true;
       resolve('blocked');
     }, timeoutMs);
-    chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, func: pingInPage }).then(
+    const ping = {
+      target: { tabId, frameIds: [0] },
+      func: pingInPage,
+      // A page that is still loading answers too; the default waits for document_idle.
+      injectImmediately: true,
+    };
+    chrome.scripting.executeScript(ping).then(
       () => {
         if (settled) return;
         settled = true;

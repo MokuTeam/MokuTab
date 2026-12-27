@@ -433,17 +433,25 @@ export async function openAgentTab(args: AgentTabOpenArgs): Promise<AgentTab> {
  * own, where it is the visible tab (captureVisibleTab only shoots that one).
  * Returns the new window id, or null when the tab is not in the agents window:
  * a tab anywhere else is the user's (or adopted from the user) and stays put.
+ * `beforeMove` runs once the tab is known to be there; it throws to keep it there.
  */
-export async function promoteToOwnWindow(tabId: number): Promise<number | null> {
+export async function promoteToOwnWindow(
+  tabId: number,
+  beforeMove?: () => Promise<void>,
+): Promise<number | null> {
   const windowId = await rememberedAgentWindow();
   if (windowId === null) return null;
-  let tab: chrome.tabs.Tab;
-  try {
-    tab = await chrome.tabs.get(tabId);
-  } catch {
-    return null;
+  const inAgentsWindow = () =>
+    chrome.tabs.get(tabId).then(
+      (tab) => tab.windowId === windowId,
+      () => false,
+    );
+  if (!(await inAgentsWindow())) return null;
+  if (beforeMove) {
+    await beforeMove();
+    // It may have waited for the page: the tab can be somewhere else by now.
+    if (!(await inAgentsWindow())) return null;
   }
-  if (tab.windowId !== windowId) return null;
   movingOutOfAgentsWindow.add(tabId);
   let win: chrome.windows.Window | undefined;
   try {

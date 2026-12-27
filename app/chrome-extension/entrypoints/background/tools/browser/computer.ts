@@ -262,8 +262,9 @@ class ComputerTool extends BaseBrowserToolExecutor {
       const tabId = tab.id;
       let result: ToolResult;
       let page: PageReport | null = null;
+      // A zoom only reads, but it waits for the page just the same.
+      if (PAGE_ACTIONS.has(params.action) || params.action === 'zoom') assertNoOpenDialog(tabId);
       if (PAGE_ACTIONS.has(params.action)) {
-        assertNoOpenDialog(tabId);
         const settled = await runWithSettle(tabId, () => this.executeAction(params, tab), {
           settle: params.settle,
           settleTimeoutMs: params.settleTimeoutMs,

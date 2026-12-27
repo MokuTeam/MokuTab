@@ -3,6 +3,7 @@ import { createErrorResponse, ToolResult } from '@/common/tool-handler';
 import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES } from '@mokuhub/mokutab-shared';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
+import { assertNoOpenDialog } from './settle';
 import { consoleBuffer, BufferedConsoleMessage, BufferedConsoleException } from './console-buffer';
 
 const DEFAULT_MAX_MESSAGES = 100;
@@ -279,7 +280,8 @@ class ConsoleTool extends BaseBrowserToolExecutor {
         };
       }
 
-      // Snapshot mode (one-shot capture)
+      // Snapshot mode (one-shot capture): the page has to answer, unlike the buffer.
+      assertNoOpenDialog(targetTabId);
       const result = await this.captureConsoleMessages(targetTabId, {
         includeExceptions,
         maxMessages: effectiveLimit,
