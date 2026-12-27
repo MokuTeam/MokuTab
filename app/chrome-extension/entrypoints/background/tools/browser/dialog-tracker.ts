@@ -455,6 +455,8 @@ const WATCH_AFTER_ANSWER_MS = 1_000;
 const watchedForDialog = new Set<number>();
 const watchTimers = new Map<number, ReturnType<typeof setTimeout>>();
 const watching = new Set<number>();
+/** How many calls work on an agent's tab now: its watch does not run out under them. */
+const agentTabCalls = new Map<number, number>();
 
 function cancelWatchTimer(tabId: number): void {
   const prev = watchTimers.get(tabId);
@@ -472,7 +474,8 @@ function scheduleWatchRelease(tabId: number, idleMs = WATCH_IDLE_MS): void {
       watchTimers.delete(tabId);
       // Keep the session while a dialog is open: dropping it loses the only
       // client that can answer the dialog.
-      if (dialogs.get(tabId)?.confirmed) {
+      const inUse = agentTabCalls.has(tabId) && !watchedForDialog.has(tabId);
+      if (inUse || dialogs.get(tabId)?.confirmed) {
         scheduleWatchRelease(tabId);
         return;
       }
@@ -616,12 +619,20 @@ async function watchUntilAnswered(tabId: number): Promise<void> {
 /** Session owner that watches a tab for the length of one call. */
 const CALL_WATCH_OWNER = 'dialog-call';
 
+function countAgentTabCall(tabId: number, change: 1 | -1): void {
+  const calls = (agentTabCalls.get(tabId) ?? 0) + change;
+  if (calls > 0) agentTabCalls.set(tabId, calls);
+  else agentTabCalls.delete(tabId);
+}
+
 /**
  * Watch a tab for dialogs while one call works on it. Returns the function
- * that ends the watch. An agent's tab keeps the idle watch afterwards, so a
- * dialog its page opens a moment later is still reported. On a person's tab the
- * debugger goes with the call: it stays only while a dialog that the call saw
- * is open, because no other client could answer that one. Never throws.
+ * that ends the watch. An agent's tab keeps the watch for its whole idle time
+ * after the call, so a dialog that a job opens between two polls is still
+ * reported and can be answered. On a person's tab the debugger goes with the
+ * call: it stays only while a dialog that the call saw is open, because no
+ * other client could answer that one. Whose tab it is counts at the end of the
+ * call: a person can take it meanwhile. Never throws.
  */
 export async function watchDuringCall(tabId: number): Promise<() => Promise<void>> {
   const agentTab = await isAgentTab(tabId);
@@ -640,11 +651,16 @@ export async function watchDuringCall(tabId: number): Promise<() => Promise<void
       delay(WATCH_ENABLE_TIMEOUT_MS),
     ]);
   }
+  if (agentTab) countAgentTabCall(tabId, 1);
   return async () => {
-    // Takes its own hold on the session before this one lets go. Not awaited:
-    // the blocked page would only delay the reply.
+    if (agentTab) countAgentTabCall(tabId, -1);
+    const stillAgentTab = agentTab && (await isAgentTab(tabId));
     if (dialogs.get(tabId)?.confirmed) {
-      void (agentTab ? ensureDialogWatch(tabId) : watchUntilAnswered(tabId));
+      // Takes its own hold on the session before this one lets go. Not awaited:
+      // the blocked page would only delay the reply.
+      void (stillAgentTab ? ensureDialogWatch(tabId) : watchUntilAnswered(tabId));
+    } else if (stillAgentTab && watching.has(tabId)) {
+      scheduleWatchRelease(tabId);
     }
     await cdpSessionManager.detach(tabId, CALL_WATCH_OWNER).catch(() => undefined);
   };
@@ -773,7 +789,10 @@ export async function disarmBeforeUnloadGuard(
   if (typeof tabId !== 'number') return 0;
   clearBeforeUnloadAccepted(tabId);
   await removeGuardScript(tabId).catch(() => undefined);
-  if (options.releaseWatch && dialogs.get(tabId)?.confirmed !== true) {
+  if (options.releaseWatch && dialogs.get(tabId)?.confirmed === true) {
+    // Only this session can answer the open dialog. It goes right after that.
+    if (watching.has(tabId)) watchedForDialog.add(tabId);
+  } else if (options.releaseWatch) {
     cancelWatchTimer(tabId);
     if (watching.delete(tabId)) {
       await cdpSessionManager.detach(tabId, WATCH_OWNER).catch(() => undefined);
@@ -999,6 +1018,7 @@ export async function __resetBeforeUnloadStateForTest(): Promise<void> {
   const ids = [...watching];
   watching.clear();
   watchedForDialog.clear();
+  agentTabCalls.clear();
   for (const id of ids) {
     await cdpSessionManager.detach(id, WATCH_OWNER).catch(() => undefined);
   }
