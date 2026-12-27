@@ -24,6 +24,7 @@ import {
   isAgentOwnedTab,
   isAgentPlaceholderUrl,
   isMarkedAgentsWindow,
+  isReleasedAgentTab,
   listAgentTabIds,
   onBrowserStartupReset,
   registerAgentTab,
@@ -313,7 +314,102 @@ async function storedAgentWindowId(): Promise<number | null> {
   }
 }
 
+/** The window the person used last: a link from another app goes there. */
+let personWindowId: number | null = null;
+const SHOWN_WINDOW_KEY = 'shownAgentsWindowId';
+let shownAgentsWindowId: number | null | undefined;
+/** Longer than macOS takes to fold a window. */
+const SHOWN_CHECK_MS = 1_500;
+let foldingUntil = 0;
+
+function rememberShownWindow(id: number | null): void {
+  if (shownAgentsWindowId === id) return;
+  shownAgentsWindowId = id;
+  void chrome.storage?.session?.set?.({ [SHOWN_WINDOW_KEY]: id })?.catch(() => undefined);
+}
+
+async function noteAgentsWindowState(): Promise<void> {
+  const id = agentWindowId;
+  if (id === null) return;
+  const win = await chrome.windows.get(id).catch(() => undefined);
+  // Focusing the link's new window can still report the old one as unfolded.
+  if (!win || id !== agentWindowId || Date.now() < foldingUntil) return;
+  rememberShownWindow(win.state === 'minimized' ? null : id);
+}
+
+function noteFocusedWindow(windowId: number): void {
+  if (windowId >= 0 && windowId !== agentWindowId) personWindowId = windowId;
+  // Chrome reports no change of a window's state, so look at each change of the
+  // focus. Look again later: a window that is being minimized still says normal.
+  void noteAgentsWindowState();
+  setTimeout(() => void noteAgentsWindowState(), SHOWN_CHECK_MS);
+}
+
+/**
+ * Chrome on macOS opens a link from another app in the agents window when it
+ * has no window on the screen, or when the app opens the link in the background.
+ * It unfolds the window for that. Give the tab to the person and fold the window
+ * again. A tab that an agent's page opens has no pendingUrl yet. A tool can
+ * create an active tab with a pendingUrl, but it has no opener.
+ */
+async function giveLinkToPerson(tab: chrome.tabs.Tab): Promise<void> {
+  if (typeof tab.id !== 'number' || !tab.active || typeof tab.openerTabId !== 'number') return;
+  if (!/^(https?|file):/.test(tab.pendingUrl ?? '')) return;
+  // Chrome has unfolded the window by now: what counts is the state before that.
+  let shown = shownAgentsWindowId;
+  if (tab.windowId === agentWindowId && shown !== agentWindowId) {
+    foldingUntil = Date.now() + SHOWN_CHECK_MS;
+  }
+  // A worker woken by this event may not know its agents window yet.
+  const agents = agentWindowId ?? (await storedAgentWindowId());
+  if (agents === null || tab.windowId !== agents) return;
+  if (shown === undefined) {
+    const stored = await chrome.storage?.session?.get?.(SHOWN_WINDOW_KEY)?.catch(() => undefined);
+    shown = stored?.[SHOWN_WINDOW_KEY];
+  }
+  if ((await rememberedAgentWindow()) !== agents) return;
+  await hydrateAgentTabRegistry();
+  releaseAgentTabOwnership(tab.id);
+  const windows = await chrome.windows.getAll({ populate: true, windowTypes: ['normal'] });
+  const focused = windows.some((win) => win.id === agents && win.focused);
+  const agentTabs = new Set(listAgentTabIds());
+  const persons = windows.filter(
+    ({ id, incognito, tabs }) =>
+      // A window opened for an agent holds nothing else.
+      id !== agents &&
+      !incognito &&
+      !(tabs?.length && tabs.every((t) => t.id !== undefined && agentTabs.has(t.id))),
+  );
+  const target = persons.find(({ id }) => id === personWindowId) ?? persons[0];
+  if (shown !== agents) foldingUntil = Date.now() + SHOWN_CHECK_MS;
+  if (target?.id !== undefined) {
+    await chrome.tabs.move(tab.id, { windowId: target.id, index: -1 });
+    await chrome.tabs.update(tab.id, { active: true });
+    if (focused) await chrome.windows.update(target.id, { focused: true });
+  } else {
+    await chrome.windows.create({ tabId: tab.id, focused });
+  }
+  if (shown === agents) return;
+  rememberShownWindow(null);
+  // Without an agent's tab the window closed as the link left it.
+  await chrome.windows.update(agents, { state: 'minimized' }).catch(() => undefined);
+}
+
 function watchAgentsWindowTabs(): void {
+  try {
+    chrome.windows.onFocusChanged.addListener(noteFocusedWindow);
+  } catch {
+    /* windows API unavailable in tests */
+  }
+  try {
+    chrome.tabs.onCreated.addListener((tab) => {
+      giveLinkToPerson(tab).catch((error) =>
+        console.warn('Could not move a link out of the agents window:', error),
+      );
+    });
+  } catch {
+    /* tabs API unavailable in tests */
+  }
   try {
     chrome.tabs.onRemoved.addListener((_tabId, info) => {
       if (!info?.isWindowClosing && info?.windowId === agentWindowId) {
@@ -332,7 +428,8 @@ function watchAgentsWindowTabs(): void {
         // A worker woken by this event may not know its agents window yet.
         const windowId = agentWindowId ?? (await storedAgentWindowId());
         if (windowId === null || info?.oldWindowId !== windowId) return;
-        void handAgentTabToPersonForNow(tabId);
+        // A link that goes to the person's window was never an agent's tab.
+        if (!isReleasedAgentTab(tabId)) void handAgentTabToPersonForNow(tabId);
         if (agentWindowId === null) await rememberedAgentWindow();
         void closeAgentsWindowIfEmpty();
       })();
@@ -370,6 +467,9 @@ export function __resetAgentWindowForTest(): void {
   agentsWindowRetryTimer = null;
   agentsWindowRetriesLeft = AGENTS_WINDOW_RETRIES;
   bridgeRunSync = Promise.resolve();
+  personWindowId = null;
+  shownAgentsWindowId = undefined;
+  foldingUntil = 0;
 }
 
 watchAgentsWindowTabs();
