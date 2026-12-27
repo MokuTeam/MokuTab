@@ -1,10 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import {
-  navigateAgentTab,
-  openAgentTab,
-  pasteAgentTab,
-  promoteToOwnWindow,
-} from '@/entrypoints/background/agent-tabs';
+import { navigateAgentTab, openAgentTab, pasteAgentTab } from '@/entrypoints/background/agent-tabs';
 import { clearHeldTabs, markTabHeld } from '@/entrypoints/background/held-tabs';
 import { __resetAgentTabRegistryForTest } from '@/entrypoints/background/agent-tab-registry';
 import { __resetBeforeUnloadStateForTest } from '@/entrypoints/background/tools/browser/dialog-tracker';
@@ -252,20 +247,10 @@ describe('agent tabs: target.focus and paste', () => {
       expect(chrome.windows.update).not.toHaveBeenCalled();
     });
 
-    it('still navigates a non-focus tab after promoteToOwnWindow moves it to a new window', async () => {
+    it('still navigates a non-focus tab that was moved to another window', async () => {
       const opened = await openAgentTab({ url: 'https://example.com/start' });
       expect(opened).toEqual({ tabId: 902, windowId: 900 });
       (chrome.windows.update as any).mockClear();
-      (chrome.tabs.get as any).mockResolvedValue({
-        id: 902,
-        windowId: 900,
-        active: false,
-        url: 'https://example.com/start',
-        status: 'complete',
-      });
-      (chrome.windows.create as any).mockResolvedValueOnce({ id: 950 });
-      await expect(promoteToOwnWindow(902)).resolves.toBe(950);
-
       (chrome.tabs.get as any).mockResolvedValue({
         id: 902,
         windowId: 950,

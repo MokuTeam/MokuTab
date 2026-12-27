@@ -48,6 +48,7 @@ if (typeof globalThis.chrome === 'undefined') {
       onErrorOccurred: { addListener: vi.fn(), removeListener: vi.fn() },
     },
     webNavigation: {
+      getFrame: vi.fn().mockResolvedValue({ documentId: 'DOC' }),
       onCommitted: { addListener: vi.fn(), removeListener: vi.fn() },
       onDOMContentLoaded: { addListener: vi.fn(), removeListener: vi.fn() },
       onCompleted: { addListener: vi.fn(), removeListener: vi.fn() },

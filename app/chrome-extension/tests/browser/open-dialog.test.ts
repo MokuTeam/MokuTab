@@ -10,9 +10,7 @@ import { __resetAgentWindowForTest, openAgentTab } from '@/entrypoints/backgroun
 import {
   __resetAgentTabRegistryForTest,
   registerAgentTab,
-  releaseAgentTabOwnership,
 } from '@/entrypoints/background/agent-tab-registry';
-import { setHeldTabs } from '@/entrypoints/background/held-tabs';
 import { handleCallTool } from '@/entrypoints/background/tools';
 import {
   __resetBeforeUnloadStateForTest,
@@ -97,7 +95,6 @@ beforeEach(async () => {
 
 afterEach(async () => {
   vi.useRealTimers();
-  setHeldTabs([]);
   for (const id of [TAB, OTHER_TAB, PERSON_TAB, DETACHED_TAB, ANSWERED_TAB]) clearDialog(id);
   await __resetBeforeUnloadStateForTest();
   __resetAgentWindowForTest();
@@ -387,86 +384,6 @@ describe('chrome_screenshot of an agents-window tab and an open dialog', () => {
     expect(chromeAny.windows.create).not.toHaveBeenCalled();
   });
 
-  /** Page scripts answer only after `ms` (a busy page), or never. */
-  const answersAfter = (ms: number) => {
-    chromeAny.scripting.executeScript = vi.fn(
-      () => new Promise((resolve) => setTimeout(() => resolve([{ result: 1 }]), ms)),
-    );
-  };
-
-  it('waits for a slow page without a dialog, then moves its tab', async () => {
-    vi.useFakeTimers();
-    answersAfter(5_000);
-    chromeAny.windows.create.mockResolvedValue({ id: 950 });
-
-    const pending = screenshotTool.execute({ name: 's', tabId: TAB, fullPage: true });
-    await vi.advanceTimersByTimeAsync(4_900);
-    expect(chromeAny.windows.create).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(20_000);
-    await pending;
-
-    expect(chromeAny.windows.create).toHaveBeenCalledWith({ tabId: TAB, focused: false });
-  });
-
-  it('stops waiting for a slow page as soon as a dialog opens on it', async () => {
-    chromeAny.scripting.executeScript = vi.fn(() => {
-      setTimeout(() => openDialogOn(TAB), 5);
-      return never();
-    });
-
-    const result = await screenshotTool.execute({ name: 's', tabId: TAB, fullPage: true });
-
-    expect(textOf(result)).toMatch(/JS confirm dialog is open.*not moved/);
-    expect(chromeAny.windows.create).not.toHaveBeenCalled();
-  });
-
-  it('leaves the tab in place when the page never answers', async () => {
-    vi.useFakeTimers();
-    chromeAny.scripting.executeScript = vi.fn(never);
-
-    const pending = screenshotTool.execute({ name: 's', tabId: TAB, fullPage: true });
-    await vi.advanceTimersByTimeAsync(20_000);
-    const result = await pending;
-
-    expect(result.isError).toBe(true);
-    expect(textOf(result)).toMatch(/did not answer for 15 s/);
-    expect(chromeAny.windows.create).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    ['a person takes it in the viewer', () => setHeldTabs([TAB]), 'held_by_person'],
-    ['a person takes it from the agent', () => handAgentTabToPersonForNow(TAB), 'taken_by_person'],
-    ['its lease ends', () => releaseAgentTabOwnership(TAB), 'its lease ended'],
-  ])('leaves the tab in place when %s during the wait', async (_name, take, reason) => {
-    vi.useFakeTimers();
-    answersAfter(5_000);
-
-    const pending = screenshotTool.execute({ name: 's', tabId: TAB, fullPage: true });
-    await vi.advanceTimersByTimeAsync(1_000);
-    void take();
-    await vi.advanceTimersByTimeAsync(20_000);
-
-    expect(textOf(await pending)).toContain(reason);
-    expect(chromeAny.windows.create).not.toHaveBeenCalled();
-  });
-
-  it.each(['discarded', 'frozen'])(
-    'moves a %s tab without waiting: the move wakes it',
-    async (state) => {
-      chromeAny.windows.create.mockResolvedValue({ id: 950 });
-      const get = chromeAny.tabs.get;
-      chromeAny.tabs.get = vi.fn(async (id: number) => ({ ...(await get(id)), [state]: true }));
-      chromeAny.scripting.executeScript = vi.fn(async ({ func }: any) => {
-        if (func) return never(); // The ping. The helper is injected with `files`.
-        throw new Error('stop after the move');
-      });
-
-      await screenshotTool.execute({ name: 's', tabId: TAB, fullPage: true });
-
-      expect(chromeAny.windows.create).toHaveBeenCalledWith({ tabId: TAB, focused: false });
-    },
-  );
-
   it.each([
     ['full-page', { fullPage: true }, 'SCREENSHOT_GET_PAGE_DETAILS'],
     ['selector', { selector: '#save' }, 'SCREENSHOT_GET_PAGE_DETAILS'],
@@ -475,6 +392,7 @@ describe('chrome_screenshot of an agents-window tab and an open dialog', () => {
     'ends a %s capture %o when a dialog opens at %s, and resets the page',
     async (_n, extra, at) => {
       chromeAny.windows.create.mockResolvedValue({ id: 950 });
+      cdp = (method) => (method === 'Page.captureScreenshot' ? { data: 'UE5H' } : {});
       const asked: string[] = [];
       chromeAny.tabs.sendMessage = vi.fn(async (_tabId: number, message: any) => {
         asked.push(message.action);
@@ -485,24 +403,13 @@ describe('chrome_screenshot of an agents-window tab and an open dialog', () => {
 
       const result = await screenshotTool.execute({ name: 's', tabId: TAB, ...extra } as any);
 
-      expect(textOf(result)).toMatch(/JS confirm dialog is open.*window of its own now \(950\)/);
+      expect(textOf(result)).toMatch(/JS confirm dialog is open/);
+      expect(chromeAny.windows.create).not.toHaveBeenCalled();
       // Sent, so the page undoes the preparation once the dialog is answered.
       expect(asked.at(-1)).toBe(TOOL_MESSAGE_TYPES.SCREENSHOT_RESET_PAGE_AFTER_CAPTURE);
       expect(asked).not.toContain(TOOL_MESSAGE_TYPES.SCREENSHOT_SCROLL_PAGE);
     },
   );
-
-  it('still moves the tab when the capture fails on a page that answers', async () => {
-    cdp = (method) => {
-      if (method === 'Page.getLayoutMetrics') throw new Error('capture failed');
-      return {};
-    };
-    chromeAny.windows.create.mockResolvedValue({ id: 950 });
-
-    await screenshotTool.execute({ name: 's', tabId: TAB });
-
-    expect(chromeAny.windows.create).toHaveBeenCalledWith({ tabId: TAB, focused: false });
-  });
 });
 
 describe('other tools that need the page to answer', () => {
