@@ -401,6 +401,34 @@ describe('chrome_screenshot of a hidden tab', () => {
     expect(chromeAny.debugger.attach).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['viewport', {}],
+    ['full page', { fullPage: true }],
+  ])('does not attach again for a %s capture that starts as Cancel comes', async (_name, extra) => {
+    releaseAgentTabOwnership(TAB);
+    let attached = true;
+    chromeAny.debugger.attach = vi.fn(async () => {
+      attached = true;
+    });
+    const send = chromeAny.debugger.sendCommand;
+    chromeAny.debugger.sendCommand = vi.fn(async (target: any, method: string) => {
+      if (method === 'Page.enable') {
+        attached = false;
+        chromeAny.debugger.attach.mockClear();
+        return pressCancel();
+      }
+      if (attached) return send(target, method);
+      // The answer of Chrome comes after the report of the Cancel.
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      throw new Error('Debugger is not attached to the tab.');
+    });
+
+    const result = await capture(extra);
+
+    expect(textOf(result)).toMatch(/pressed Cancel/);
+    expect(taken).toBe(0);
+    expect(chromeAny.debugger.attach).not.toHaveBeenCalled();
+  });
   it('stops when the person presses Cancel between two tries', async () => {
     shots = [
       () => {

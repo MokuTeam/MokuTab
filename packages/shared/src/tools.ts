@@ -464,7 +464,7 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
         background: {
           type: 'boolean',
           description:
-            'Take a plain viewport capture of the visible tab through CDP too, as a hidden tab always is. No capture activates a tab or a window. Default: false',
+            'Take a plain viewport capture of the visible tab through CDP too, as a hidden tab always is. Default: false',
         },
         width: { type: 'number', description: 'Width in pixels (default: 800)' },
         height: { type: 'number', description: 'Height in pixels (default: 600)' },

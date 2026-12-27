@@ -286,6 +286,31 @@ describe('ViewerCaptureManager', () => {
     expect(tabsMoveMock).not.toHaveBeenCalled();
   });
 
+  test('forwards no frame that a screenshot asked for while the viewer starts', async () => {
+    const frame = (size: number) => ({
+      sessionId: 1,
+      data: makeMinimalJpeg(size, size),
+      metadata: { deviceWidth: 1280, deviceHeight: 800, pageScaleFactor: 1, offsetTop: 0 },
+    });
+    await cdpSessionManager.attach(42, 'screenshot');
+    await cdpSessionManager.startScreencast(42, 'screenshot');
+    const answer = sendCommandMock.getMockImplementation()!;
+    sendCommandMock.mockImplementation(async (target: any, method: string) => {
+      if (method === 'Runtime.evaluate') {
+        emitDebuggerEvent(42, 'Page.screencastFrame', frame(16));
+      }
+      return answer(target, method);
+    });
+
+    await manager.start({ tabId: 42, maxWidth: 1280, maxHeight: 800, quality: 60 });
+    expect(frames).toEqual([]);
+
+    emitDebuggerEvent(42, 'Page.screencastFrame', frame(800));
+    expect(frames).toMatchObject([{ width: 800, height: 800 }]);
+    await cdpSessionManager.stopScreencast(42, 'screenshot');
+    await cdpSessionManager.detach(42, 'screenshot');
+  });
+
   test('starts in screenshot mode when initially hidden and enforces 10 fps screencast ack cap', async () => {
     visibilityState = 'hidden';
     await manager.start({ tabId: 55, maxWidth: 1280, maxHeight: 800, quality: 70 });

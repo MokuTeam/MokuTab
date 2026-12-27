@@ -28,7 +28,7 @@ const LONG_METHODS = new Set([
   'Accessibility.getFullAXTree',
 ]);
 
-/** How long a capture waits for another one of the same tab, which may never end. */
+/** How long the other captures of a tab wait for one, from its start. It may never end. */
 const CAPTURE_TURN_MS = 2_000;
 
 /** The cheapest screencast there is, for an owner that only needs the page to draw. */
@@ -37,6 +37,8 @@ const ANY_FRAMES = { format: 'jpeg', quality: 1, maxWidth: 16, maxHeight: 16, ev
 export interface SendCommandOptions {
   /** Reject when Chrome has not answered within this many ms. */
   timeoutMs?: number;
+  /** False: fail when the session has ended, instead of attaching the debugger again. */
+  attach?: boolean;
 }
 
 function commandTimeout(method: string, params: any, options?: SendCommandOptions): number {
@@ -54,8 +56,8 @@ class CDPSessionManager {
    * fails, and one stop ends it for everybody.
    */
   private screencasts = new Map<number, Set<OwnerTag>>();
-  /** The last capture of each tab, settled or not. */
-  private captures = new Map<number, Promise<void>>();
+  /** The capture that Chrome works on, per tab, and until when others wait for it. */
+  private captures = new Map<number, { done: Promise<void>; waitUntil: number }>();
 
   constructor() {
     // The browser ends a session on its own when the user clicks Cancel on the
@@ -191,13 +193,15 @@ class CDPSessionManager {
     options?: SendCommandOptions,
   ): Promise<T> {
     const timeoutMs = commandTimeout(method, params, options);
-    const send = () => {
-      const run = () => this.sendWithTimeout<T>(tabId, method, params, timeoutMs);
-      return method === 'Page.captureScreenshot' ? this.inTurn(tabId, run) : run();
-    };
+    const run = (ms: number) => this.sendWithTimeout<T>(tabId, method, params, ms);
+    const send = () =>
+      method === 'Page.captureScreenshot' ? this.inTurn(tabId, timeoutMs, run) : run(timeoutMs);
     const state = this.getState(tabId);
     if (state && state.attachedByUs) {
       return send();
+    }
+    if (options?.attach === false) {
+      throw new Error(`CDP ${method}: the debugger is not attached to tab ${tabId} any more.`);
     }
     // Fallback: temporary session
     return await this.withSession<T>(tabId, `send:${method}`, send);
@@ -208,25 +212,39 @@ class CDPSessionManager {
    * zoom) changes how the page is shown while it runs. A second one at that
    * moment takes the change for the normal state and puts it back at its end:
    * the page stays shrunk and shifted, also for the person who opens the tab,
-   * until the debugger is gone.
+   * until the debugger is gone. The wait is part of `timeoutMs`; `capture` gets
+   * what is left of it.
    */
-  private async inTurn<T>(tabId: number, capture: () => Promise<T>): Promise<T> {
-    const previous = this.captures.get(tabId);
+  private async inTurn<T>(
+    tabId: number,
+    timeoutMs: number,
+    capture: (timeLeftMs: number) => Promise<T>,
+  ): Promise<T> {
+    const deadline = Date.now() + timeoutMs;
+    for (let other = this.captures.get(tabId); other; other = this.captures.get(tabId)) {
+      const waitMs = Math.min(other.waitUntil, deadline) - Date.now();
+      if (waitMs <= 0) break;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const enough = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, waitMs);
+      });
+      await Promise.race([other.done, enough]);
+      clearTimeout(timer);
+    }
+    const timeLeftMs = deadline - Date.now();
+    if (timeLeftMs <= 0) {
+      throw new Error(
+        `CDP Page.captureScreenshot on tab ${tabId} waited ${timeoutMs} ms for another capture of the tab.`,
+      );
+    }
     let finish: () => void = () => undefined;
-    const turn = new Promise<void>((resolve) => {
+    const done = new Promise<void>((resolve) => {
       finish = resolve;
     });
+    const turn = { done, waitUntil: Date.now() + CAPTURE_TURN_MS };
     this.captures.set(tabId, turn);
     try {
-      if (previous) {
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const enough = new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, CAPTURE_TURN_MS);
-        });
-        await Promise.race([previous, enough]);
-        clearTimeout(timer);
-      }
-      return await capture();
+      return await capture(timeLeftMs);
     } finally {
       finish();
       if (this.captures.get(tabId) === turn) this.captures.delete(tabId);
@@ -255,6 +273,11 @@ class CDPSessionManager {
       users.delete(owner);
       throw error;
     }
+  }
+
+  /** Whether the frames of the tab's screencast are meant for this owner too. */
+  usesScreencast(tabId: number, owner: OwnerTag): boolean {
+    return this.screencasts.get(tabId)?.has(owner) ?? false;
   }
 
   /** End one owner's use of the screencast. It stops with its last user. */

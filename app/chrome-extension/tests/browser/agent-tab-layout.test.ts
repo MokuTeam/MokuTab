@@ -140,6 +140,32 @@ describe('an agent tab without a size', () => {
     expect(front).toBe(PLACEHOLDER);
   });
 
+  it.each([
+    ['show the window', 'normal'],
+    ['minimize it', 'minimized'],
+  ])('does not hold the next one when Chrome never answers to %s', async (_name, stuck) => {
+    const a = await openAgentTab({ url: 'https://a.example/' });
+    const b = await openAgentTab({ url: 'https://b.example/' });
+    const update = chromeAny.windows.update;
+    let stuckOnce = false;
+    chromeAny.windows.update = vi.fn((id: number, change: any) => {
+      if (stuckOnce || change.state !== stuck) return update(id, change);
+      stuckOnce = true;
+      return new Promise(() => undefined);
+    });
+    vi.useFakeTimers();
+    try {
+      const both = Promise.all([layOutAgentTab(a.tabId), layOutAgentTab(b.tabId)]);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await both;
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(widths.get(b.tabId)).toBe(988);
+    expect(chromeAny.windows.update).toHaveBeenCalledWith(WINDOW, { state: 'minimized' });
+  });
+
   it('is left alone when it has a size', async () => {
     widths.set(PLACEHOLDER, 988);
     const { tabId } = await openAgentTab({ url: 'https://example.com/' });

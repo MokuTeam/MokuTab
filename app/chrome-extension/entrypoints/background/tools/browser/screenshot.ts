@@ -257,7 +257,8 @@ const SCREENCAST_STOP_TIMEOUT_MS = 1_000;
 
 /**
  * What CDP sees of a tab, shown in its window or not. `timeoutMs` covers all
- * commands together.
+ * commands together. A session that ends meanwhile ends the capture: when the
+ * person pressed Cancel, a command must not attach the debugger again.
  */
 async function captureOverCdp(
   tabId: number,
@@ -266,7 +267,7 @@ async function captureOverCdp(
 ): Promise<ViewportShot> {
   const { cdpSessionManager } = await import('@/utils/cdp-session-manager');
   const deadline = Date.now() + timeoutMs;
-  const timeLeft = () => ({ timeoutMs: Math.max(1, deadline - Date.now()) });
+  const timeLeft = () => ({ timeoutMs: Math.max(1, deadline - Date.now()), attach: false });
   return cdpSessionManager.withSession(tabId, 'screenshot', async () => {
     // A hidden page that does not change draws no frame, and a capture of it can
     // wait for one until its time is up (seen on Linux). A screencast makes the
@@ -600,7 +601,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
 
     try {
       if (!targetVisible) {
-        if (tab.width === 0) await layOutAgentTab(tab.id!);
+        if (tab.width === 0) await within(deadline, () => layOutAgentTab(tab.id!));
         putBackToSleep = await wakeHiddenTab(tab);
       }
       cancelWatch.check();

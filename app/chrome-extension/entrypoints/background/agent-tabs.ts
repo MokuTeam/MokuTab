@@ -435,7 +435,11 @@ async function showAgentTabOnce(tabId: number): Promise<void> {
   const minimized = win.state === 'minimized';
   await chrome.tabs.update(tabId, { active: true });
   try {
-    if (minimized) await chrome.windows.update(windowId, { state: 'normal', focused: false });
+    if (minimized) {
+      // Whatever becomes of this call, the window is minimized again.
+      const shown = chrome.windows.update(windowId, { state: 'normal', focused: false });
+      await settleWithin<unknown>(shown, AGENTS_WINDOW_CALL_TIMEOUT_MS, undefined);
+    }
   } finally {
     if (minimized) await chrome.windows.update(windowId, { state: 'minimized' });
     if (front !== undefined && front !== tabId) await chrome.tabs.update(front, { active: true });
@@ -450,12 +454,14 @@ let layingOut: Promise<void> = Promise.resolve();
  * that was created minimized: its tabs are 0 pixels wide, and a capture of them
  * gets no answer. Once such a tab was in front in a window on the screen, it can
  * be captured for good, and tabs that open in that window later can be too. So
- * the agents window shows for an instant, without the focus. Nothing happens to
- * a tab that has a size or is outside the agents window. Never throws.
+ * the agents window shows for an instant. The app in front stays in front; inside
+ * Chrome the focus goes to the agents window and back. Nothing happens to a tab
+ * that has a size or is outside the agents window. Never throws, and a call that
+ * Chrome never answers does not hold the next one forever.
  */
 export function layOutAgentTab(tabId: number): Promise<void> {
   layingOut = layingOut
-    .then(() => showAgentTabOnce(tabId))
+    .then(() => settleWithin(showAgentTabOnce(tabId), 2 * AGENTS_WINDOW_CALL_TIMEOUT_MS, undefined))
     .catch((error) => console.warn('Could not lay out the agent tab:', error));
   return layingOut;
 }

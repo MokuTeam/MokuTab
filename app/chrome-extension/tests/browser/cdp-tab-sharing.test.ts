@@ -128,6 +128,33 @@ describe('captures of a tab', () => {
 
     await vi.advanceTimersByTimeAsync(200);
     expect(running.map(({ clip }) => clip)).toEqual([true, false]);
+
+    // One wait is enough: the next capture waits for its turn only.
+    running[1].end();
+    void screenshot();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(running.map(({ clip }) => clip)).toEqual([true, false]);
+    for (const entry of [...running]) entry.end();
+  });
+
+  it('count the wait as part of their own time', async () => {
+    vi.useFakeTimers();
+    void viewer().catch(() => undefined);
+    const short = cdpSessionManager.sendCommand(
+      TAB,
+      'Page.captureScreenshot',
+      {},
+      { timeoutMs: 1_000 },
+    );
+    const outcome = expect(short).rejects.toThrow(/waited 1000 ms for another capture/);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await outcome;
+    // It never reached Chrome, and the next one still waits for the first.
+    void screenshot();
+    await vi.advanceTimersByTimeAsync(900);
+    expect(running.map(({ clip }) => clip)).toEqual([true]);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(running.map(({ clip }) => clip)).toEqual([true, false]);
     for (const entry of [...running]) entry.end();
   });
 
