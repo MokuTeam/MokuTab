@@ -4,6 +4,15 @@ All notable changes to MokuTab, called WorkatoMCP before 2.0. Versions refer to 
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions. Dates are the commit dates of the corresponding release.
 
+## Unreleased
+
+### Fixed
+
+- **A JS dialog that a job opens between two polls waits for its answer.** After a long poll Chrome could close a `confirm` by itself, and the job went on with `false`. The next poll now names the dialog, and `chrome_handle_dialog` answers it.
+- **The debugging bar leaves a tab that went back to the person.** When its JS dialog was open at that moment, the bar stayed for up to a minute after the answer. It now leaves after a second.
+- **Cancel on the debugging bar holds when it comes as a screenshot starts.** The capture attached the debugger again for a moment.
+- **A screenshot is not lost when `out_file` cannot be written.** With a read-only folder the call failed after the capture and the image was gone. It still fails, and the error names a temp file that has the image.
+
 ## bridge 2.16.0 · shared 2.16.0 (2026-12-27)
 
 ### Added
@@ -21,7 +30,6 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) co
 - **`fullPage` of a scrolled page starts at the top.** The first part was taken where the page stood and put at the top of the picture, so the beginning was missing and another piece appeared twice.
 - **Screenshots of a leased tab work on Windows without the long wait.** Chrome on Windows gives a window that was created minimized no size, so the first plain capture of a leased tab hung for 116 s and then opened a visible window. The minimized agents window now shows for an instant before the first capture of such a tab, and the tab stays in it. The app in front stays in front; inside Chrome the focus goes to the agents window and back.
 - **A capture of a hidden page that does not change no longer hangs.** On Linux Chrome often left such a capture without an answer, for up to 116 s. The page now draws during the capture and stays hidden.
-- **A screenshot is not lost when `out_file` cannot be written.** With a read-only folder the call failed after the capture and the image was gone. It still fails, and the error names a temp file that has the image.
 - **A screenshot of a visible tab never shows another tab.** When the person switched tabs during the capture, the picture showed the tab that came up. The call now fails and says so.
 - **A tab stays as it is when a viewer and a screenshot capture it at the same time.** The page could stay shrunk and shifted, on later screenshots and for the person who opened the tab, until Chrome's debugger left the tab. Captures of one tab now take turns.
 - **The viewer follows a new frame size.** Chrome refuses a second screencast on a tab, so a new size or quality for a running viewer had no effect.
