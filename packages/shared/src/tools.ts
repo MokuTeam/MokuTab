@@ -445,8 +445,8 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
       '[Prefer read_page over taking a screenshot and Prefer chrome_computer] Take a screenshot of the current page or a specific element. For new usage, use chrome_computer with action="screenshot". Use this tool if you need advanced options. ' +
       'storeBase64:true returns the capture as an MCP image block; the accompanying text block holds metadata only (tabId, url, name, width, height, mimeType, bytes, fileSaved, fullPath), never the base64 payload. ' +
       'storeBase64 and savePng are independent flags: setting both returns the image and writes a PNG to the Downloads folder. ' +
-      'Prefer storeBase64 or out_file: a PNG in Downloads makes Chrome show a download notice to the person, and is written by default only when neither is set. ' +
-      'out_file writes the image bytes to an absolute path of your choosing and returns a saved_to summary; add no_inline:true to keep the image out of the response. ' +
+      'Prefer storeBase64 or out_file: a PNG in Downloads makes Chrome show a download notice to the person, and is written by default only without them. ' +
+      'out_file writes the image bytes to an absolute path of your choosing and returns a saved_to summary; add no_inline:true to keep the image out of the response. When the file cannot be written, the error names a temp file that has the image. ' +
       'A hidden tab (a leased tab in the minimized agents window) is captured where it is, with fullPage and selector too: it is never moved, and not shown (on Windows its window shows for an instant before the first capture). A busy page is waited for up to 60 s, and a whole capture ends after 100 s. The call fails at once while a JS dialog is open, and with fullPage or selector when the page is replaced during the capture. A tab of the person that Chrome put to sleep (discarded) is not loaded again: the call fails and says so.',
     inputSchema: {
       type: 'object',
@@ -481,7 +481,7 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
         savePng: {
           type: 'boolean',
           description:
-            'Save the capture as a PNG in the Chrome Downloads folder, which shows the person a download notice. Default: true when neither storeBase64 nor out_file is set, else false. Independent of storeBase64: set true to get both.',
+            'Save the capture as a PNG in the Chrome Downloads folder, which shows the person a download notice. Default: true, unless storeBase64 is true or out_file is set. Independent of storeBase64: set true to get both.',
         },
         out_file: {
           type: 'string',

@@ -116,6 +116,35 @@ describe('register-tools image and auto-file wiring', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
+  test('keeps the capture in the temp folder when out_file cannot be written', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'router-autofile-'));
+    const outFile = path.join(tmpDir, 'shot.jpg');
+    // A folder where the write goes first: it fails for every user, root too.
+    fs.mkdirSync(`${outFile}.tmp`);
+    stubResponse({
+      content: [
+        { type: 'image', data: PIXEL, mimeType: 'image/jpeg' },
+        { type: 'text', text: JSON.stringify({ name: 'shot' }) },
+      ],
+      isError: false,
+    });
+    const router = await pinnedRouter();
+
+    const result: any = await router.handleToolCall('chrome_screenshot', { out_file: outFile });
+
+    // Text only: the API refuses an error result with an image in it.
+    expect(result.isError).toBe(true);
+    expect(result.content.map((block: any) => block.type)).toEqual(['text']);
+    const saved = /out_file was not written \(.*\)\. The image was saved to (.*\.jpg) instead/.exec(
+      result.content[0].text,
+    )?.[1];
+    expect(fs.readFileSync(saved!)).toEqual(Buffer.from(PIXEL, 'base64'));
+    expect(fs.existsSync(outFile)).toBe(false);
+
+    fs.rmSync(saved!);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
   test('spills an oversized read result and returns a summary', async () => {
     // Comfortably past the 60,000 character default threshold.
     const payload = { jobs: new Array(500).fill({ id: 1, title: 'x'.repeat(200) }) };

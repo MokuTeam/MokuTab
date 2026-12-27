@@ -462,7 +462,8 @@ function summaryBlock(payload: Record<string, unknown>): TextBlock {
  *
  * A failed write in auto mode also returns the original result: the caller
  * asked for data, not for a file, so losing the data to a disk error would be
- * the worse outcome. An explicit out_file failure is raised.
+ * the worse outcome. An explicit out_file failure is raised; a capture is kept
+ * in the temp folder then, because the page may look different by now.
  */
 export function applyAutoFile(
   name: string,
@@ -499,8 +500,24 @@ export function applyAutoFile(
       ? { ...written, content: [...written.content, contextBlock as any] }
       : written;
   } catch (err) {
-    if (explicit) throw err;
-    return result;
+    if (!explicit) return result;
+    throw image ? keepImageOfFailedWrite(plan, image, err) : err;
+  }
+}
+
+/**
+ * The error of a failed out_file names the file that has the image instead. The
+ * image does not go into the reply: Anthropic's API refuses an error result that
+ * holds an image, and the client then sends the same block on every later turn.
+ */
+function keepImageOfFailedWrite(plan: AutoFilePlan, image: ImageBlock, err: unknown): Error {
+  const failed = `${OUT_FILE_ARG} was not written (${err instanceof Error ? err.message : String(err)}).`;
+  try {
+    const target = autoFilePath(plan, extensionForMime(image.mimeType || 'image/png'));
+    writeAtomic(target, Buffer.from(image.data, 'base64'));
+    return new Error(`${failed} The image was saved to ${target} instead.`);
+  } catch {
+    return new Error(`${failed} The temp folder did not take the image either, so it is lost.`);
   }
 }
 
