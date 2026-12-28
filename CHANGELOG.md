@@ -4,14 +4,13 @@ All notable changes to MokuTab, called WorkatoMCP before 2.0. Versions refer to 
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions. Dates are the commit dates of the corresponding release.
 
-## Unreleased
+## bridge 2.16.1 · shared 2.16.1 (2026-12-28)
 
 ### Fixed
 
 - **Share a tab with other debugger clients.** MokuTab now tries to attach even when another CDP client is connected and recovers a stale session after a worker restart.
 - **Report typing failures.** `chrome_computer` reports debugger errors for type and key. Unhandled printable `chrome_keyboard` events on an unchanged editable field and typing with no sign of insertion return `text_not_inserted`.
 - **Check before repeating text.** `chrome_computer` type returns `verified: true` when the field changed. If an editor handled input without a visible change or the field could not be checked quickly, it returns `verified: false`. Check the editor before retrying.
-
 - **A JS dialog that a job opens between two polls waits for its answer.** After a long poll Chrome could close a `confirm` by itself, and the job went on with `false`. The next poll now names the dialog, and `chrome_handle_dialog` answers it.
 - **The debugging bar leaves a tab that went back to the person.** When its JS dialog was open at that moment, the bar stayed for up to a minute after the answer. It now leaves after a second.
 - **Cancel on the debugging bar holds when it comes as a screenshot starts.** The capture attached the debugger again for a moment.
