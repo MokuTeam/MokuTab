@@ -4,6 +4,13 @@ All notable changes to MokuTab, called WorkatoMCP before 2.0. Versions refer to 
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions. Dates are the commit dates of the corresponding release.
 
+## Unreleased
+
+### Fixed
+
+- **A click moves the focus.** `chrome_computer` clicks and `chrome_click_element` left the focus where it was, so `type` after a click, or `type` with a `ref`, wrote into the previous field and reported success. The clicked field now gets the focus, as with a real click.
+- **`type` no longer writes into a field that lost the focus.** With the focus on the page or on a button it returns `text_not_inserted` and inserts nothing. `type` and `key` with a `ref` that cannot be clicked return that error and send nothing. An editor on `EditContext` no longer gets `text_not_inserted` for text that arrived.
+
 ## bridge 2.16.1 · shared 2.16.1 (2026-12-28)
 
 ### Fixed

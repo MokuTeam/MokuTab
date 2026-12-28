@@ -262,13 +262,30 @@ if (window.__CLICK_HELPER_INITIALIZED__) {
     };
   }
 
+  // A dispatched mousedown does not move the focus as a real one does. focus()
+  // does nothing on an element that cannot take it, so go up until one does.
+  function moveFocus(element) {
+    let el = element;
+    while (el) {
+      if (typeof el.focus === 'function') el.focus({ preventScroll: true });
+      const root = el.getRootNode();
+      if (root.activeElement === el) return;
+      el = el.parentElement || root.host;
+    }
+    const active = document.activeElement;
+    if (active && active !== document.body) active.blur();
+  }
+
+  function mouseDown(element, base) {
+    if (element.dispatchEvent(new MouseEvent('mousedown', base))) moveFocus(element);
+  }
+
   function dispatchClickSequence(element, x, y, options = {}, isDouble = false) {
     const base = normalizeMouseOpts(x, y, options);
-    const down = new MouseEvent('mousedown', base);
     const up = new MouseEvent('mouseup', base);
     const click = new MouseEvent('click', base);
     try {
-      element.dispatchEvent(down);
+      mouseDown(element, base);
     } catch {}
     try {
       element.dispatchEvent(up);
@@ -287,7 +304,7 @@ if (window.__CLICK_HELPER_INITIALIZED__) {
       // second sequence + dblclick
       setTimeout(() => {
         try {
-          element.dispatchEvent(new MouseEvent('mousedown', base));
+          mouseDown(element, base);
         } catch {}
         try {
           element.dispatchEvent(new MouseEvent('mouseup', base));

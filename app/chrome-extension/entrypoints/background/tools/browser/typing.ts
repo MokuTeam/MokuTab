@@ -6,21 +6,43 @@ function checkFieldInPage(key: string, finish: boolean): boolean | null {
     const check = scope[key];
     return check?.() ?? null;
   }
+  // Closed shadow roots are visible to extensions only.
+  const shadow = (host: Element) => {
+    try {
+      return chrome.dom.openOrClosedShadowRoot(host as HTMLElement) as ShadowRoot | null;
+    } catch {
+      return host.shadowRoot;
+    }
+  };
   let field = document.activeElement;
   while (field) {
-    if (field.shadowRoot?.activeElement) field = field.shadowRoot.activeElement;
+    const inner = shadow(field)?.activeElement;
+    if (inner) field = inner;
     else if (field.tagName === 'IFRAME' || field.tagName === 'FRAME') {
       field = (field as HTMLIFrameElement).contentDocument?.activeElement ?? null;
     } else break;
   }
   if (!field) return null;
   const element = field as HTMLElement;
+  const editContext = !!(element as HTMLElement & { editContext?: unknown }).editContext;
+  // The caret can stay in a field that lost the focus, and the text would go there.
+  const takesText =
+    element.tagName === 'INPUT'
+      ? !/^(button|checkbox|color|file|image|radio|range|reset|submit)$/.test(
+          (element as HTMLInputElement).type,
+        )
+      : /^(TEXTAREA|EMBED|OBJECT)$/.test(element.tagName) ||
+        element.isContentEditable ||
+        element.ownerDocument.designMode === 'on' ||
+        editContext;
+  if (!takesText) return false;
   const read = () => {
     if (element.tagName === 'INPUT' || element.tagName === 'TEXTAREA')
       return (element as HTMLInputElement).value;
     return element.isContentEditable ? element.textContent : null;
   };
-  const before = read();
+  // An EditContext gets the text without an input event and draws it elsewhere.
+  const before = editContext ? null : read();
   const view = element.ownerDocument.defaultView;
   if (!view) return null;
 
@@ -49,7 +71,8 @@ function checkFieldInPage(key: string, finish: boolean): boolean | null {
     if (!element.isConnected) return null;
     const after = read();
     if (before !== null && after !== null && before !== after) return true;
-    if (receivedInput || pending.some((event) => event.defaultPrevented)) return null;
+    if (before === null || receivedInput || pending.some((event) => event.defaultPrevented))
+      return null;
     return false;
   };
   return true;
@@ -81,6 +104,7 @@ export async function verifyInsertion(tabId: number, insert: () => Promise<void>
     }
   };
   const started = await probe(false);
+  if (started === false) return false;
   let changed: boolean | null = null;
   try {
     await insert();
