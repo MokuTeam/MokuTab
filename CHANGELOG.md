@@ -10,6 +10,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) co
 
 - **A click moves the focus.** `chrome_computer` clicks and `chrome_click_element` left the focus where it was, so `type` after a click, or `type` with a `ref`, wrote into the previous field and reported success. The clicked field now gets the focus, as with a real click. For a field in an iframe pass `frameId` with a selector: a click by coordinates reaches only the frame.
 - **`type` no longer writes into a field that lost the focus.** With the focus on the page or on a button it returns `text_not_inserted` and inserts nothing. `type` and `key` with a `ref` that cannot be clicked return that error and send nothing. An editor on `EditContext` no longer gets `text_not_inserted` for text that arrived.
+- **Keys act on the field.** `chrome_computer` key actions now send virtual key codes and Enter text so Backspace, Enter and ArrowLeft followed by Delete edit focused fields. Both key tools support Ctrl+A selection on macOS (#83).
 
 ## bridge 2.16.1 · shared 2.16.1 (2026-12-28)
 

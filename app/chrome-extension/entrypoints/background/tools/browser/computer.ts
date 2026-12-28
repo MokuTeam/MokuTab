@@ -1,3 +1,4 @@
+import { keyEvents, resolveKey } from './key-events';
 import { createErrorResponse, ToolResult } from '@/common/tool-handler';
 import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES } from '@mokuhub/mokutab-shared';
@@ -163,58 +164,7 @@ class CDPHelper {
     return mask;
   }
 
-  // Enhanced key mapping for common non-character keys
-  private static KEY_ALIASES: Record<string, { key: string; code?: string; text?: string }> = {
-    enter: { key: 'Enter', code: 'Enter' },
-    return: { key: 'Enter', code: 'Enter' },
-    backspace: { key: 'Backspace', code: 'Backspace' },
-    delete: { key: 'Delete', code: 'Delete' },
-    tab: { key: 'Tab', code: 'Tab' },
-    escape: { key: 'Escape', code: 'Escape' },
-    esc: { key: 'Escape', code: 'Escape' },
-    space: { key: ' ', code: 'Space', text: ' ' },
-    pageup: { key: 'PageUp', code: 'PageUp' },
-    pagedown: { key: 'PageDown', code: 'PageDown' },
-    home: { key: 'Home', code: 'Home' },
-    end: { key: 'End', code: 'End' },
-    arrowup: { key: 'ArrowUp', code: 'ArrowUp' },
-    arrowdown: { key: 'ArrowDown', code: 'ArrowDown' },
-    arrowleft: { key: 'ArrowLeft', code: 'ArrowLeft' },
-    arrowright: { key: 'ArrowRight', code: 'ArrowRight' },
-  };
-
-  private static resolveKeyDef(token: string): { key: string; code?: string; text?: string } {
-    const t = (token || '').toLowerCase();
-    if (this.KEY_ALIASES[t]) return this.KEY_ALIASES[t];
-    if (/^f([1-9]|1[0-2])$/.test(t)) {
-      return { key: t.toUpperCase(), code: t.toUpperCase() };
-    }
-    if (t.length === 1) {
-      const upper = t.toUpperCase();
-      return { key: upper, code: `Key${upper}`, text: t };
-    }
-    return { key: token };
-  }
-
-  static async dispatchSimpleKey(tabId: number, token: string) {
-    const def = this.resolveKeyDef(token);
-    if (def.text && def.text.length === 1) {
-      await this.insertText(tabId, def.text);
-      return;
-    }
-    await this.send(tabId, 'Input.dispatchKeyEvent', {
-      type: 'rawKeyDown',
-      key: def.key,
-      code: def.code,
-    });
-    await this.send(tabId, 'Input.dispatchKeyEvent', {
-      type: 'keyUp',
-      key: def.key,
-      code: def.code,
-    });
-  }
-
-  static async dispatchKeyChord(tabId: number, chord: string) {
+  static async dispatchKey(tabId: number, chord: string) {
     const parts = chord.split('+');
     const modifiers: string[] = [];
     let keyToken = '';
@@ -227,20 +177,15 @@ class CDPHelper {
       else keyToken = pRaw.trim();
     }
     const mask = this.modifierMask(modifiers);
-    const def = this.resolveKeyDef(keyToken);
-    await this.send(tabId, 'Input.dispatchKeyEvent', {
-      type: 'rawKeyDown',
-      key: def.key,
-      code: def.code,
-      text: def.text,
-      modifiers: mask,
-    });
-    await this.send(tabId, 'Input.dispatchKeyEvent', {
-      type: 'keyUp',
-      key: def.key,
-      code: def.code,
-      modifiers: mask,
-    });
+    const def = resolveKey(mask & 8 ? keyToken.toUpperCase() : keyToken.toLowerCase());
+    if (!def) throw new Error(`unknown key "${keyToken}" in "${chord}"`);
+    if (!mask && def.text && def.key !== 'Enter') {
+      await this.insertText(tabId, def.text);
+      return;
+    }
+    for (const event of keyEvents(def, mask)) {
+      await this.send(tabId, 'Input.dispatchKeyEvent', event);
+    }
   }
 }
 
@@ -1104,8 +1049,7 @@ class ComputerTool extends BaseBrowserToolExecutor {
           await cdpSessionManager.withSession(tabId, 'computer', async () => {
             for (let i = 0; i < repeat; i++) {
               for (const t of tokens) {
-                if (t.includes('+')) await CDPHelper.dispatchKeyChord(tabId, t);
-                else await CDPHelper.dispatchSimpleKey(tabId, t);
+                await CDPHelper.dispatchKey(tabId, t);
               }
             }
           });

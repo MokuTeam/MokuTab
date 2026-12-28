@@ -9,6 +9,7 @@
  * Runtime.callFunctionOn, so none of them is serialized by the bundler.
  */
 
+import { keyEvents, resolveKey } from '../key-events';
 import { ensureAttached, sendCommand } from './debugger-session';
 import { getAllAxNodes, getFrames, UNKNOWN_LOADER } from './capture';
 import { forgetUid, lookupUid, UidError } from './uid-store';
@@ -928,23 +929,6 @@ export async function fillUid(tabId: number, uid: number, rawValue: unknown): Pr
 // Keys
 // ---------------------------------------------------------------------------
 
-const NAMED_KEYS: Record<string, { key: string; code: string; vk: number; text?: string }> = {
-  enter: { key: 'Enter', code: 'Enter', vk: 13, text: '\r' },
-  tab: { key: 'Tab', code: 'Tab', vk: 9 },
-  escape: { key: 'Escape', code: 'Escape', vk: 27 },
-  esc: { key: 'Escape', code: 'Escape', vk: 27 },
-  backspace: { key: 'Backspace', code: 'Backspace', vk: 8 },
-  delete: { key: 'Delete', code: 'Delete', vk: 46 },
-  arrowleft: { key: 'ArrowLeft', code: 'ArrowLeft', vk: 37 },
-  arrowup: { key: 'ArrowUp', code: 'ArrowUp', vk: 38 },
-  arrowright: { key: 'ArrowRight', code: 'ArrowRight', vk: 39 },
-  arrowdown: { key: 'ArrowDown', code: 'ArrowDown', vk: 40 },
-  home: { key: 'Home', code: 'Home', vk: 36 },
-  end: { key: 'End', code: 'End', vk: 35 },
-  pageup: { key: 'PageUp', code: 'PageUp', vk: 33 },
-  pagedown: { key: 'PageDown', code: 'PageDown', vk: 34 },
-  space: { key: ' ', code: 'Space', vk: 32, text: ' ' },
-};
 const MODIFIER_BITS: Record<string, number> = {
   alt: 1,
   control: 2,
@@ -985,14 +969,8 @@ export async function pressKey(tabId: number, combo: unknown): Promise<string> {
     if (bit === undefined) throw new Error(`unknown modifier "${m}" in "${combo}"`);
     modifiers |= bit;
   }
-  let spec = NAMED_KEYS[main.toLowerCase()];
-  if (!spec) {
-    if (main.length !== 1) throw new Error(`unknown key "${main}" in "${combo}"`);
-    const upper = main.toUpperCase();
-    const code = /[a-z]/i.test(main) ? `Key${upper}` : /\d/.test(main) ? `Digit${main}` : '';
-    spec = { key: main, code, vk: upper.charCodeAt(0), text: main };
-  }
-  const printable = spec.text !== undefined && (modifiers & ~8) === 0;
+  const spec = main && resolveKey(main);
+  if (!spec) throw new Error(`unknown key "${main}" in "${combo}"`);
   if (await pageHidden(tabId)) {
     // Occluded page: CDP key input is dropped. DOM key events reach the page's
     // listeners, but the browser does not run default actions for them.
@@ -1006,23 +984,9 @@ export async function pressKey(tabId: number, combo: unknown): Promise<string> {
       'form submit on Enter may not happen)'
     );
   }
-  await sendCommand(tabId, 'Input.dispatchKeyEvent', {
-    type: printable ? 'keyDown' : 'rawKeyDown',
-    modifiers,
-    key: spec.key,
-    code: spec.code,
-    text: printable ? spec.text : undefined,
-    windowsVirtualKeyCode: spec.vk,
-    nativeVirtualKeyCode: spec.vk,
-  });
-  await sendCommand(tabId, 'Input.dispatchKeyEvent', {
-    type: 'keyUp',
-    modifiers,
-    key: spec.key,
-    code: spec.code,
-    windowsVirtualKeyCode: spec.vk,
-    nativeVirtualKeyCode: spec.vk,
-  });
+  for (const event of keyEvents(spec, modifiers)) {
+    await sendCommand(tabId, 'Input.dispatchKeyEvent', event);
+  }
   return `pressed ${combo}`;
 }
 
