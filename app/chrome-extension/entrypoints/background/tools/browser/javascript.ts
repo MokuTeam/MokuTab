@@ -795,7 +795,7 @@ function jobCdpError(error: unknown): ExecutionError {
       kind: 'debugger_conflict',
       message:
         `${message}. async_job and job_id need the CDP debugger (there is no scripting ` +
-        'fallback for jobs): close DevTools on this tab and try again.',
+        'fallback for jobs).',
     };
   }
   return { kind: 'cdp_error', message };
@@ -1199,7 +1199,7 @@ class JavaScriptTool extends BaseBrowserToolExecutor {
 
     // Debugger conflict - fallback to scripting API
     warnings.push(
-      'Debugger is busy (DevTools or another extension attached). Falling back to chrome.scripting.executeScript (runs in ISOLATED world, not page context).',
+      'Debugger unavailable. Falling back to chrome.scripting.executeScript (runs in ISOLATED world, not page context).',
     );
 
     const scriptingResult = await executeViaScripting(tabId, code, options);

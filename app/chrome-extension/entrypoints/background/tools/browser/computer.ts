@@ -4,7 +4,7 @@ import { TOOL_NAMES } from '@mokuhub/mokutab-shared';
 import { ERROR_MESSAGES, TIMEOUTS } from '@/common/constants';
 import { TOOL_MESSAGE_TYPES } from '@/common/message-types';
 import { clickTool, fillTool } from './interaction';
-import { keyboardTool } from './keyboard';
+import { verifyInsertion } from './typing';
 import {
   appendPageReport,
   assertNoOpenDialog,
@@ -987,10 +987,12 @@ class ComputerTool extends BaseBrowserToolExecutor {
               timeout: TIMEOUTS.DEFAULT_WAIT * 5,
             });
           }
-          await CDPHelper.attach(tab.id);
-          // Use CDP insertText to avoid complex KeyboardEvent emulation for long text
-          await CDPHelper.insertText(tab.id, params.text);
-          await CDPHelper.detach(tab.id);
+          const tabId = tab.id;
+          const text = params.text;
+          const changed = await cdpSessionManager.withSession(tabId, 'computer', () =>
+            verifyInsertion(tabId, () => CDPHelper.insertText(tabId, text)),
+          );
+          if (changed === false) return createErrorResponse('text_not_inserted');
           return {
             content: [
               {
@@ -999,22 +1001,14 @@ class ComputerTool extends BaseBrowserToolExecutor {
                   success: true,
                   action: 'type',
                   length: params.text.length,
+                  verified: changed === true,
                 }),
               },
             ],
             isError: false,
           };
         } catch (e) {
-          await CDPHelper.detach(tab.id);
-          // Fallback to DOM-based keyboard tool
-          const res = await keyboardTool.execute({
-            tabId: tab.id,
-            settle: false,
-            keys: params.text.split('').join(','),
-            delay: 0,
-            selector: undefined,
-          });
-          return res;
+          return createErrorResponse(e instanceof Error ? e.message : String(e));
         }
       }
       case 'fill': {
@@ -1101,14 +1095,15 @@ class ComputerTool extends BaseBrowserToolExecutor {
               timeout: TIMEOUTS.DEFAULT_WAIT * 5,
             });
           }
-          await CDPHelper.attach(tab.id);
-          for (let i = 0; i < repeat; i++) {
-            for (const t of tokens) {
-              if (t.includes('+')) await CDPHelper.dispatchKeyChord(tab.id, t);
-              else await CDPHelper.dispatchSimpleKey(tab.id, t);
+          const tabId = tab.id;
+          await cdpSessionManager.withSession(tabId, 'computer', async () => {
+            for (let i = 0; i < repeat; i++) {
+              for (const t of tokens) {
+                if (t.includes('+')) await CDPHelper.dispatchKeyChord(tabId, t);
+                else await CDPHelper.dispatchSimpleKey(tabId, t);
+              }
             }
-          }
-          await CDPHelper.detach(tab.id);
+          });
           return {
             content: [
               {
@@ -1119,17 +1114,7 @@ class ComputerTool extends BaseBrowserToolExecutor {
             isError: false,
           };
         } catch (e) {
-          await CDPHelper.detach(tab.id);
-          // Fallback to DOM keyboard simulation (comma-separated combinations)
-          const keysStr = tokens.join(',');
-          const repeatedKeys =
-            repeat === 1 ? keysStr : Array.from({ length: repeat }, () => keysStr).join(',');
-          const res = await keyboardTool.execute({
-            keys: repeatedKeys,
-            tabId: tab.id,
-            settle: false,
-          });
-          return res;
+          return createErrorResponse(e instanceof Error ? e.message : String(e));
         }
       }
       case 'wait': {

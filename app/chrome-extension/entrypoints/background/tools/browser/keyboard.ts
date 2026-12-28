@@ -29,8 +29,6 @@ class KeyboardTool extends BaseBrowserToolExecutor {
   async execute(args: KeyboardToolParams): Promise<ToolResult> {
     const { keys, selector, selectorType = 'css', delay = TIMEOUTS.KEYBOARD_DELAY } = args;
 
-    console.log(`Starting keyboard operation with options:`, args);
-
     if (!keys) {
       return createErrorResponse(
         ERROR_MESSAGES.INVALID_PARAMETERS + ': Keys parameter must be provided',

@@ -308,7 +308,7 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
         text: {
           type: 'string',
           description:
-            'Text to type (for action=type) or keys/chords separated by space (for action=key, e.g. "Backspace Enter" or "cmd+a")',
+            'Text to insert (action=type returns text_not_inserted for an unchanged field or verified:false if unreadable) or keys/chords separated by space (for action=key, e.g. "Backspace Enter" or "cmd+a")',
         },
         repeat: {
           type: 'number',
@@ -1565,7 +1565,7 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
   {
     name: CORE_TOOL_NAMES.BROWSER.KEYBOARD,
     description:
-      'Simulate keyboard input on a web page. Supports single keys (Enter, Tab, Escape), key combinations (Ctrl+C, Ctrl+V), and text input. Can target a specific element or send to the focused element.',
+      'Dispatch synthetic keyboard events for shortcuts and page handlers. Use chrome_computer action="type" to insert text. Printable keys on an unchanged editable field return text_not_inserted. Can target a specific element or the focused element.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1582,7 +1582,7 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
         keys: {
           type: 'string',
           description:
-            'Keys or key combinations to simulate. Examples: "Enter", "Tab", "Ctrl+C", "Shift+Tab", "Hello World".',
+            'Keys or key combinations to simulate. Examples: "Enter", "Tab", "Ctrl+C", "Shift+Tab". Separate successive keys with commas.',
         },
         selector: {
           type: 'string',

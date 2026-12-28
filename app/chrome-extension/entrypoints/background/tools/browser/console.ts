@@ -122,19 +122,6 @@ function applyResultFilters(
   };
 }
 
-function isDebuggerConflictError(error: unknown): boolean {
-  const msg = (error instanceof Error ? error.message : String(error)).toLowerCase();
-  return msg.includes('debugger is already attached') || msg.includes('another client');
-}
-
-function formatDebuggerConflictMessage(tabId: number, originalMessage: string): string {
-  return (
-    `Failed to attach Chrome Debugger to tab ${tabId}: another debugger client is already attached ` +
-    `(likely DevTools or another extension). Close DevTools for this tab or disable the conflicting extension, ` +
-    `then retry. Original error: ${originalMessage}`
-  );
-}
-
 /**
  * Tool for capturing console output from browser tabs
  */
@@ -210,15 +197,7 @@ class ConsoleTool extends BaseBrowserToolExecutor {
 
       // Buffer mode
       if (resolvedMode === 'buffer') {
-        try {
-          await consoleBuffer.ensureStarted(targetTabId);
-        } catch (error: unknown) {
-          const msg = error instanceof Error ? error.message : String(error);
-          if (isDebuggerConflictError(error)) {
-            return createErrorResponse(formatDebuggerConflictMessage(targetTabId, msg));
-          }
-          throw error;
-        }
+        await consoleBuffer.ensureStarted(targetTabId);
 
         // Handle pre-read clear request.
         let clearedBefore: { clearedMessages: number; clearedExceptions: number } | null = null;
@@ -301,9 +280,6 @@ class ConsoleTool extends BaseBrowserToolExecutor {
     } catch (error: unknown) {
       console.error('ConsoleTool: Critical error during execute:', error);
       const msg = error instanceof Error ? error.message : String(error);
-      if (typeof targetTabId === 'number' && isDebuggerConflictError(error)) {
-        return createErrorResponse(formatDebuggerConflictMessage(targetTabId, msg));
-      }
       return createErrorResponse(`Error in ConsoleTool: ${msg}`);
     }
   }

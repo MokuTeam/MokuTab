@@ -189,6 +189,12 @@ if (window.__KEYBOARD_HELPER_INITIALIZED__) {
         await new Promise((resolve) => setTimeout(resolve, 50)); // Small delay for focus
       }
 
+      const readField = () => {
+        if (element.tagName === 'TEXTAREA' || element.tagName === 'INPUT') return element.value;
+        return element.isContentEditable ? element.textContent : null;
+      };
+      const before = readField();
+      let printable = false;
       const keyCombinations = keysSequenceString
         .split(',')
         .map((k) => k.trim())
@@ -208,6 +214,10 @@ if (window.__KEYBOARD_HELPER_INITIALIZED__) {
           continue; // Skip to next combination in sequence
         }
 
+        const { key, modifiers } = parsedKeyInfo;
+        if (key.length === 1 && !modifiers.ctrlKey && !modifiers.metaKey && !modifiers.altKey) {
+          printable = true;
+        }
         const dispatchResult = dispatchKeyEvents(parsedKeyInfo, element);
         operationResults.push({
           keyCombination: comboString,
@@ -225,6 +235,10 @@ if (window.__KEYBOARD_HELPER_INITIALIZED__) {
         if (delay > 0 && i < keyCombinations.length - 1) {
           await new Promise((resolve) => setTimeout(resolve, delay));
         }
+      }
+
+      if (printable && before !== null && before === readField()) {
+        return { success: false, error: 'text_not_inserted' };
       }
 
       // Check if all individual operations were successful
