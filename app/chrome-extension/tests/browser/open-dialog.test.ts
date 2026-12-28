@@ -18,6 +18,7 @@ import {
   handAgentTabToPersonForNow,
   handleDebuggerEvent,
   isDialogWatched,
+  watchDuringCall,
 } from '@/entrypoints/background/tools/browser/dialog-tracker';
 import { javascriptTool } from '@/entrypoints/background/tools/browser/javascript';
 import { screenshotTool } from '@/entrypoints/background/tools/browser/screenshot';
@@ -39,6 +40,8 @@ const PERSON_TAB = 905;
 const DETACHED_TAB = 906;
 /** A person's tab that no other test leaves a hanging script in. */
 const ANSWERED_TAB = 907;
+/** An agent's tab that no other test leaves a hanging script in. */
+const JOB_TAB = 908;
 const never = () => new Promise<never>(() => undefined);
 
 type Cdp = (method: string, params?: any) => unknown;
@@ -95,7 +98,8 @@ beforeEach(async () => {
 
 afterEach(async () => {
   vi.useRealTimers();
-  for (const id of [TAB, OTHER_TAB, PERSON_TAB, DETACHED_TAB, ANSWERED_TAB]) clearDialog(id);
+  for (const id of [TAB, OTHER_TAB, PERSON_TAB, DETACHED_TAB, ANSWERED_TAB, JOB_TAB])
+    clearDialog(id);
   await __resetBeforeUnloadStateForTest();
   __resetAgentWindowForTest();
   __resetAgentTabRegistryForTest();
@@ -344,6 +348,48 @@ describe('the dialog watch after a call', () => {
     expect(isDialogWatched(TAB)).toBe(true);
     expect(detached(TAB)).toBe(false);
   });
+
+  it("keeps an agent's tab between two polls of a job, however long the first took", async () => {
+    chromeAny.tabs.create = vi.fn().mockResolvedValue({ id: JOB_TAB });
+    await openAgentTab({ url: 'https://example.com/' });
+    await tick();
+    vi.useFakeTimers();
+    const endWatch = await watchDuringCall(JOB_TAB);
+    await vi.advanceTimersByTimeAsync(100_000);
+    expect(isDialogWatched(JOB_TAB)).toBe(true);
+
+    await endWatch();
+    await vi.advanceTimersByTimeAsync(59_000);
+    expect(isDialogWatched(JOB_TAB)).toBe(true);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(isDialogWatched(JOB_TAB)).toBe(false);
+    expect(detached(JOB_TAB)).toBe(true);
+  });
+
+  it.each([
+    ['during a call', true],
+    ['after it', false],
+  ])(
+    'lets go soon after the answer when a person takes the tab with its dialog %s',
+    async (_name, duringCall) => {
+      chromeAny.tabs.create = vi.fn().mockResolvedValue({ id: JOB_TAB });
+      await openAgentTab({ url: 'https://example.com/' });
+      await tick();
+      vi.useFakeTimers();
+      const endWatch = await watchDuringCall(JOB_TAB);
+      openDialogOn(JOB_TAB);
+      if (!duringCall) await endWatch();
+      await handAgentTabToPersonForNow(JOB_TAB);
+      if (duringCall) await endWatch();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(isDialogWatched(JOB_TAB)).toBe(true);
+
+      closeDialogOn(JOB_TAB);
+      await vi.advanceTimersByTimeAsync(1_100);
+      expect(isDialogWatched(JOB_TAB)).toBe(false);
+      expect(detached(JOB_TAB)).toBe(true);
+    },
+  );
 });
 
 describe('chrome_screenshot of an agents-window tab and an open dialog', () => {

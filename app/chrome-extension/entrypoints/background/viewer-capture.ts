@@ -1139,7 +1139,12 @@ export class ViewerCaptureManager {
       if (typeof sessionId === 'number') {
         this.scheduleScreencastAck(entry, sessionId);
       }
-      if (entry.mode === 'screenshot') {
+      // While this viewer starts, the frames can be the tiny ones that a
+      // screenshot of the tab asked for.
+      if (
+        entry.mode === 'screenshot' ||
+        !cdpSessionManager.usesScreencast(tabId, VIEWER_CDP_OWNER)
+      ) {
         return;
       }
 
