@@ -4,6 +4,12 @@ All notable changes to MokuTab, called WorkatoMCP before 2.0. Versions refer to 
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions. Dates are the commit dates of the corresponding release.
 
+## Unreleased
+
+### Fixed
+
+- `chrome_computer` key actions now send virtual key codes and Enter text so Backspace, Enter and ArrowLeft followed by Delete edit focused fields. Both key tools support Ctrl+A selection on macOS (#83).
+
 ## bridge 2.16.1 · shared 2.16.1 (2026-12-28)
 
 ### Fixed
