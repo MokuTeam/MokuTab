@@ -467,6 +467,8 @@ export function layOutAgentTab(tabId: number): Promise<void> {
 }
 
 export interface AgentTabInfo {
+  /** Only for a viewer preview of a settled tab. No path, query or title. */
+  origin?: string;
   exists: boolean;
   tabId: number;
   windowId?: number;
@@ -652,9 +654,23 @@ export async function agentTabInfo(args: {
   tabId?: unknown;
   wait_complete_ms?: unknown;
   existence_only?: unknown;
+  origin_only?: unknown;
 }): Promise<AgentTabInfo> {
   const tabId = args?.tabId;
   if (typeof tabId !== 'number') throw new Error('tabId must be a number.');
+  if (args.origin_only === true) {
+    const tab = await getTabOrNull(tabId);
+    const result: AgentTabInfo = { tabId, exists: !!tab };
+    if (tab?.status === 'complete' && tab.url && !tab.pendingUrl && !tab.discarded) {
+      try {
+        const url = new URL(tab.url);
+        if (url.protocol === 'https:' || url.protocol === 'http:') result.origin = url.origin;
+      } catch {
+        // An unreadable location has no preview.
+      }
+    }
+    return result;
+  }
   if (args.existence_only === true) {
     // A failed get alone can also mean Chrome is unavailable. A successful
     // inventory confirms absence without treating an API error as a closed tab.

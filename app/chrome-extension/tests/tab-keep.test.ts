@@ -155,6 +155,34 @@ describe('agentTabInfo and closeAgentTab with a keep list', () => {
     };
   };
 
+  it('previews only the origin of a settled tab', async () => {
+    const url = 'https://1234567-sb1.app.netsuite.com/path?q=example#part';
+    tab(1, { status: 'complete', url, title: 'private' });
+    expect(await agentTabInfo({ tabId: 1, origin_only: true })).toEqual({
+      tabId: 1,
+      exists: true,
+      origin: 'https://1234567-sb1.app.netsuite.com',
+    });
+    for (const extra of [
+      { pendingUrl: 'https://1234567.app.netsuite.com/' },
+      { status: 'loading' },
+      { discarded: true },
+      { url: 'about:blank' },
+      { url: 'invalid' },
+      { url: '' },
+    ]) {
+      tab(1, { status: 'complete', url, ...extra });
+      expect(await agentTabInfo({ tabId: 1, origin_only: true })).toEqual({
+        tabId: 1,
+        exists: true,
+      });
+    }
+    expect(await agentTabInfo({ tabId: 2, origin_only: true })).toEqual({
+      tabId: 2,
+      exists: false,
+    });
+  });
+
   it('reports pinned and keep: pinned for a pinned tab', async () => {
     tab(1, { pinned: true });
     const info = await agentTabInfo({ tabId: 1 });
