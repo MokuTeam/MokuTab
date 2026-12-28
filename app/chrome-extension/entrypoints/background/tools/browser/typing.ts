@@ -18,27 +18,28 @@ function checkFieldInPage(key: string, finish: boolean): boolean | null {
   while (field) {
     const inner = shadow(field)?.activeElement;
     if (inner) field = inner;
-    else if (field.tagName === 'IFRAME' || field.tagName === 'FRAME') {
+    else if (/^I?FRAME$/i.test(field.tagName)) {
       field = (field as HTMLIFrameElement).contentDocument?.activeElement ?? null;
     } else break;
   }
   if (!field) return null;
   const element = field as HTMLElement;
+  // XHTML pages give tag names in lower case.
+  const tag = element.tagName.toUpperCase();
   const editContext = !!(element as HTMLElement & { editContext?: unknown }).editContext;
   // The caret can stay in a field that lost the focus, and the text would go there.
   const takesText =
-    element.tagName === 'INPUT'
+    tag === 'INPUT'
       ? !/^(button|checkbox|color|file|image|radio|range|reset|submit)$/.test(
           (element as HTMLInputElement).type,
         )
-      : /^(TEXTAREA|EMBED|OBJECT)$/.test(element.tagName) ||
+      : /^(TEXTAREA|EMBED|OBJECT)$/.test(tag) ||
         element.isContentEditable ||
         element.ownerDocument.designMode === 'on' ||
         editContext;
   if (!takesText) return false;
   const read = () => {
-    if (element.tagName === 'INPUT' || element.tagName === 'TEXTAREA')
-      return (element as HTMLInputElement).value;
+    if (tag === 'INPUT' || tag === 'TEXTAREA') return (element as HTMLInputElement).value;
     return element.isContentEditable ? element.textContent : null;
   };
   // An EditContext gets the text without an input event and draws it elsewhere.

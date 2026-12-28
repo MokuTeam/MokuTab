@@ -275,20 +275,33 @@ if (window.__CLICK_HELPER_INITIALIZED__) {
     return focused || el.getRootNode().activeElement === el;
   }
 
+  // The page sees a web component as one element. Find the one inside it.
+  function innerElementAt(element, x, y) {
+    let root = null;
+    try {
+      root = chrome.dom.openOrClosedShadowRoot(element);
+    } catch {
+      root = element.shadowRoot;
+    }
+    const inner = root && root.elementFromPoint(x, y);
+    return inner && inner.getRootNode() === root ? innerElementAt(inner, x, y) : element;
+  }
+
   // A dispatched mousedown does not move the focus as a real one does.
-  function moveFocus(element) {
+  function moveFocus(element, x, y) {
     if (!element.isConnected) return;
-    let el = element;
+    let el = innerElementAt(element, x, y);
     while (el) {
       if (takesFocus(el)) return;
-      el = el.parentElement || el.getRootNode().host;
+      el = el.assignedSlot || el.parentElement || el.getRootNode().host;
     }
     const active = document.activeElement;
     if (active && active !== document.body) active.blur();
   }
 
   function mouseDown(element, base) {
-    if (element.dispatchEvent(new MouseEvent('mousedown', base))) moveFocus(element);
+    if (element.dispatchEvent(new MouseEvent('mousedown', base)))
+      moveFocus(element, base.clientX, base.clientY);
   }
 
   function dispatchClickSequence(element, x, y, options = {}, isDouble = false) {

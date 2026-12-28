@@ -57,6 +57,25 @@ it('keeps the focus where a widget passes it on', async () => {
   }
 });
 
+it('finds the field inside a web component', async () => {
+  const host = win.document.getElementById('text');
+  const root = host.attachShadow({ mode: 'open' });
+  root.innerHTML = '<input id="one"><input id="two">';
+  root.elementFromPoint = () => root.getElementById('two');
+  root.getElementById('one').focus();
+  await click('text');
+  expect(root.activeElement.id).toBe('two');
+});
+
+it('focuses the button around slotted text', async () => {
+  const host = win.document.getElementById('box');
+  host.removeAttribute('tabindex');
+  const root = host.attachShadow({ mode: 'open' });
+  root.innerHTML = '<button><slot></slot></button>';
+  await click('inside');
+  expect(root.activeElement.tagName).toBe('BUTTON');
+});
+
 it('leaves the focus alone when mousedown removes the element', async () => {
   win.document.addEventListener('mousedown', (e: any) => e.target.remove());
   await click('button');
@@ -87,6 +106,24 @@ it.each([
   expect(JSON.stringify(response)).toContain('text_not_inserted');
   const sent = api.debugger.sendCommand.mock.calls.map((call: any[]) => call[1]);
   expect(sent).not.toContain('Input.insertText');
+});
+
+it('types into an editable element', async () => {
+  document.body.innerHTML = '<div tabindex="0"></div>';
+  const field = document.querySelector('div')!;
+  Object.defineProperty(field, 'isContentEditable', { value: true });
+  field.focus();
+  api.scripting = {
+    executeScript: vi.fn(async ({ func, args }: any) => [{ result: func(...args) }]),
+  };
+  api.debugger.sendCommand.mockImplementationOnce(async () => {
+    field.textContent = 'a';
+  });
+  const response = await (computerTool as any).executeAction(
+    { action: 'type', text: 'a' },
+    { id: 82 },
+  );
+  expect(JSON.parse(response.content[0].text).verified).toBe(true);
 });
 
 it('cannot verify text that an EditContext takes', async () => {
