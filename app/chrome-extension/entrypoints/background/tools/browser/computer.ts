@@ -924,13 +924,14 @@ class ComputerTool extends BaseBrowserToolExecutor {
         try {
           // Optional focus via ref before typing
           if (params.ref) {
-            await clickTool.execute({
+            const clicked = await clickTool.execute({
               tabId: tab.id,
               settle: false,
               ref: params.ref,
               waitForNavigation: false,
               timeout: TIMEOUTS.DEFAULT_WAIT * 5,
             });
+            if (clicked.isError) return clicked;
           }
           const tabId = tab.id;
           const text = params.text;
@@ -939,7 +940,7 @@ class ComputerTool extends BaseBrowserToolExecutor {
           );
           if (changed === false)
             return createErrorResponse(
-              'text_not_inserted: The field did not change. Click it and try again.',
+              'text_not_inserted: No field took the text. Click the field and try again.',
             );
           return {
             content: [
@@ -1035,13 +1036,14 @@ class ComputerTool extends BaseBrowserToolExecutor {
         try {
           // Optional focus via ref before key events
           if (params.ref) {
-            await clickTool.execute({
+            const clicked = await clickTool.execute({
               tabId: tab.id,
               settle: false,
               ref: params.ref,
               waitForNavigation: false,
               timeout: TIMEOUTS.DEFAULT_WAIT * 5,
             });
+            if (clicked.isError) return clicked;
           }
           const tabId = tab.id;
           await cdpSessionManager.withSession(tabId, 'computer', async () => {

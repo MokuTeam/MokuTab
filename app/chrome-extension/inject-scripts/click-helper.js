@@ -262,13 +262,54 @@ if (window.__CLICK_HELPER_INITIALIZED__) {
     };
   }
 
+  // focus() does nothing on an element that cannot take it. A widget may pass
+  // the focus on to its inner field at once, so look for the event too.
+  function takesFocus(el) {
+    let focused = false;
+    const onFocus = () => {
+      focused = true;
+    };
+    el.addEventListener('focus', onFocus, true);
+    if (typeof el.focus === 'function') el.focus({ preventScroll: true });
+    el.removeEventListener('focus', onFocus, true);
+    return focused || el.getRootNode().activeElement === el;
+  }
+
+  // The page sees a web component as one element. Find the one inside it.
+  function innerElementAt(element, x, y) {
+    let root = null;
+    try {
+      root = chrome.dom.openOrClosedShadowRoot(element);
+    } catch {
+      root = element.shadowRoot;
+    }
+    const inner = root && root.elementFromPoint(x, y);
+    return inner && inner.getRootNode() === root ? innerElementAt(inner, x, y) : element;
+  }
+
+  // A dispatched mousedown does not move the focus as a real one does.
+  function moveFocus(element, x, y) {
+    if (!element.isConnected) return;
+    let el = innerElementAt(element, x, y);
+    while (el) {
+      if (takesFocus(el)) return;
+      el = el.assignedSlot || el.parentElement || el.getRootNode().host;
+    }
+    const active = document.activeElement;
+    if (active && active !== document.body) active.blur();
+  }
+
+  function mouseDown(element, base) {
+    if (element.dispatchEvent(new MouseEvent('mousedown', base)))
+      moveFocus(element, base.clientX, base.clientY);
+  }
+
   function dispatchClickSequence(element, x, y, options = {}, isDouble = false) {
     const base = normalizeMouseOpts(x, y, options);
-    const down = new MouseEvent('mousedown', base);
     const up = new MouseEvent('mouseup', base);
     const click = new MouseEvent('click', base);
     try {
-      element.dispatchEvent(down);
+      mouseDown(element, base);
     } catch {}
     try {
       element.dispatchEvent(up);
@@ -287,7 +328,7 @@ if (window.__CLICK_HELPER_INITIALIZED__) {
       // second sequence + dblclick
       setTimeout(() => {
         try {
-          element.dispatchEvent(new MouseEvent('mousedown', base));
+          mouseDown(element, base);
         } catch {}
         try {
           element.dispatchEvent(new MouseEvent('mouseup', base));
