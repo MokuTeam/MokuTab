@@ -131,7 +131,7 @@ if (window.__KEYBOARD_HELPER_INITIALIZED__) {
    * Simulates a single key press (keydown, (keypress), keyup) for a parsed key.
    * @param { {key: string, code: string, keyCode: number, charCode?: number, modifiers: object} } parsedKeyInfo
    * @param {Element} element - Target element.
-   * @returns {{success: boolean, error?: string}}
+   * @returns {{success: boolean, handled?: boolean, error?: string}}
    */
   function dispatchKeyEvents(parsedKeyInfo, element) {
     if (!parsedKeyInfo) return { success: false, error: 'Invalid key info provided for dispatch.' };
@@ -154,16 +154,17 @@ if (window.__KEYBOARD_HELPER_INITIALIZED__) {
     try {
       const kdRes = element.dispatchEvent(new KeyboardEvent('keydown', eventOptions));
 
+      let handled = !kdRes;
       // keypress is deprecated, but simulate if it's a character key or Enter
       // Only dispatch if keydown was not cancelled and it's a character producing key
       if (kdRes && (key.length === 1 || key === 'Enter' || key === ' ')) {
         const keypressOptions = { ...eventOptions };
         if (charCode) keypressOptions.charCode = charCode;
-        element.dispatchEvent(new KeyboardEvent('keypress', keypressOptions));
+        handled = !element.dispatchEvent(new KeyboardEvent('keypress', keypressOptions));
       }
 
       element.dispatchEvent(new KeyboardEvent('keyup', eventOptions));
-      return { success: true };
+      return { success: true, handled };
     } catch (error) {
       console.error(`Error dispatching key events for "${key}":`, error);
       return {
@@ -195,6 +196,7 @@ if (window.__KEYBOARD_HELPER_INITIALIZED__) {
       };
       const before = readField();
       let printable = false;
+      let handledPrintable = false;
       const keyCombinations = keysSequenceString
         .split(',')
         .map((k) => k.trim())
@@ -215,10 +217,11 @@ if (window.__KEYBOARD_HELPER_INITIALIZED__) {
         }
 
         const { key, modifiers } = parsedKeyInfo;
+        const { handled, ...dispatchResult } = dispatchKeyEvents(parsedKeyInfo, element);
         if (key.length === 1 && !modifiers.ctrlKey && !modifiers.metaKey && !modifiers.altKey) {
           printable = true;
+          if (handled) handledPrintable = true;
         }
-        const dispatchResult = dispatchKeyEvents(parsedKeyInfo, element);
         operationResults.push({
           keyCombination: comboString,
           ...dispatchResult,
@@ -237,8 +240,11 @@ if (window.__KEYBOARD_HELPER_INITIALIZED__) {
         }
       }
 
-      if (printable && before !== null && before === readField()) {
-        return { success: false, error: 'text_not_inserted' };
+      if (printable && !handledPrintable && before !== null && before === readField()) {
+        return {
+          success: false,
+          error: 'text_not_inserted: The field did not change. Click it and try again.',
+        };
       }
 
       // Check if all individual operations were successful

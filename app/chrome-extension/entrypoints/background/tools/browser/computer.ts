@@ -992,7 +992,10 @@ class ComputerTool extends BaseBrowserToolExecutor {
           const changed = await cdpSessionManager.withSession(tabId, 'computer', () =>
             verifyInsertion(tabId, () => CDPHelper.insertText(tabId, text)),
           );
-          if (changed === false) return createErrorResponse('text_not_inserted');
+          if (changed === false)
+            return createErrorResponse(
+              'text_not_inserted: The field did not change. Click it and try again.',
+            );
           return {
             content: [
               {

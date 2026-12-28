@@ -308,7 +308,7 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
         text: {
           type: 'string',
           description:
-            'Text to insert (action=type returns text_not_inserted for an unchanged field or verified:false if unreadable) or keys/chords separated by space (for action=key, e.g. "Backspace Enter" or "cmd+a")',
+            'Text to insert (action=type returns verified:true for a visible change, verified:false if uncertain, or text_not_inserted if there is no sign of input. Check before retrying) or keys/chords separated by space (for action=key, e.g. "Backspace Enter" or "cmd+a")',
         },
         repeat: {
           type: 'number',
@@ -1565,7 +1565,7 @@ export const CORE_TOOL_SCHEMAS: Tool[] = [
   {
     name: CORE_TOOL_NAMES.BROWSER.KEYBOARD,
     description:
-      'Dispatch synthetic keyboard events for shortcuts and page handlers. Use chrome_computer action="type" to insert text. Printable keys on an unchanged editable field return text_not_inserted. Can target a specific element or the focused element.',
+      'Dispatch synthetic keyboard events for shortcuts and page handlers. Use chrome_computer action="type" to insert text. Unhandled printable keys on an unchanged editable field return text_not_inserted. Can target a specific element or the focused element.',
     inputSchema: {
       type: 'object',
       properties: {

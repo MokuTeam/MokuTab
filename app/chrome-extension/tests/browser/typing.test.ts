@@ -82,5 +82,59 @@ it('checks printable keyboard events but allows shortcuts', async () => {
   const send = (keys: string) =>
     new Promise<any>((resolve) => listener({ action: 'simulateKeyboard', keys }, null, resolve));
   expect((await send('Ctrl+A')).success).toBe(true);
-  expect((await send('H,i')).error).toBe('text_not_inserted');
+  expect((await send('H,i')).error).toContain('text_not_inserted');
+  for (const type of ['keydown', 'keypress']) {
+    win.document.addEventListener(type, (e: Event) => e.preventDefault(), { once: true });
+    expect((await send('j')).success).toBe(true);
+  }
+});
+
+it.each(['input', 'beforeinput'])(
+  'does not advise a retry after a handled %s in a frame',
+  async (type) => {
+    const frame = document.createElement('iframe');
+    document.body.append(frame);
+    const doc = frame.contentDocument!;
+    doc.body.innerHTML = '<textarea></textarea>';
+    const field = doc.querySelector('textarea')!;
+    field.focus();
+    field.addEventListener(type, (e) => {
+      e.stopPropagation();
+      if (type === 'beforeinput') e.preventDefault();
+      field.value = '';
+    });
+    api.debugger.sendCommand.mockImplementationOnce(async () => {
+      if (type === 'input') field.value = 'example';
+      field.dispatchEvent(new Event(type, { bubbles: true, cancelable: true }));
+    });
+    const result = await run();
+    expect(result.isError).toBe(false);
+    expect(JSON.parse(result.content[0].text).verified).toBe(false);
+  },
+);
+
+it('still reports an unchanged field after an uncancelled beforeinput', async () => {
+  api.debugger.sendCommand.mockImplementationOnce(async () => {
+    document.activeElement!.dispatchEvent(
+      new Event('beforeinput', { bubbles: true, cancelable: true }),
+    );
+  });
+  expect((await run()).isError).toBe(true);
+});
+
+it.each([1, 2])('bounds probe %i even when document_idle never arrives', async (slow) => {
+  vi.useFakeTimers();
+  try {
+    const execute = api.scripting.executeScript;
+    if (slow === 2) execute.mockResolvedValueOnce([{ result: true }]);
+    execute.mockImplementationOnce(() => new Promise(() => {}));
+    const pending = run();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(execute).toHaveBeenCalledTimes(slow);
+    expect(execute).toHaveBeenCalledWith(expect.objectContaining({ injectImmediately: true }));
+    expect(JSON.parse((await pending).content[0].text).verified).toBe(false);
+    expect(api.debugger.sendCommand).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
 });
