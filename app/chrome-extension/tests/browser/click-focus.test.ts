@@ -48,6 +48,21 @@ it('moves the focus before mouseup and click', async () => {
   expect(seen).toEqual(['mousedown first', 'mouseup second', 'click second']);
 });
 
+it('keeps the focus where a widget passes it on', async () => {
+  const doc = win.document;
+  doc.getElementById('box').addEventListener('focus', () => doc.getElementById('second').focus());
+  for (let i = 0; i < 2; i++) {
+    await click('inside');
+    expect(active()).toBe('second');
+  }
+});
+
+it('leaves the focus alone when mousedown removes the element', async () => {
+  win.document.addEventListener('mousedown', (e: any) => e.target.remove());
+  await click('button');
+  expect(active()).toBe('first');
+});
+
 it('keeps the focus when the page cancels mousedown', async () => {
   win.document.addEventListener('mousedown', (e: Event) => e.preventDefault());
   await click('button');

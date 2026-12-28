@@ -262,15 +262,26 @@ if (window.__CLICK_HELPER_INITIALIZED__) {
     };
   }
 
-  // A dispatched mousedown does not move the focus as a real one does. focus()
-  // does nothing on an element that cannot take it, so go up until one does.
+  // focus() does nothing on an element that cannot take it. A widget may pass
+  // the focus on to its inner field at once, so look for the event too.
+  function takesFocus(el) {
+    let focused = false;
+    const onFocus = () => {
+      focused = true;
+    };
+    el.addEventListener('focus', onFocus, true);
+    if (typeof el.focus === 'function') el.focus({ preventScroll: true });
+    el.removeEventListener('focus', onFocus, true);
+    return focused || el.getRootNode().activeElement === el;
+  }
+
+  // A dispatched mousedown does not move the focus as a real one does.
   function moveFocus(element) {
+    if (!element.isConnected) return;
     let el = element;
     while (el) {
-      if (typeof el.focus === 'function') el.focus({ preventScroll: true });
-      const root = el.getRootNode();
-      if (root.activeElement === el) return;
-      el = el.parentElement || root.host;
+      if (takesFocus(el)) return;
+      el = el.parentElement || el.getRootNode().host;
     }
     const active = document.activeElement;
     if (active && active !== document.body) active.blur();
