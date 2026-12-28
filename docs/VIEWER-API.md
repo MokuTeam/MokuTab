@@ -180,7 +180,7 @@ The extension attaches to the watched tab through its shared debugger session ma
 - `{ "type": "error", "code": "no_tab" | "no_profile" | "not_painting" | "debugger_unavailable" | "held_by_other_viewer" | "not_holder" | "too_many_streams" | "tab_closed" | "profile_gone" | "input_failed" | "bad_message" | "invalid_input", "message": "..." }`
   - `no_tab`: returned when `tab_id` does not exist when starting the stream, followed by closing the WebSocket.
   - `no_profile`: returned when `profile` is not connected at connect time, followed by closing the WebSocket.
-  - `debugger_unavailable`: returned if attaching Chrome's debugger fails (for example another CDP client such as DevTools or a test harness is already attached, or the page is restricted like `chrome://`) or if the debugger detaches mid-stream, followed by closing the WebSocket.
+  - `debugger_unavailable`: returned if attaching Chrome's debugger fails (for example the page is restricted like `chrome://`) or if the debugger detaches mid-stream, followed by closing the WebSocket.
   - `held_by_other_viewer`: returned if `take` is sent while another viewer already holds control; leaves current control unchanged.
   - `not_holder`: returned if input (`mouse`, `wheel`, `key`, `text`) is sent by a viewer that does not currently hold control; nothing is sent to the browser.
   - `too_many_streams`: returned when opening a 9th concurrent stream on the bridge, followed by closing the socket.

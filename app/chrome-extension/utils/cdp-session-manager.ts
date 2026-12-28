@@ -92,8 +92,7 @@ class CDPSessionManager {
   /**
    * Attach and detach for one tab run one at a time. Without this, two first
    * attaches both saw "not attached" (the second failed with "Another debugger
-   * is already attached"), the adopt branch reset the refcount from a stale
-   * read, and an attach during a detach bumped a state that was then deleted.
+   * is already attached"), and an attach during a detach bumped a state that was then deleted.
    */
   private tabOps = new Map<number, Promise<unknown>>();
 
@@ -117,29 +116,24 @@ class CDPSessionManager {
         return;
       }
 
-      // Check existing attachments
-      const targets = await chrome.debugger.getTargets();
-      const existing = targets.find((t) => t.tabId === tabId && t.attached);
-      if (existing) {
-        if (existing.extensionId === chrome.runtime.id) {
-          // Attached by us but not tracked (service-worker restart): adopt it.
-          const current = this.getState(tabId);
-          this.setState(tabId, {
-            refCount: (current?.refCount ?? 0) + 1,
-            owners: new Set([...(current?.owners || []), owner]),
-            attachedByUs: true,
-          });
-          return;
-        }
-        // Another client (DevTools/other extension) is attached
-        throw new Error(
-          `Debugger is already attached to tab ${tabId} by another client (e.g., DevTools/extension)`,
-        );
+      // getTargets().attached counts every client. Chrome can share the tab.
+      try {
+        await chrome.debugger.attach({ tabId }, DEBUGGER_PROTOCOL_VERSION);
+      } catch (error) {
+        if (!/another debugger is already attached/i.test(String(error))) throw error;
+        // This extension still has a session from before a worker restart.
+        await chrome.debugger.detach({ tabId });
+        await chrome.debugger.attach({ tabId }, DEBUGGER_PROTOCOL_VERSION);
       }
-
-      // Attach freshly
-      await chrome.debugger.attach({ tabId }, DEBUGGER_PROTOCOL_VERSION);
       this.setState(tabId, { refCount: 1, owners: new Set([owner]), attachedByUs: true });
+    });
+  }
+
+  // Only end a leftover extension session. Another tool may have attached
+  // while the caller was checking the target list.
+  detachUntracked(tabId: number): Promise<void> {
+    return this.serialize(tabId, async () => {
+      if (!this.isAttached(tabId)) await chrome.debugger.detach({ tabId });
     });
   }
 

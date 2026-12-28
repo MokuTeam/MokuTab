@@ -33,7 +33,7 @@ const chromeAny = globalThis.chrome as any;
 const TAB = 902;
 const OTHER_TAB = 903;
 /** Never attached by an earlier test, so another client can hold it. */
-const DEVTOOLS_TAB = 904;
+const RESTRICTED_TAB = 904;
 /** Never opened by an agent. */
 const PERSON_TAB = 905;
 /** Has no debugger session. */
@@ -173,15 +173,13 @@ describe('chrome_javascript and an open dialog', () => {
     expect((await javascriptTool.execute({ tabId: TAB, code: 'return 7' })).isError).toBe(false);
   });
 
-  it('keeps the scripting fallback when DevTools holds the tab', async () => {
-    chromeAny.debugger.getTargets = vi
-      .fn()
-      .mockResolvedValue([{ tabId: DEVTOOLS_TAB, attached: true, extensionId: 'devtools' }]);
+  it('keeps the scripting fallback when Chrome refuses to attach', async () => {
+    chromeAny.debugger.attach.mockRejectedValue(new Error('Cannot attach to this target'));
     chromeAny.scripting.executeScript = vi
       .fn()
       .mockResolvedValue([{ result: { ok: true, value: 5 } }]);
 
-    const result = await javascriptTool.execute({ tabId: DEVTOOLS_TAB, code: 'return 5' });
+    const result = await javascriptTool.execute({ tabId: RESTRICTED_TAB, code: 'return 5' });
 
     expect(payloadOf(result)).toMatchObject({ success: true, engine: 'scripting', result: '5' });
   });

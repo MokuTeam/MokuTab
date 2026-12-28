@@ -597,7 +597,7 @@ export async function ensureDialogWatch(tabId: number): Promise<void> {
     ]);
     if (await isAgentTab(tabId)) await armBeforeUnloadGuardOnAttachedTab(tabId);
   } catch {
-    // Another debugger (DevTools) owns the tab: dialogs are still reported by
+    // Watch unavailable: dialogs are still reported by
     // pingTab/probeDialog, just not answerable by us.
   }
   scheduleWatchRelease(tabId);
@@ -640,7 +640,7 @@ export async function watchDuringCall(tabId: number): Promise<() => Promise<void
   try {
     await cdpSessionManager.attach(tabId, CALL_WATCH_OWNER);
   } catch {
-    // Another debugger (DevTools) owns the tab: no dialog events here.
+    // Watch unavailable: no dialog events here.
     return async () => undefined;
   }
   if (!agentTab) {
@@ -801,7 +801,7 @@ export async function disarmBeforeUnloadGuard(
       // script in it: ending the session removes the script. Only this
       // extension's own session can be detached from here.
       try {
-        await chrome.debugger.detach({ tabId });
+        await cdpSessionManager.detachUntracked(tabId);
       } catch {
         /* not attached by this extension, or already gone */
       }
@@ -889,7 +889,9 @@ export async function clearTakenMark(tabId: number): Promise<void> {
   if (takenByPerson.delete(tabId)) persistTakenTabs();
 }
 
-/** Whether any debugger is attached to the tab (true when that cannot be told). */
+// A negative result rules out a leftover guard. A positive result includes
+// other clients: detach only addresses our extension, and the page cleanup
+// only disarms our guard. Neither operation needs to acquire a session.
 async function debuggerAttachedTo(tabId: number): Promise<boolean> {
   try {
     const targets = await chrome.debugger.getTargets();
