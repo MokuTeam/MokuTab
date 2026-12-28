@@ -3,7 +3,12 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { configFile, dataDir, DATA_DIR_ENV } from '../data-dir';
-import { DEFAULT_ENABLED, ModuleSwitch, type ModuleSwitchIo } from './module-switch';
+import {
+  DEFAULT_ENABLED,
+  ModuleSwitch,
+  recordModuleDefaults,
+  type ModuleSwitchIo,
+} from './module-switch';
 
 let dir: string;
 let file: string;
@@ -298,5 +303,47 @@ describe('the data dir helper', () => {
     expect(configFile()).toBe(path.join(dataDir(), 'config.json'));
     expect(dataDir().startsWith(os.homedir() + path.sep + '.mokutab')).toBe(false);
     expect(dataDir().startsWith(os.homedir() + path.sep + '.workatomcp')).toBe(false);
+  });
+});
+
+describe('writes to config.json', () => {
+  const keepsModeAndLink = (write: () => void) => {
+    const real = path.join(dir, 'real.json');
+    fs.writeFileSync(real, JSON.stringify({ netsuite: { team_share: { deny: ['work'] } } }), {
+      mode: 0o600,
+    });
+    fs.chmodSync(real, 0o600);
+    fs.symlinkSync(real, file);
+    write();
+    expect(fs.lstatSync(file).isSymbolicLink()).toBe(true);
+    expect(fs.statSync(real).mode & 0o777).toBe(0o600);
+    const doc = JSON.parse(fs.readFileSync(real, 'utf8'));
+    expect(doc.netsuite.team_share.deny).toEqual(['work']);
+    expect(doc.modules).toBeDefined();
+  };
+
+  test('the switch keeps the mode and the symlink', () => {
+    keepsModeAndLink(() => switches.set('workato', true));
+  });
+
+  test('the first-start record keeps the mode and the symlink', () => {
+    keepsModeAndLink(() => {
+      expect(recordModuleDefaults(file, ['workato'], true, 'test', () => undefined)).toEqual([
+        'workato',
+      ]);
+    });
+  });
+
+  test('both writers wait for the lock another writer holds, and write nothing without it', () => {
+    fs.writeFileSync(file, JSON.stringify({ netsuite: { team_share: { deny: ['work'] } } }));
+    fs.mkdirSync(`${file}.lock`);
+    const before = fs.readFileSync(file, 'utf8');
+    const lines: string[] = [];
+    expect(recordModuleDefaults(file, ['workato'], true, 'test', (m) => lines.push(m))).toEqual([]);
+    // The first wait took 5 s: keep the lock fresh, a lock older than 10 s counts as left behind.
+    fs.utimesSync(`${file}.lock`, new Date(), new Date());
+    expect(() => switches.set('workato', true)).toThrow();
+    expect(fs.readFileSync(file, 'utf8')).toBe(before);
+    expect(lines.join('\n')).toMatch(/not recorded/);
   });
 });

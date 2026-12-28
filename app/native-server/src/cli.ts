@@ -13,6 +13,7 @@ import {
 import { BrowserType, parseBrowserType, detectInstalledBrowsers } from './scripts/browser-config';
 import { runDoctor } from './scripts/doctor';
 import { runInsights } from './scripts/insights';
+import { runNsShare } from './modules';
 import { runReport } from './scripts/report';
 import { runWatchWait } from './scripts/watch-wait';
 
@@ -259,6 +260,21 @@ program
       console.error(colorText(`Insights failed: ${error.message}`, 'red'));
       process.exitCode = 1;
     }
+  });
+
+// Which NetSuite sessions may be offered to teammates (off by default)
+program
+  .command('ns-share [action] [account]')
+  .description('Show or change the NetSuite team share policy: show, allow, revoke, deny, undeny')
+  .option('--profile <name>', 'Chrome profile (for allow and revoke)')
+  .option('--json', 'Output the policy as JSON')
+  .action((action, account, options) => {
+    process.exitCode = runNsShare({
+      action,
+      account,
+      profile: options.profile,
+      json: Boolean(options.json),
+    });
   });
 
 // Wait for chrome_watch_* events (an agent runs this in the background)

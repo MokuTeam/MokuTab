@@ -23,6 +23,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { performance } from 'perf_hooks';
 import { configFile } from '../data-dir';
+import { withConfigLock, writeConfigAtomic } from '../config-file-io';
 
 /** A module the config does not mention is off (the first start writes it either way). */
 export const DEFAULT_ENABLED = false;
@@ -150,38 +151,34 @@ export class ModuleSwitch implements ModuleSwitchView {
     this.refresh(true);
     const before = this.stateOf(id);
     const file = this.file();
-    let doc: Record<string, unknown> = {};
-    let raw: string | null = null;
-    try {
-      raw = this.io.readFile(file);
-    } catch (err: any) {
-      if (err?.code !== 'ENOENT') {
-        throw new Error(`could not read ${file} (${err?.code || err?.message}); nothing changed`);
+    // The read and the write are one step: the share policy writes this file too.
+    withConfigLock(file, () => {
+      let doc: Record<string, unknown> = {};
+      let raw: string | null = null;
+      try {
+        raw = this.io.readFile(file);
+      } catch (err: any) {
+        if (err?.code !== 'ENOENT') {
+          throw new Error(`could not read ${file} (${err?.code || err?.message}); nothing changed`);
+        }
       }
-    }
-    if (raw !== null) {
-      const parsed = parseConfig(raw);
-      if (parsed.ok) {
-        doc = parsed.doc;
-      } else {
-        const aside = malformedCopyPath(file, new Date());
-        fs.renameSync(file, aside);
-        this.log(`${file} was ${parsed.reason}; moved it to ${aside}`);
+      if (raw !== null) {
+        const parsed = parseConfig(raw);
+        if (parsed.ok) {
+          doc = parsed.doc;
+        } else {
+          const aside = malformedCopyPath(file, new Date());
+          fs.renameSync(file, aside);
+          this.log(`${file} was ${parsed.reason}; moved it to ${aside}`);
+        }
       }
-    }
-    const modules = isRecord(doc.modules) ? { ...doc.modules } : {};
-    modules[id] = enabled;
-    doc.modules = modules;
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    // Per process: popups of several profiles can switch at once.
-    const tmp = `${file}.${process.pid}.tmp`;
-    try {
-      fs.writeFileSync(tmp, JSON.stringify(doc, null, 2) + '\n');
-      fs.renameSync(tmp, file);
-    } catch (err) {
-      fs.rmSync(tmp, { force: true });
-      throw err;
-    }
+      const modules = isRecord(doc.modules) ? { ...doc.modules } : {};
+      modules[id] = enabled;
+      doc.modules = modules;
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      // Per process: popups of several profiles can switch at once.
+      writeConfigAtomic(file, JSON.stringify(doc, null, 2) + '\n');
+    });
     this.states = { ...this.states, [id]: enabled };
     const written = this.statFile(file);
     this.signature = written.kind === 'file' ? written.signature : undefined;
@@ -308,6 +305,21 @@ export function recordModuleDefaults(
   why: string,
   log: (message: string) => void = defaultLog,
 ): string[] {
+  try {
+    return withConfigLock(file, () => recordLocked(file, ids, on, why, log));
+  } catch (err: any) {
+    log(`could not write ${file} (${err?.code || err?.message}); ${ids.join(', ')} not recorded`);
+    return [];
+  }
+}
+
+function recordLocked(
+  file: string,
+  ids: readonly string[],
+  on: boolean,
+  why: string,
+  log: (message: string) => void,
+): string[] {
   const read = (): ParsedConfig | null => {
     try {
       return parseConfig(fs.readFileSync(file, 'utf8'));
@@ -330,16 +342,9 @@ export function recordModuleDefaults(
   const modules = isRecord(doc.modules) ? { ...doc.modules } : {};
   for (const id of written) modules[id] = on;
   doc.modules = modules;
-  const tmp = `${file}.${process.pid}.tmp`;
   try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(tmp, JSON.stringify(doc, null, 2) + '\n');
-    fs.renameSync(tmp, file);
+    writeConfigAtomic(file, JSON.stringify(doc, null, 2) + '\n');
   } catch (err: any) {
-    fs.rmSync(tmp, { force: true });
-    // Another bridge may have recorded the same answer a moment ago.
-    const now = read();
-    if (now?.ok && explicitIds(now.doc, ids).size === ids.length) return [];
     log(
       `could not write ${file} (${err?.code || err?.message}); ${written.join(', ')} not recorded`,
     );
