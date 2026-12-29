@@ -364,6 +364,26 @@ describe('the dialog watch after a call', () => {
     expect(detached(JOB_TAB)).toBe(true);
   });
 
+  it('does not let the last poll run out of time while the next one arms the watch', async () => {
+    registerAgentTab(JOB_TAB);
+    vi.useFakeTimers();
+    const endFirst = await watchDuringCall(JOB_TAB);
+    await endFirst();
+    await vi.advanceTimersByTimeAsync(59_500);
+    cdp = (method) =>
+      method === 'Page.enable' ? new Promise((resolve) => setTimeout(resolve, 1_000, {})) : {};
+
+    const next = watchDuringCall(JOB_TAB);
+    await vi.advanceTimersByTimeAsync(1_000);
+    const endNext = await next;
+    await endNext();
+
+    expect(isDialogWatched(JOB_TAB)).toBe(true);
+    expect(detached(JOB_TAB)).toBe(false);
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(detached(JOB_TAB)).toBe(true);
+  });
+
   it.each([
     ['during a call', true],
     ['after it', false],

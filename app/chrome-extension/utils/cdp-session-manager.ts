@@ -6,6 +6,7 @@ interface TabSessionState {
   refCount: number;
   owners: Set<OwnerTag>;
   attachedByUs: boolean;
+  screencastOp?: Promise<void>;
 }
 
 const DEBUGGER_PROTOCOL_VERSION = '1.3';
@@ -28,8 +29,13 @@ const LONG_METHODS = new Set([
   'Accessibility.getFullAXTree',
 ]);
 
-/** How long the other captures of a tab wait for one, from its start. It may never end. */
+/**
+ * The first waiter starts the clock. All waiters share that deadline so a
+ * capture that never ends costs one wait, even if the first waiter came late.
+ */
 const CAPTURE_TURN_MS = 2_000;
+/** For one change of the screencast, with its place in the queue. A slow page can take seconds. */
+const SCREENCAST_TIMEOUT_MS = 10_000;
 
 /** The cheapest screencast there is, for an owner that only needs the page to draw. */
 const ANY_FRAMES = { format: 'jpeg', quality: 1, maxWidth: 16, maxHeight: 16, everyNthFrame: 1 };
@@ -57,7 +63,7 @@ class CDPSessionManager {
    */
   private screencasts = new Map<number, Set<OwnerTag>>();
   /** The capture that Chrome works on, per tab, and until when others wait for it. */
-  private captures = new Map<number, { done: Promise<void>; waitUntil: number }>();
+  private captures = new Map<number, { done: Promise<void>; waitUntil?: number }>();
 
   constructor() {
     // The browser ends a session on its own when the user clicks Cancel on the
@@ -216,6 +222,7 @@ class CDPSessionManager {
   ): Promise<T> {
     const deadline = Date.now() + timeoutMs;
     for (let other = this.captures.get(tabId); other; other = this.captures.get(tabId)) {
+      other.waitUntil ??= Date.now() + CAPTURE_TURN_MS;
       const waitMs = Math.min(other.waitUntil, deadline) - Date.now();
       if (waitMs <= 0) break;
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -235,7 +242,7 @@ class CDPSessionManager {
     const done = new Promise<void>((resolve) => {
       finish = resolve;
     });
-    const turn = { done, waitUntil: Date.now() + CAPTURE_TURN_MS };
+    const turn = { done };
     this.captures.set(tabId, turn);
     try {
       return await capture(timeLeftMs);
@@ -243,6 +250,37 @@ class CDPSessionManager {
       finish();
       if (this.captures.get(tabId) === turn) this.captures.delete(tabId);
     }
+  }
+
+  // A resize is one operation, including the stop. Keep the queue on the
+  // session so a delayed restart cannot attach again after Cancel.
+  private changeScreencast(
+    tabId: number,
+    options: SendCommandOptions | undefined,
+    change: (timeLeft: () => SendCommandOptions) => Promise<void>,
+  ): Promise<void> {
+    const session = this.getState(tabId);
+    if (!session) return Promise.reject(new Error(`No debugger session on tab ${tabId}.`));
+    const budget = options?.timeoutMs ?? SCREENCAST_TIMEOUT_MS;
+    const deadline = Date.now() + budget;
+    const expired = () => new Error(`Screencast on tab ${tabId} timed out after ${budget} ms.`);
+    const timeLeft = () => {
+      const timeoutMs = deadline - Date.now();
+      if (timeoutMs <= 0) throw expired();
+      return { timeoutMs, attach: false };
+    };
+    let timer: ReturnType<typeof setTimeout>;
+    const waiting = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(expired()), budget);
+    });
+    const run = (session.screencastOp ?? Promise.resolve()).then(() => {
+      clearTimeout(timer);
+      if (this.getState(tabId) !== session) throw new Error(`Debugger detached from tab ${tabId}.`);
+      return change(timeLeft);
+    });
+    // Timing out a waiter must not let the next call overtake the current one.
+    session.screencastOp = run.catch(() => undefined);
+    return Promise.race([run, waiting]);
   }
 
   /**
@@ -255,18 +293,32 @@ class CDPSessionManager {
     params?: object,
     options?: SendCommandOptions,
   ): Promise<void> {
-    const users = this.screencasts.get(tabId) ?? new Set<OwnerTag>();
-    const running = users.size > 0;
-    users.add(owner);
-    this.screencasts.set(tabId, users);
-    if (running && !params) return;
-    try {
-      if (running) await this.sendCommand(tabId, 'Page.stopScreencast', undefined, options);
-      await this.sendCommand(tabId, 'Page.startScreencast', params ?? ANY_FRAMES, options);
-    } catch (error) {
-      users.delete(owner);
-      throw error;
+    const shared = this.screencasts.get(tabId);
+    if (shared?.size && !params) {
+      // Nothing to ask of Chrome, so no waiting behind a change that may hang.
+      shared.add(owner);
+      return;
     }
+    return this.changeScreencast(tabId, options, async (timeLeft) => {
+      const initial = timeLeft();
+      const users = this.screencasts.get(tabId) ?? new Set<OwnerTag>();
+      const running = users.size > 0;
+      if (running && params) {
+        await this.sendCommand(tabId, 'Page.stopScreencast', undefined, initial);
+        if (this.screencasts.get(tabId) !== users) {
+          throw new Error(`Debugger detached from tab ${tabId}.`);
+        }
+      }
+      users.add(owner);
+      this.screencasts.set(tabId, users);
+      if (running && !params) return;
+      try {
+        await this.sendCommand(tabId, 'Page.startScreencast', params ?? ANY_FRAMES, timeLeft());
+      } catch (error) {
+        if (this.screencasts.get(tabId) === users) this.screencasts.delete(tabId);
+        throw error;
+      }
+    });
   }
 
   /** Whether the frames of the tab's screencast are meant for this owner too. */
@@ -280,13 +332,20 @@ class CDPSessionManager {
     owner: OwnerTag,
     options?: SendCommandOptions,
   ): Promise<void> {
-    const users = this.screencasts.get(tabId);
-    users?.delete(owner);
-    if (users && users.size > 0) return;
-    this.screencasts.delete(tabId);
-    // It ended with the session, and a command would attach the debugger again.
     if (!this.isAttached(tabId)) return;
-    await this.sendCommand(tabId, 'Page.stopScreencast', undefined, options);
+    const shared = this.screencasts.get(tabId);
+    if (shared && shared.size > 1) {
+      shared.delete(owner);
+      return;
+    }
+    return this.changeScreencast(tabId, options, async (timeLeft) => {
+      const initial = timeLeft();
+      const users = this.screencasts.get(tabId);
+      users?.delete(owner);
+      if (users && users.size > 0) return;
+      this.screencasts.delete(tabId);
+      await this.sendCommand(tabId, 'Page.stopScreencast', undefined, initial);
+    });
   }
 
   private sendWithTimeout<T>(

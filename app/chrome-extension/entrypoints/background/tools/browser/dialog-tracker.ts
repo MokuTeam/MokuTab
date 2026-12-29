@@ -586,6 +586,8 @@ async function armBeforeUnloadGuardOnAttachedTab(tabId: number): Promise<void> {
 /** Arm the dialog watch on a tab (idempotent). Never throws. */
 export async function ensureDialogWatch(tabId: number): Promise<void> {
   watchedForDialog.delete(tabId);
+  // The old idle timer can expire while Page.enable is in flight.
+  cancelWatchTimer(tabId);
   try {
     await attachWatch(tabId);
     // Enable while the page still answers; do not hang on a page that does not.
@@ -600,7 +602,8 @@ export async function ensureDialogWatch(tabId: number): Promise<void> {
     // Watch unavailable: dialogs are still reported by
     // pingTab/probeDialog, just not answerable by us.
   }
-  scheduleWatchRelease(tabId);
+  // A hand-back and a dialog answer meanwhile may have set a shorter timer.
+  if (watching.has(tabId) && !watchTimers.has(tabId)) scheduleWatchRelease(tabId);
 }
 
 /**

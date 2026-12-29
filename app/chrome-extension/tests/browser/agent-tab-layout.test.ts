@@ -156,8 +156,12 @@ describe('an agent tab without a size', () => {
     vi.useFakeTimers();
     try {
       const both = Promise.all([layOutAgentTab(a.tabId), layOutAgentTab(b.tabId)]);
-      await vi.advanceTimersByTimeAsync(10_000);
+      // The outer 10 s limit alone would let the second tab minimize the window.
+      await vi.advanceTimersByTimeAsync(5_000);
+      const updates = chromeAny.windows.update.mock.calls.map(([, change]: any[]) => change.state);
+      await vi.advanceTimersByTimeAsync(5_000);
       await both;
+      if (stuck === 'normal') expect(updates.slice(0, 2)).toEqual(['normal', 'minimized']);
     } finally {
       vi.useRealTimers();
     }
