@@ -385,7 +385,7 @@ async function waitDomQuiet(
  * has focus. A selected tab in an unfocused (often covered) agents window is
  * not: Chrome treats it as hidden, which is exactly the leased-tab case.
  */
-async function pageInFront(tab: chrome.tabs.Tab): Promise<boolean> {
+export async function pageInFront(tab: chrome.tabs.Tab): Promise<boolean> {
   if (!tab.active) return false;
   try {
     const win = await chrome.windows.get(tab.windowId);

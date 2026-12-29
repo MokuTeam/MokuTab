@@ -83,38 +83,39 @@ if (window.__CLICK_HELPER_INITIALIZED__) {
         clickX = coordinates.x;
         clickY = coordinates.y;
 
-        element = document.elementFromPoint(clickX, clickY);
-
-        if (element) {
-          const rect = element.getBoundingClientRect();
-          elementInfo = {
-            tagName: element.tagName,
-            id: element.id,
-            className: element.className,
-            text: element.textContent?.trim().substring(0, 100) || '',
-            href: element.href || null,
-            type: element.type || null,
-            isVisible: true,
-            rect: {
-              x: rect.x,
-              y: rect.y,
-              width: rect.width,
-              height: rect.height,
-              top: rect.top,
-              right: rect.right,
-              bottom: rect.bottom,
-              left: rect.left,
-            },
-            clickMethod: 'coordinates',
-            clickPosition: { x: clickX, y: clickY },
-          };
-        } else {
-          elementInfo = {
-            clickMethod: 'coordinates',
-            clickPosition: { x: clickX, y: clickY },
-            warning: 'No element found at the specified coordinates',
+        const hit = document.elementFromPoint(clickX, clickY);
+        if (!hit) return { error: 'No element at the click coordinates.' };
+        element = innerElementAt(hit, clickX, clickY);
+        if (element.tagName === 'IFRAME' || element.tagName === 'FRAME') {
+          return {
+            error:
+              'Cannot click inside a frame by coordinates. Nothing was clicked. ' +
+              'If the frame works on its own, open its URL with chrome_lease_tab and use a selector there.',
           };
         }
+        options.composed = element !== hit;
+        const rect = element.getBoundingClientRect();
+        elementInfo = {
+          tagName: element.tagName,
+          id: element.id,
+          className: element.className,
+          text: element.textContent?.trim().substring(0, 100) || '',
+          href: element.href || null,
+          type: element.type || null,
+          isVisible: true,
+          rect: {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+            left: rect.left,
+          },
+          clickMethod: 'coordinates',
+          clickPosition: { x: clickX, y: clickY },
+        };
       } else {
         element = document.querySelector(selector);
         if (!element) {
@@ -177,19 +178,7 @@ if (window.__CLICK_HELPER_INITIALIZED__) {
         });
       }
 
-      if (
-        element &&
-        (elementInfo.clickMethod === 'selector' || elementInfo.clickMethod === 'ref')
-      ) {
-        if (double) {
-          dispatchClickSequence(element, clickX, clickY, options, true);
-        } else {
-          dispatchClickSequence(element, clickX, clickY, options, false);
-        }
-      } else {
-        if (double) simulateDoubleClick(clickX, clickY, options);
-        else simulateClick(clickX, clickY, options);
-      }
+      dispatchClickSequence(element, clickX, clickY, options, double);
 
       // Wait for navigation if needed
       let navigationOccurred = false;
@@ -208,26 +197,6 @@ if (window.__CLICK_HELPER_INITIALIZED__) {
         error: `Error clicking element: ${error.message}`,
       };
     }
-  }
-
-  /**
-   * Simulate a mouse click at specific coordinates
-   * @param {number} x - X coordinate relative to the viewport
-   * @param {number} y - Y coordinate relative to the viewport
-   */
-  function simulateClick(x, y, options = {}) {
-    const element = document.elementFromPoint(x, y);
-    if (!element) return;
-    dispatchClickSequence(element, x, y, options, false);
-  }
-
-  /**
-   * Simulate a double click sequence at specific coordinates
-   */
-  function simulateDoubleClick(x, y, options = {}) {
-    const element = document.elementFromPoint(x, y);
-    if (!element) return;
-    dispatchClickSequence(element, x, y, options, true);
   }
 
   /**
@@ -250,6 +219,7 @@ if (window.__CLICK_HELPER_INITIALIZED__) {
     return {
       bubbles,
       cancelable,
+      composed: !!options.composed,
       altKey,
       ctrlKey,
       metaKey,

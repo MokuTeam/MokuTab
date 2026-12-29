@@ -38,7 +38,7 @@ class ClickTool extends BaseBrowserToolExecutor {
   /**
    * Execute click operation
    */
-  async execute(args: ClickToolParams): Promise<ToolResult> {
+  async execute(args: ClickToolParams, onInjectionFailure?: () => void): Promise<ToolResult> {
     const {
       selector,
       selectorType = 'css',
@@ -99,7 +99,12 @@ class ClickTool extends BaseBrowserToolExecutor {
         }
       }
 
-      await this.injectContentScript(tab.id, ['inject-scripts/click-helper.js']);
+      try {
+        await this.injectContentScript(tab.id, ['inject-scripts/click-helper.js']);
+      } catch (error) {
+        onInjectionFailure?.();
+        throw error;
+      }
 
       // Send click message to content script, then wait for what it caused
       const clickTabId = tab.id;

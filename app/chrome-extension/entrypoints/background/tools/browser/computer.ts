@@ -10,6 +10,7 @@ import {
   appendPageReport,
   assertNoOpenDialog,
   dialogOpenedReply,
+  pageInFront,
   runWithSettle,
   type PageReport,
 } from './settle';
@@ -536,20 +537,23 @@ class ComputerTool extends BaseBrowserToolExecutor {
           if (stale) return stale;
         }
         const coord = project(params.coordinates)!;
-        // Prefer DOM path via existing click tool
-        const domResult = await clickTool.execute({
-          tabId: tab.id,
-          settle: false,
-          coordinates: coord,
-          waitForNavigation: false,
-          timeout: TIMEOUTS.DEFAULT_WAIT * 5,
-          button: params.action === 'right_click' ? 'right' : 'left',
-          modifiers: params.modifiers,
-        });
-        if (!domResult.isError) {
-          return domResult; // Standardized response from click tool
-        }
-        // Fallback to CDP if DOM failed
+        let injectionFailed = false;
+        const domResult = await clickTool.execute(
+          {
+            tabId: tab.id,
+            settle: false,
+            coordinates: coord,
+            waitForNavigation: false,
+            timeout: TIMEOUTS.DEFAULT_WAIT * 5,
+            button: params.action === 'right_click' ? 'right' : 'left',
+            modifiers: params.modifiers,
+          },
+          () => {
+            injectionFailed = true;
+          },
+        );
+        // After injection the helper may already have clicked, or deliberately refused.
+        if (!injectionFailed) return domResult;
         try {
           await CDPHelper.attach(tab.id);
           const button: MouseButton = params.action === 'right_click' ? 'right' : 'left';
@@ -677,6 +681,34 @@ class ComputerTool extends BaseBrowserToolExecutor {
             return null;
           })();
           if (stale) return stale;
+        }
+        // A newly focused cross-site frame can miss the first press until Chrome paints it.
+        if (!(await pageInFront(tab))) {
+          const [hit] = await chrome.scripting
+            .executeScript({
+              target: { tabId: tab.id },
+              func: (x: number, y: number) => {
+                const el = document.elementFromPoint(x, y);
+                if (!el) return false;
+                if (!(el instanceof HTMLIFrameElement) || el.contentDocument) return true;
+                return new Promise<boolean>((resolve) => {
+                  const timer = setTimeout(() => resolve(false), 1000);
+                  requestAnimationFrame(() =>
+                    requestAnimationFrame(() => {
+                      clearTimeout(timer);
+                      resolve(true);
+                    }),
+                  );
+                });
+              },
+              args: [Math.round(coord.x), Math.round(coord.y)],
+            })
+            .catch(() => []);
+          if (hit?.result === false) {
+            return createErrorResponse(
+              'No rendered target at the click coordinates. Nothing was clicked.',
+            );
+          }
         }
         try {
           await CDPHelper.attach(tab.id);

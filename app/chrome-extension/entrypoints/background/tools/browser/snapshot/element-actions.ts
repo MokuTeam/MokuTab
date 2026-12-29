@@ -259,14 +259,22 @@ function optionsPreview(options: ElementInfo['options'], max = 30): string {
 // Click
 // ---------------------------------------------------------------------------
 
-const HIT_FN = `function(hit){
+export const HIT_FN = `function(hit){
   var self = this;
+  // Chrome resolves ::before and ::after to a CSSPseudoElement, not a Node.
+  if (!hit.nodeType && hit.element) hit = hit.element;
   var contains = function(a, b){
     var n = b; var guard = 0;
     while (n && guard++ < 1000) {
       if (n === a) return true;
       if (n.nodeType === 9) { var w = n.defaultView; n = w && w.frameElement ? w.frameElement : null; continue; }
       n = n.parentNode || n.host || null;
+    }
+    // assignedSlot is null from outside a closed shadow root.
+    var slots = a.querySelectorAll ? a.querySelectorAll('slot') : [];
+    for (var i = 0; i < slots.length; i++) {
+      var nodes = slots[i].assignedNodes({ flatten: true });
+      if (nodes.some(function(node){ return contains(node, b); })) return true;
     }
     return false;
   };
@@ -293,17 +301,21 @@ interface ClickPoint {
   y: number;
   /** The whole box lies outside the viewport: a CDP click there lands on nothing. */
   offscreen?: boolean;
+  scrollX?: number;
+  scrollY?: number;
 }
 
 /** Visible viewport size in CSS pixels, or null when Chrome does not say. */
-async function viewportSize(tabId: number): Promise<{ w: number; h: number } | null> {
+async function viewportSize(tabId: number) {
   try {
     const m = await sendCommand<any>(tabId, 'Page.getLayoutMetrics');
     const vp =
       m?.cssVisualViewport ?? m?.visualViewport ?? m?.cssLayoutViewport ?? m?.layoutViewport;
     const w = Number(vp?.clientWidth);
     const h = Number(vp?.clientHeight);
-    return w > 0 && h > 0 ? { w, h } : null;
+    return w > 0 && h > 0
+      ? { w, h, scrollX: Number(vp?.pageX) || 0, scrollY: Number(vp?.pageY) || 0 }
+      : null;
   } catch {
     return null;
   }
@@ -346,30 +358,26 @@ async function clickPoint(tabId: number, backendNodeId: number): Promise<ClickPo
   if (x1 <= x0 || y1 <= y0) {
     return { x: (best.minX + best.maxX) / 2, y: (best.minY + best.maxY) / 2, offscreen: true };
   }
-  return { x: (x0 + x1) / 2, y: (y0 + y1) / 2 };
+  return { x: (x0 + x1) / 2, y: (y0 + y1) / 2, scrollX: vp.scrollX, scrollY: vp.scrollY };
 }
 
-/** Marker: Chrome could not say what is at the point, so coverage is unknown. */
-const COVER_UNKNOWN = Symbol('cover-unknown');
+interface HitResult {
+  ok: boolean;
+  cover?: string;
+}
 
-/** What covers the element at the point, null when the element gets the click, COVER_UNKNOWN when it cannot be told. */
-async function coveredBy(
+async function checkHit(
   tabId: number,
   target: { backendNodeId: number; objectId: string },
-  point: { x: number; y: number },
-): Promise<string | null | typeof COVER_UNKNOWN> {
-  let hit: any;
-  try {
-    hit = await sendCommand<any>(tabId, 'DOM.getNodeForLocation', {
-      x: Math.round(point.x),
-      y: Math.round(point.y),
-      includeUserAgentShadowDOM: true,
-      ignorePointerEventsNone: true,
-    });
-  } catch {
-    return COVER_UNKNOWN;
-  }
-  if (!hit?.backendNodeId || hit.backendNodeId === target.backendNodeId) return null;
+  point: ClickPoint,
+): Promise<HitResult> {
+  // getNodeForLocation takes document coordinates, quads and mouse input use the viewport.
+  const hit = await sendCommand<any>(tabId, 'DOM.getNodeForLocation', {
+    x: Math.round(point.x + (point.scrollX ?? 0)),
+    y: Math.round(point.y + (point.scrollY ?? 0)),
+    includeUserAgentShadowDOM: true,
+  });
+  if (hit?.backendNodeId === target.backendNodeId) return { ok: true };
   let hitObjectId: string | undefined;
   try {
     const r = await sendCommand<any>(tabId, 'DOM.resolveNode', {
@@ -379,11 +387,8 @@ async function coveredBy(
   } catch {
     hitObjectId = undefined;
   }
-  if (!hitObjectId) return null;
-  const res = await callOn<{ ok: boolean; cover?: string }>(tabId, target.objectId, HIT_FN, [
-    { objectId: hitObjectId },
-  ]);
-  return res?.ok ? null : (res?.cover ?? 'another element');
+  if (!hitObjectId) throw new Error('Could not check for a cover; nothing was clicked.');
+  return callOn<HitResult>(tabId, target.objectId, HIT_FN, [{ objectId: hitObjectId }]);
 }
 
 /**
@@ -503,11 +508,9 @@ async function clickNode(
     // A CDP click outside the viewport lands on nothing; never report one.
     return domClick('the element is outside the viewport');
   }
-  const cover = await coveredBy(tabId, target, point);
-  if (cover === COVER_UNKNOWN) {
-    return domClick('could not verify the element is uncovered');
-  }
-  if (cover) {
+  const hit = await checkHit(tabId, target, point);
+  if (!hit.ok) {
+    const cover = hit.cover ?? 'another element';
     throw new Error(
       `${label.replace(/^(double-)?clicked /, '')} is covered by ${cover} at (${Math.round(point.x)}, ${Math.round(point.y)}); ` +
         'nothing was clicked. Close or move what covers it, or act on that element instead.',
