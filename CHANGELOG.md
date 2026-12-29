@@ -4,6 +4,12 @@ All notable changes to MokuTab, called WorkatoMCP before 2.0. Versions refer to 
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions. Dates are the commit dates of the corresponding release.
 
+## Unreleased
+
+### Fixed
+
+- **Clicks by `uid` are no longer refused as "covered" by decoration.** `chrome_snapshot_click`, `chrome_act` and `chrome_snapshot_fill` took a `::before` or `::after` of the button itself, and any layer with `pointer-events: none`, for something in the way, although a real click goes through. The error now also names a pseudo-element that does cover the element.
+
 ## bridge 2.16.2 · shared 2.16.2 (2026-12-28)
 
 ### Fixed

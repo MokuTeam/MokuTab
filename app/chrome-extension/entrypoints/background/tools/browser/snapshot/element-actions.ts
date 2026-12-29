@@ -259,8 +259,13 @@ function optionsPreview(options: ElementInfo['options'], max = 30): string {
 // Click
 // ---------------------------------------------------------------------------
 
-const HIT_FN = `function(hit){
+/** Page side of coveredBy: does a click that lands on `hit` reach `this`? */
+export const HIT_FN = `function(hit){
   var self = this;
+  // A ::before or ::after arrives as a CSSPseudoElement, which is no Node: its
+  // clicks go to the element it belongs to.
+  var pseudo = '';
+  if (!hit.nodeType && hit.element) { pseudo = hit.type || ''; hit = hit.element; }
   var contains = function(a, b){
     var n = b; var guard = 0;
     while (n && guard++ < 1000) {
@@ -282,6 +287,7 @@ const HIT_FN = `function(hit){
     if (el.id) d += '#' + el.id;
     var cls = (typeof el.className === 'string' ? el.className : '').trim().split(/\\s+/).filter(Boolean).slice(0, 2);
     if (cls.length) d += '.' + cls.join('.');
+    d += pseudo;
     var t = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 40);
     if (t) d += ' "' + t + '"';
   }
@@ -364,7 +370,8 @@ async function coveredBy(
       x: Math.round(point.x),
       y: Math.round(point.y),
       includeUserAgentShadowDOM: true,
-      ignorePointerEventsNone: true,
+      // Not ignorePointerEventsNone: a layer with pointer-events: none lets the
+      // click through, so it covers nothing.
     });
   } catch {
     return COVER_UNKNOWN;
