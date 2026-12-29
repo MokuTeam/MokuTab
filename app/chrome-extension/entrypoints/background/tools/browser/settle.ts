@@ -32,6 +32,7 @@ import {
   probeDialog,
   watchDuringCall,
 } from './dialog-tracker';
+import { backgroundLinkListeners } from './background-link';
 import { takenByPersonErrorPayload } from '../../held-tabs';
 
 export interface PageReport {
@@ -201,7 +202,7 @@ function watchTab(tabId: number): NavigationWatch {
   let committed = false;
   let finished = false;
   let target: string | undefined;
-  const created: chrome.tabs.Tab[] = [];
+  const created = new Map<number, chrome.tabs.Tab>();
 
   const onBefore = (d: chrome.webNavigation.WebNavigationParentedCallbackDetails) => {
     if (d.tabId !== tabId || d.frameId !== 0) return;
@@ -232,7 +233,7 @@ function watchTab(tabId: number): NavigationWatch {
     }
   };
   const onCreated = (tab: chrome.tabs.Tab) => {
-    if (tab.openerTabId === tabId && typeof tab.id === 'number') created.push(tab);
+    if (tab.openerTabId === tabId && typeof tab.id === 'number') created.set(tab.id, tab);
   };
 
   const wn = chrome.webNavigation;
@@ -242,6 +243,7 @@ function watchTab(tabId: number): NavigationWatch {
   wn?.onErrorOccurred?.addListener(onError);
   chrome.tabs.onUpdated.addListener(onUpdated);
   chrome.tabs.onCreated.addListener(onCreated);
+  backgroundLinkListeners.add(onCreated);
 
   return {
     started: () => started,
@@ -249,7 +251,10 @@ function watchTab(tabId: number): NavigationWatch {
     finished: () => finished,
     targetUrl: () => target,
     newTabs: () =>
-      created.map((t) => ({ tabId: t.id as number, url: t.pendingUrl || t.url || '' })),
+      [...created.values()].map((t) => ({
+        tabId: t.id as number,
+        url: t.pendingUrl || t.url || '',
+      })),
     stop: () => {
       wn?.onBeforeNavigate?.removeListener(onBefore);
       wn?.onCommitted?.removeListener(onCommitted);
@@ -257,6 +262,7 @@ function watchTab(tabId: number): NavigationWatch {
       wn?.onErrorOccurred?.removeListener(onError);
       chrome.tabs.onUpdated.removeListener(onUpdated);
       chrome.tabs.onCreated.removeListener(onCreated);
+      backgroundLinkListeners.delete(onCreated);
     },
   };
 }

@@ -9,6 +9,7 @@
  * Runtime.callFunctionOn, so none of them is serialized by the bundler.
  */
 
+import { withBackgroundLink } from '../background-link';
 import { keyEvents, resolveKey } from '../key-events';
 import { ensureAttached, sendCommand } from './debugger-session';
 import { getAllAxNodes, getFrames, UNKNOWN_LOADER } from './capture';
@@ -18,6 +19,7 @@ import { axIdentity, ROW_ROLES } from './ax-tree-formatter';
 
 export interface ResolvedElement {
   uid: number;
+  childFrameUrl?: string;
   backendNodeId: number;
   objectId: string;
 }
@@ -105,8 +107,9 @@ export async function resolveElement(tabId: number, uid: unknown): Promise<Resol
   }
   await ensureAttached(tabId);
   const ref = await lookupUid(tabId, uid);
+  let childFrameUrl: string | undefined;
   if (ref.loaderId !== UNKNOWN_LOADER) {
-    let frames: Array<{ frameId: string; loaderId: string }> = [];
+    let frames: Awaited<ReturnType<typeof getFrames>> = [];
     try {
       frames = await getFrames(tabId);
     } catch {
@@ -118,6 +121,7 @@ export async function resolveElement(tabId: number, uid: unknown): Promise<Resol
         forgetUid(tabId, uid);
         throw gone(uid, 'the page navigated');
       }
+      if (frame.depth > 0) childFrameUrl = frame.url;
     }
   }
   let objectId: string | undefined;
@@ -149,7 +153,7 @@ export async function resolveElement(tabId: number, uid: unknown): Promise<Resol
         'call chrome_snapshot again. Nothing was done.',
     );
   }
-  return { uid, backendNodeId: ref.backendNodeId, objectId };
+  return { uid, backendNodeId: ref.backendNodeId, objectId, childFrameUrl };
 }
 
 function shownIdentity(role: string, name: string): string {
@@ -443,6 +447,8 @@ async function dispatchClick(
   tabId: number,
   point: { x: number; y: number },
   double: boolean,
+  frameId: number | null,
+  localPoint: ClickPoint,
 ): Promise<void> {
   const { x, y } = point;
   await sendCommand(tabId, 'Input.dispatchMouseEvent', {
@@ -461,21 +467,24 @@ async function dispatchClick(
       buttons: 1,
       clickCount: c,
     });
-    await sendCommand(tabId, 'Input.dispatchMouseEvent', {
-      type: 'mouseReleased',
-      x,
-      y,
-      button: 'left',
-      buttons: 0,
-      clickCount: c,
-    });
+    const release = () =>
+      sendCommand(tabId, 'Input.dispatchMouseEvent', {
+        type: 'mouseReleased',
+        x,
+        y,
+        button: 'left',
+        buttons: 0,
+        clickCount: c,
+      });
+    if (double || frameId === null) await release();
+    else await withBackgroundLink(tabId, localPoint, release, frameId);
   }
 }
 
 /** Real click on a resolved node. Throws when it is covered. */
 async function clickNode(
   tabId: number,
-  target: { backendNodeId: number; objectId: string },
+  target: { backendNodeId: number; objectId: string; childFrameUrl?: string },
   label: string,
   double = false,
 ): Promise<string> {
@@ -493,15 +502,25 @@ async function clickNode(
     );
     return `${label} (used a JS click: the element has no visible box)`;
   }
+  // CDP and webNavigation use different frame ids. Never guess between identical URLs.
+  let frameId: number | null = 0;
+  if (target.childFrameUrl !== undefined && !double) {
+    const frames = await chrome.webNavigation.getAllFrames({ tabId }).catch(() => null);
+    const matches = frames?.filter((f) => f.frameId !== 0 && f.url === target.childFrameUrl);
+    frameId = matches?.length === 1 ? matches[0].frameId : null;
+  }
   const domClick = async (why: string): Promise<string> => {
-    await callOn(
-      tabId,
-      target.objectId,
-      DOM_CLICK_FN,
-      [{ value: point.x }, { value: point.y }, { value: double }],
-      true,
-      true,
-    );
+    const click = () =>
+      callOn(
+        tabId,
+        target.objectId,
+        DOM_CLICK_FN,
+        [{ value: point.x }, { value: point.y }, { value: double }],
+        true,
+        true,
+      );
+    if (double || frameId === null) await click();
+    else await withBackgroundLink(tabId, { ...point, dom: true }, click, frameId);
     return `${label} (${why}: sent DOM events)`;
   };
   if (point.offscreen) {
@@ -520,7 +539,15 @@ async function clickNode(
     // Occluded page: CDP input is ignored, so fire the events on the element.
     return domClick('hidden tab');
   }
-  await dispatchClick(tabId, point, double);
+  // CDP dispatch uses top-level coordinates; the trusted event reports frame-local ones.
+  const localPoint = frameId
+    ? await callOn<ClickPoint>(
+        tabId,
+        target.objectId,
+        'function(){ var r = this.getBoundingClientRect(); return { x:r.left+r.width/2, y:r.top+r.height/2 }; }',
+      )
+    : point;
+  await dispatchClick(tabId, point, double, frameId, localPoint);
   return label;
 }
 

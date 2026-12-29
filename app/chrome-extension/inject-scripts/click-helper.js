@@ -182,7 +182,7 @@ if (window.__CLICK_HELPER_INITIALIZED__) {
 
       // Wait for navigation if needed
       let navigationOccurred = false;
-      if (waitForNavigation) {
+      if (waitForNavigation && !options.backgroundLinkTaken) {
         navigationOccurred = await navigationPromise;
       }
 
@@ -278,6 +278,7 @@ if (window.__CLICK_HELPER_INITIALIZED__) {
     const base = normalizeMouseOpts(x, y, options);
     const up = new MouseEvent('mouseup', base);
     const click = new MouseEvent('click', base);
+    if (options.backgroundLink) click.backgroundLink = options.backgroundLink;
     try {
       mouseDown(element, base);
     } catch {}
@@ -286,6 +287,7 @@ if (window.__CLICK_HELPER_INITIALIZED__) {
     } catch {}
     try {
       element.dispatchEvent(click);
+      if (click.backgroundLinkTaken) options.backgroundLinkTaken = true;
     } catch {}
     if (base.button === 2) {
       // right button contextmenu
@@ -360,6 +362,7 @@ if (window.__CLICK_HELPER_INITIALIZED__) {
         request.ref,
         !!request.double,
         {
+          backgroundLink: request.backgroundLink,
           button: request.button,
           bubbles: request.bubbles,
           cancelable: request.cancelable,
