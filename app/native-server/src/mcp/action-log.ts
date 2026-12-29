@@ -948,7 +948,6 @@ export class ActionLog {
   private pending: QueuedLine[] = [];
   private drainPromise: Promise<void> | null = null;
   private deferredCount = 0;
-  private deferredWaiters: Array<() => void> = [];
   private currentDir: string | null = null;
   private currentDay: string | null = null;
   private currentDayBytes = 0;
@@ -1002,9 +1001,6 @@ export class ActionLog {
           this.reportError('build', err?.message || String(err));
         } finally {
           this.deferredCount -= 1;
-          if (this.deferredCount === 0 && this.deferredWaiters.length > 0) {
-            for (const resolve of this.deferredWaiters.splice(0)) resolve();
-          }
         }
       });
       timer.unref?.();
@@ -1017,7 +1013,8 @@ export class ActionLog {
   async flush(): Promise<void> {
     while (this.deferredCount > 0 || this.drainPromise) {
       if (this.deferredCount > 0) {
-        await new Promise<void>((resolve) => this.deferredWaiters.push(resolve));
+        // record() unrefs its callbacks, so flush needs a referenced immediate to wake the loop.
+        await new Promise<void>((resolve) => setImmediate(resolve));
       }
       if (this.drainPromise) {
         await this.drainPromise;
