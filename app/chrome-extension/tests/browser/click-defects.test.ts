@@ -1,9 +1,15 @@
 import { readFileSync } from 'node:fs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import {
+  registerAgentTab,
+  setAgentWindowId,
+  unregisterAgentTab,
+} from '@/entrypoints/background/agent-tab-registry';
 import { computerTool } from '@/entrypoints/background/tools/browser/computer';
 import { clickTool } from '@/entrypoints/background/tools/browser/interaction';
 import { clickUid, HIT_FN } from '@/entrypoints/background/tools/browser/snapshot/element-actions';
+import { SnapshotClickTool } from '@/entrypoints/background/tools/browser/snapshot/handlers';
 import {
   assignUid,
   getTabUids,
@@ -49,7 +55,7 @@ describe('HIT_FN: what counts as the element itself', () => {
     const cover = el('div', document.body, 'cover');
     const r = run(button, pseudo(cover));
     expect(r.ok).toBe(false);
-    expect(r.cover).toContain('div#cover');
+    expect(r.cover).toBe('div#cover::before');
   });
 
   it.each(['open', 'closed'] as const)(
@@ -146,6 +152,27 @@ beforeEach(() => {
   chromeAny.tabs.sendMessage = vi.fn(async () => ({ success: true, status: 'pong' }));
   chromeAny.scripting = { executeScript: vi.fn().mockResolvedValue([{ result: 1 }]) };
   chromeAny.windows = { get: vi.fn().mockResolvedValue({ id: 1, focused: true }) };
+});
+
+it('chrome_snapshot_click names the missed link without asking for another click', async () => {
+  setAgentWindowId(1);
+  registerAgentTab(tab);
+  try {
+    const uid = assignUid(await getTabUids(tab), 'main', 'unknown', 99);
+    const url = 'https://example.com/next';
+    chromeAny.windows.get.mockResolvedValueOnce({ state: 'minimized' });
+    chromeAny.scripting.executeScript
+      .mockResolvedValueOnce([{ documentId: 'doc' }])
+      .mockResolvedValueOnce([{ result: { url, hop: 'blob:https://example.com/0' } }]);
+    const result = await SnapshotClickTool.execute({ tabId: tab, uid, settle: false });
+    expect(result.isError).toBe(false);
+    expect(textOf(result)).toContain(`clicked uid=${uid}`);
+    expect(textOf(result)).toContain('Do not click again');
+    expect(textOf(result)).toContain(url);
+  } finally {
+    unregisterAgentTab(tab);
+    setAgentWindowId(null);
+  }
 });
 
 describe('uid click on a scrolled page', () => {

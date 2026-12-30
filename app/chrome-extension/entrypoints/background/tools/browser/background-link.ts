@@ -1,3 +1,4 @@
+import { sanitizeText } from '@/utils/output-sanitizer';
 import { getCachedAgentWindowId } from '../../agent-tab-registry';
 import { isAgentTab } from './dialog-tracker';
 
@@ -9,22 +10,27 @@ interface Point {
 
 type LinkClick = MouseEvent & { backgroundLink?: string; backgroundLinkTaken?: boolean };
 
-type LinkWindow = typeof window & { [key: string]: () => string | undefined };
+interface TakenLink {
+  url: string;
+  hop: string;
+}
+
+type LinkWindow = typeof window & { [key: string]: () => TakenLink | undefined };
 
 // Isolated world only. A DOM snapshot click uses element.click() at (0, 0),
 // so identify its target from the mouseup immediately before it.
-function watchLinkInPage(key: string, point: Point | null): string {
+function watchLinkInPage(key: string, point: Point | null): void {
   const controller = new AbortController();
   const { signal } = controller;
   const replyLimit = 120000;
   const watchLimit = 2000;
   const expires = performance.now() + watchLimit;
-  let url: string | undefined;
+  let taken: TakenLink | undefined;
   const finish = () => {
     controller.abort();
     clearTimeout(timer);
     delete (window as LinkWindow)[key];
-    return url;
+    return taken;
   };
   let timer = setTimeout(finish, watchLimit);
   (window as LinkWindow)[key] = finish;
@@ -52,16 +58,37 @@ function watchLinkInPage(key: string, point: Point | null): string {
     if (point.dom) return !event.isTrusted && up && up === event.composedPath()[0];
     return event.isTrusted && atPoint(event);
   }
+  // tabs.create navigates as if the address was typed: Chrome then sends Strict
+  // cookies even to another site at the end of a redirect. This step on the way
+  // has the origin of the page, so Chrome judges the rest like a click there.
+  // A refresh works under any content security policy of the page.
+  function hop(url: string): string {
+    const address = url.replaceAll('&', '&amp;').replaceAll('"', '&quot;');
+    const html = `<!doctype html><meta http-equiv="refresh" content="0;url=${address}">`;
+    return URL.createObjectURL(new Blob([html], { type: 'text/html' }));
+  }
   function destination(event: MouseEvent) {
-    const link = event
-      .composedPath()
-      .find(
-        (node) =>
-          node instanceof HTMLAnchorElement ||
-          node instanceof HTMLAreaElement ||
-          (node instanceof SVGElement && node.localName === 'a'),
-      );
-    if (!(link instanceof Element) || !link.isConnected) return;
+    let link: Element | undefined;
+    for (const node of event.composedPath()) {
+      if (
+        node instanceof HTMLAnchorElement ||
+        node instanceof HTMLAreaElement ||
+        (node instanceof SVGElement && node.localName === 'a')
+      ) {
+        link = node;
+        break;
+      }
+      if (!(node instanceof HTMLElement)) continue;
+      // Canceling the link would also cancel the control's own activation.
+      if (node.matches('input, button, select, textarea, summary, label')) return;
+      // Chrome's built-in summary and media controls expose only the host.
+      if (node instanceof HTMLDetailsElement && !node.querySelector(':scope > summary')) return;
+      if (node instanceof HTMLMediaElement && node.controls) return;
+      // A closed root hides its controls from the composed path.
+      const root = chrome.dom?.openOrClosedShadowRoot(node) as ShadowRoot | null;
+      if (root?.mode === 'closed') return;
+    }
+    if (!link?.isConnected || (link instanceof HTMLElement && link.isContentEditable)) return;
     const target =
       link.getAttribute('target') || document.querySelector('base[target]')?.getAttribute('target');
     if (target?.toLowerCase() !== '_blank') return;
@@ -80,7 +107,7 @@ function watchLinkInPage(key: string, point: Point | null): string {
     if (href === null || !URL.canParse(href, link.baseURI)) return;
     const dest = new URL(href, link.baseURI);
     if (!['http:', 'https:'].includes(dest.protocol) || dest.username || dest.password) return;
-    // Escaped it can be three times as long, and Chrome takes 2 MB.
+    // Longer than any real address: leave it to Chrome.
     if (dest.href.length > 500_000) return;
     return dest.href;
   }
@@ -107,9 +134,11 @@ function watchLinkInPage(key: string, point: Point | null): string {
           if (event.defaultPrevented || (point && !navigator.userActivation?.isActive)) return;
           const href = destination(event);
           if (!href) return;
+          taken = { url: href, hop: hop(href) };
           event.preventDefault();
-          url = href;
           event.backgroundLinkTaken = true;
+          // The document may disappear before the worker collects the link.
+          void chrome.runtime.sendMessage({ backgroundLinkTaken: key }).catch(() => {});
           // Keep the canceled navigation until the worker collects it.
           clearTimeout(timer);
           timer = setTimeout(finish, replyLimit);
@@ -119,7 +148,6 @@ function watchLinkInPage(key: string, point: Point | null): string {
     },
     { signal },
   );
-  return window.origin;
 }
 
 // Chrome fires tabs.onCreated before tabs.create applies openerTabId. Give
@@ -134,48 +162,71 @@ async function hiddenAgentWindow(tabId: number): Promise<number | null> {
   return tab.windowId;
 }
 
-// tabs.create navigates as if the address was typed, including Strict cookies.
-// A domain cookie accepted by Chrome proves a shared site without guessing suffixes.
-async function directNavigation(origin: string | undefined, url: string): Promise<boolean> {
-  const target = new URL(url);
-  if (origin === target.origin) return true;
-  if (!origin?.startsWith('https://') || target.protocol !== 'https:') return false;
-  const source = new URL(origin);
-  try {
-    const cookies = await chrome.cookies.getAll({ url });
-    return cookies.some(({ hostOnly, domain }) => {
-      const suffix = '.' + domain.replace(/^\./, '');
-      return (
-        hostOnly === false &&
-        ('.' + source.hostname).endsWith(suffix) &&
-        ('.' + target.hostname).endsWith(suffix)
-      );
-    });
-  } catch {
-    return false;
-  }
-}
-
+/** The same step for another site: Chrome sends no Strict cookies at all. */
 function crossSiteHop(url: string): string {
   const address = JSON.stringify(url).replaceAll('<', '\\u003c');
   return 'data:text/html,' + encodeURIComponent(`<script>location.replace(${address})</script>`);
 }
 
-function waitForHop(tabId: number): Promise<void> {
-  return new Promise((resolve) => {
-    const finish = () => {
-      clearTimeout(timer);
-      chrome.tabs.onUpdated.removeListener(onUpdated);
-      resolve();
-    };
-    const onUpdated = (id: number, change: chrome.tabs.TabChangeInfo) => {
-      if (id === tabId && /^https?:\/\//i.test(change.url ?? '')) finish();
-    };
-    const timer = setTimeout(finish, 1000);
-    chrome.tabs.onUpdated.addListener(onUpdated);
-    // The hop may already have committed before the listener was installed.
-    void chrome.tabs.get(tabId).then((tab) => onUpdated(tabId, { url: tab.url }), finish);
-  });
+/**
+ * Opens a tab on a hop and waits until it has left it, for a second at most.
+ * `failed` when Chrome could not show the hop at all.
+ */
+async function openHop(options: chrome.tabs.CreateProperties) {
+  const { onErrorOccurred } = chrome.webNavigation;
+  // The events of the new tab can come before tabs.create gives its id.
+  const ends = new Map<number, 'left' | 'failed'>();
+  let tabId: number | undefined;
+  let done = () => {};
+  const note = (id: number, end: 'left' | 'failed') => {
+    if (!ends.has(id)) ends.set(id, end);
+    if (id === tabId) done();
+  };
+  const onUpdated = (id: number, change: chrome.tabs.TabChangeInfo) => {
+    if (/^https?:\/\//i.test(change.url ?? '')) note(id, 'left');
+  };
+  const onRemoved = (id: number) => note(id, 'left');
+  const onError = (d: chrome.webNavigation.WebNavigationFramedErrorCallbackDetails) => {
+    if (d.frameId !== 0) return;
+    if (!d.url.startsWith('blob:')) note(d.tabId, 'left');
+    // Chrome also calls a hop aborted that the tab has just left.
+    else if (d.error !== 'net::ERR_ABORTED') note(d.tabId, 'failed');
+  };
+  chrome.tabs.onUpdated.addListener(onUpdated);
+  chrome.tabs.onRemoved.addListener(onRemoved);
+  onErrorOccurred.addListener(onError);
+  try {
+    const tab = await chrome.tabs.create(options);
+    tabId = tab.id;
+    if (tabId === undefined) return { tab, failed: false };
+    if (!ends.has(tabId)) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 1000);
+        done = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+      });
+    }
+    return { tab, failed: ends.get(tabId) === 'failed' };
+  } finally {
+    chrome.tabs.onUpdated.removeListener(onUpdated);
+    chrome.tabs.onRemoved.removeListener(onRemoved);
+    onErrorOccurred.removeListener(onError);
+  }
+}
+
+async function openBackgroundLink(tabId: number, windowId: number, link: TakenLink) {
+  if ((await hiddenAgentWindow(tabId)) !== windowId) return;
+  const options = { windowId, openerTabId: tabId, active: false };
+  const first = await openHop({ ...options, url: link.hop });
+  let { tab } = first;
+  if (first.failed && tab.id !== undefined) {
+    // The clicked page is gone, and its blob with it.
+    await chrome.tabs.remove(tab.id).catch(() => {});
+    ({ tab } = await openHop({ ...options, url: crossSiteHop(link.url) }));
+  }
+  return { ...tab, openerTabId: tabId, pendingUrl: link.url };
 }
 
 export async function withBackgroundLink<T>(
@@ -183,6 +234,7 @@ export async function withBackgroundLink<T>(
   point: Point | null,
   click: (key?: string) => Promise<T>,
   frameId = 0,
+  onMissed?: (message: string) => void,
 ): Promise<T> {
   const windowId = await hiddenAgentWindow(tabId).catch(() => null);
   if (windowId === null) return click();
@@ -196,6 +248,16 @@ export async function withBackgroundLink<T>(
     })
     .catch(() => []);
   if (!armed) return click();
+  let intercepted = false;
+  const onMessage = (
+    message: { backgroundLinkTaken?: string },
+    sender: chrome.runtime.MessageSender,
+  ) => {
+    if (message?.backgroundLinkTaken === key && sender.documentId === armed.documentId) {
+      intercepted = true;
+    }
+  };
+  chrome.runtime.onMessage.addListener(onMessage);
   try {
     return await click(key);
   } finally {
@@ -207,20 +269,19 @@ export async function withBackgroundLink<T>(
         args: [key],
       })
       .catch(() => []);
-    const url = taken?.result;
-    if (url && /^https?:\/\//i.test(url)) {
-      const direct = await directNavigation(armed.result, url);
-      if ((await hiddenAgentWindow(tabId)) === windowId) {
-        const tab = await chrome.tabs.create({
-          windowId,
-          openerTabId: tabId,
-          url: direct ? url : crossSiteHop(url),
-          active: false,
-        });
-        if (!direct && tab.id !== undefined) await waitForHop(tab.id);
-        for (const listener of backgroundLinkListeners)
-          listener({ ...tab, openerTabId: tabId, pendingUrl: url });
-      }
+    // A vanished document can fail collection before its message arrives.
+    if (!taken && !intercepted) await new Promise((resolve) => setTimeout(resolve, 100));
+    chrome.runtime.onMessage.removeListener(onMessage);
+    const link = taken?.result;
+    const tab = link && (await openBackgroundLink(tabId, windowId, link).catch(() => null));
+    if (tab) {
+      for (const listener of backgroundLinkListeners) listener(tab);
+    } else if (link || intercepted) {
+      onMissed?.(
+        'The click ran, but the link did not open in a new tab. ' +
+          'Do not click again; open the address if you need it' +
+          (link ? `: ${sanitizeText(link.url).text}` : '.'),
+      );
     }
   }
 }

@@ -266,6 +266,7 @@ function optionsPreview(options: ElementInfo['options'], max = 30): string {
 export const HIT_FN = `function(hit){
   var self = this;
   // Chrome resolves ::before and ::after to a CSSPseudoElement, not a Node.
+  var pseudo = !hit.nodeType && hit.element ? hit.type : '';
   if (!hit.nodeType && hit.element) hit = hit.element;
   var contains = function(a, b){
     var n = b; var guard = 0;
@@ -294,6 +295,7 @@ export const HIT_FN = `function(hit){
     if (el.id) d += '#' + el.id;
     var cls = (typeof el.className === 'string' ? el.className : '').trim().split(/\\s+/).filter(Boolean).slice(0, 2);
     if (cls.length) d += '.' + cls.join('.');
+    if (pseudo) d += pseudo;
     var t = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 40);
     if (t) d += ' "' + t + '"';
   }
@@ -449,6 +451,7 @@ async function dispatchClick(
   double: boolean,
   frameId: number | null,
   localPoint: ClickPoint,
+  onMissed: (message: string) => void,
 ): Promise<void> {
   const { x, y } = point;
   await sendCommand(tabId, 'Input.dispatchMouseEvent', {
@@ -477,7 +480,7 @@ async function dispatchClick(
         clickCount: c,
       });
     if (double || frameId === null) await release();
-    else await withBackgroundLink(tabId, localPoint, release, frameId);
+    else await withBackgroundLink(tabId, localPoint, release, frameId, onMissed);
   }
 }
 
@@ -509,6 +512,9 @@ async function clickNode(
     const matches = frames?.filter((f) => f.frameId !== 0 && f.url === target.childFrameUrl);
     frameId = matches?.length === 1 ? matches[0].frameId : null;
   }
+  const onMissed = (message: string) => {
+    label += `. ${message}`;
+  };
   const domClick = async (why: string): Promise<string> => {
     const click = () =>
       callOn(
@@ -520,7 +526,7 @@ async function clickNode(
         true,
       );
     if (double || frameId === null) await click();
-    else await withBackgroundLink(tabId, { ...point, dom: true }, click, frameId);
+    else await withBackgroundLink(tabId, { ...point, dom: true }, click, frameId, onMissed);
     return `${label} (${why}: sent DOM events)`;
   };
   if (point.offscreen) {
@@ -547,7 +553,7 @@ async function clickNode(
         'function(){ var r = this.getBoundingClientRect(); return { x:r.left+r.width/2, y:r.top+r.height/2 }; }',
       )
     : point;
-  await dispatchClick(tabId, point, double, frameId, localPoint);
+  await dispatchClick(tabId, point, double, frameId, localPoint, onMissed);
   return label;
 }
 

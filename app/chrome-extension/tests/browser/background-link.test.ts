@@ -19,9 +19,30 @@ const tab = {
   status: 'complete',
 };
 const click = () => clickTool.execute({ tabId: tab.id, coordinates: { x: 8, y: 9 } });
+/** Chrome tells every listener of an event. */
+const tell = (event: any, ...args: unknown[]) =>
+  event.addListener.mock.calls.forEach(([listener]: any[]) => listener(...args));
+const arrives = (id = 88) => tell(api.tabs.onUpdated, id, { url: link.href });
+const fails = () =>
+  tell(api.webNavigation.onErrorOccurred, {
+    tabId: 88,
+    frameId: 0,
+    url: 'blob:https://example.com/0',
+    error: 'net::ERR_FILE_NOT_FOUND',
+  });
 let win: any;
 let link: HTMLAnchorElement;
 let prevented: boolean;
+/** The pages on the way that the clicked page made, by address. */
+let hops: Map<string, string>;
+/** Where the tab that was created goes on to. */
+function goal(): string | undefined {
+  const { url } = api.tabs.create.mock.calls[0][0];
+  const html = new DOMParser().parseFromString(hops.get(url) ?? '', 'text/html');
+  return html
+    .querySelector<HTMLMetaElement>('meta[http-equiv=refresh]')
+    ?.content.replace('0;url=', '');
+}
 
 beforeEach(() => {
   __resetAgentTabRegistryForTest();
@@ -30,14 +51,32 @@ beforeEach(() => {
   tab.active = false;
   api.tabs.get = vi.fn(async () => tab);
   api.windows = { get: vi.fn(async () => ({ focused: true })) };
-  api.tabs.create = vi.fn(async () => ({ id: 88 }));
+  api.tabs.create = vi.fn(async () => {
+    arrives();
+    return { id: 88 };
+  });
+  api.tabs.remove = vi.fn(async () => {});
+  api.webNavigation.onErrorOccurred = { addListener: vi.fn(), removeListener: vi.fn() };
+  api.runtime.sendMessage = vi.fn().mockResolvedValue(undefined);
   api.debugger.getTargets = vi.fn().mockResolvedValue([]);
   const frame = document.createElement('iframe');
   document.body.append(frame);
   win = frame.contentWindow;
   win.chrome = api;
   Object.defineProperty(win, 'origin', { value: 'https://example.com', configurable: true });
-  api.cookies = { getAll: vi.fn().mockResolvedValue([]) };
+  hops = new Map();
+  win.Blob = class {
+    constructor(
+      readonly parts: string[],
+      readonly options: { type: string },
+    ) {}
+  };
+  win.URL.createObjectURL = (blob: { parts: string[]; options: { type: string } }) => {
+    expect(blob.options.type).toBe('text/html');
+    const url = `blob:${win.origin}/${hops.size}`;
+    hops.set(url, blob.parts.join(''));
+    return url;
+  };
   win.document.body.innerHTML =
     '<a target="_blank" href="https://example.com/next"><span>Go</span></a>';
   link = win.document.querySelector('a')!;
@@ -86,8 +125,9 @@ it('takes the final link after window handlers and reports the inactive tab', as
     windowId: 20,
     openerTabId: 72,
     active: false,
-    url: 'https://example.com/changed',
+    url: 'blob:https://example.com/0',
   });
+  expect(goal()).toBe('https://example.com/changed');
   expect(prevented).toBe(true);
   expect(result.opened_tab_ids).toEqual([88]);
   expect(JSON.parse((result.content[0] as any).text).page.new_tabs).toEqual([
@@ -153,6 +193,80 @@ it.each([
   expect(api.tabs.create).not.toHaveBeenCalled();
 });
 
+it('leaves a link that is editable to Chrome', async () => {
+  Object.defineProperty(link, 'isContentEditable', { value: true });
+  expect((await click()).isError).toBe(false);
+  expect(prevented).toBe(false);
+  expect(api.tabs.create).not.toHaveBeenCalled();
+});
+
+it.each([
+  '<input type="checkbox">',
+  '<input type="radio">',
+  '<input>',
+  '<select></select>',
+  '<textarea></textarea>',
+  '<button><span>Go</span></button>',
+  '<details><summary>More</summary></details>',
+  '<details>More</details>',
+  '<video controls></video>',
+  '<audio controls></audio>',
+  '<label for="box">Check</label>',
+])('leaves activation inside the link to Chrome: %s', async (html) => {
+  link.innerHTML = html;
+  const box = win.document.createElement('input');
+  box.type = 'checkbox';
+  box.id = 'box';
+  link.after(box);
+  const target = link.querySelector('span, summary') ?? link.firstElementChild!;
+  win.document.elementFromPoint = () => target;
+  const handler = vi.fn();
+  target.addEventListener('click', handler);
+  expect((await click()).isError).toBe(false);
+  expect(handler).toHaveBeenCalledOnce();
+  expect(prevented).toBe(false);
+  expect(api.tabs.create).not.toHaveBeenCalled();
+  if (target.matches('[type=checkbox], [type=radio]')) {
+    expect((target as HTMLInputElement).checked).toBe(true);
+  }
+  if (target.matches('label')) expect(box.checked).toBe(true);
+});
+
+it('does not dispatch a synthetic click inside a disabled button in a link', async () => {
+  link.innerHTML = '<button disabled><span>Go</span></button>';
+  win.document.elementFromPoint = () => link.querySelector('span');
+  const handler = vi.fn();
+  link.addEventListener('click', handler);
+  expect((await click()).isError).toBe(true);
+  expect(handler).not.toHaveBeenCalled();
+  expect(api.tabs.create).not.toHaveBeenCalled();
+});
+
+it.each(['open', 'closed'] as const)(
+  'leaves a checkbox inside a shadow root to Chrome (mode %s)',
+  async (mode) => {
+    const host = link.firstElementChild!;
+    const root = host.attachShadow({ mode });
+    root.innerHTML = '<input type="checkbox">';
+    const input = root.querySelector('input')!;
+    root.elementFromPoint = () => input;
+    win.chrome = {
+      ...api,
+      dom: { openOrClosedShadowRoot: (el: Element) => (el === host ? root : null) },
+    };
+    expect((await click()).isError).toBe(false);
+    expect(input.checked).toBe(true);
+    expect(api.tabs.create).not.toHaveBeenCalled();
+  },
+);
+
+it('takes a link through an ordinary custom element', async () => {
+  link.innerHTML = '<x-title role="button">Go</x-title>';
+  await click();
+  expect(prevented).toBe(true);
+  expect(api.tabs.create).toHaveBeenCalledOnce();
+});
+
 it('honors a window veto installed by the target itself', async () => {
   link.onclick = () =>
     win.addEventListener('click', (e: Event) => e.preventDefault(), { once: true });
@@ -179,59 +293,150 @@ it('does not open a tab after ownership changes during dispatch', async () => {
   expect(api.tabs.create).not.toHaveBeenCalled();
 });
 
-it('takes a same-origin link directly in the clicked frame, not the top document', async () => {
+it.each(['navigation', 'restored window'])('reports a taken link lost to %s', async (cause) => {
+  if (cause === 'navigation') {
+    api.runtime.sendMessage.mockImplementationOnce(async (message: unknown) => {
+      tell(api.runtime.onMessage, message, { tab, documentId: 'doc' });
+    });
+    const execute = api.scripting.executeScript;
+    api.scripting.executeScript = async (call: any) =>
+      call.target.documentIds ? [] : execute(call);
+  } else {
+    tab.active = true;
+    api.windows.get.mockResolvedValueOnce({ state: 'minimized' });
+  }
+  const result = await clickTool.execute({ tabId: 72, coordinates: { x: 8, y: 9 }, settle: false });
+  expect(prevented).toBe(true);
+  expect(api.tabs.create).not.toHaveBeenCalled();
+  expect(result.isError).toBe(false);
+  expect(JSON.parse((result.content[0] as any).text).message).toContain('link did not open');
+  const messages = api.runtime.onMessage;
+  expect(messages.removeListener).toHaveBeenCalledWith(messages.addListener.mock.calls.at(-1)[0]);
+});
+
+it.each(['window check', 'creation', 'fallback'])('keeps the click if %s fails', async (step) => {
+  const failure = new Error('Window closed');
+  if (step === 'window check') {
+    tab.active = true;
+    api.windows.get.mockResolvedValueOnce({ state: 'minimized' }).mockRejectedValueOnce(failure);
+  } else {
+    if (step === 'fallback') {
+      api.tabs.create.mockImplementationOnce(async () => {
+        fails();
+        return { id: 88 };
+      });
+    }
+    api.tabs.create.mockRejectedValueOnce(failure);
+  }
+  const result = await clickTool.execute({ tabId: 72, coordinates: { x: 8, y: 9 }, settle: false });
+  expect(prevented).toBe(true);
+  expect(result.isError).toBe(false);
+  const reply = JSON.parse((result.content[0] as any).text);
+  expect(reply.success).toBe(true);
+  expect(reply.message).toContain('Do not click again');
+  expect(reply.message).toContain(link.href);
+  expect(result.opened_tab_ids).toBeUndefined();
+});
+
+it('hears a late interception when collection rejects after navigation', async () => {
+  const execute = api.scripting.executeScript;
+  api.scripting.executeScript = async (call: any) => {
+    if (!call.target.documentIds) return execute(call);
+    const [message] = api.runtime.sendMessage.mock.calls.at(-1);
+    setTimeout(() => tell(api.runtime.onMessage, message, { tab, documentId: 'doc' }), 20);
+    throw new Error('Document gone');
+  };
+  vi.useFakeTimers();
+  try {
+    const pending = clickTool.execute({ tabId: 72, coordinates: { x: 8, y: 9 }, settle: false });
+    await vi.advanceTimersByTimeAsync(100);
+    const result = await pending;
+    expect(prevented).toBe(true);
+    expect(api.tabs.create).not.toHaveBeenCalled();
+    expect(result.isError).toBe(false);
+    expect(JSON.parse((result.content[0] as any).text).message).toContain('Do not click again');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('does not report a lost link just because the page changed', async () => {
+  link.removeAttribute('target');
+  const execute = api.scripting.executeScript;
+  api.scripting.executeScript = async (call: any) => (call.target.documentIds ? [] : execute(call));
+  const result = await clickTool.execute({ tabId: 72, coordinates: { x: 8, y: 9 }, settle: false });
+  expect(prevented).toBe(false);
+  expect(JSON.parse((result.content[0] as any).text).message).toBe('Element clicked successfully');
+});
+
+it('makes the step on the way in the clicked frame, not in the top document', async () => {
   Object.defineProperty(win, 'origin', { value: 'https://frame.test' });
-  link.href = 'https://frame.test/next';
   await clickTool.execute({ tabId: 72, coordinates: { x: 8, y: 9 }, frameId: 9 });
-  expect(api.tabs.create).toHaveBeenCalledWith(expect.objectContaining({ url: link.href }));
-  expect(api.cookies.getAll).not.toHaveBeenCalled();
+  expect(api.tabs.create.mock.calls[0][0].url).toBe('blob:https://frame.test/0');
   expect(api.scripting.executeScript.mock.calls[0][0].target).toEqual({ tabId: 72, frameIds: [9] });
 });
 
-it('opens an HTTPS sibling directly only with a shared domain cookie', async () => {
-  link.href = 'https://sub.example.com/next';
-  api.cookies.getAll.mockResolvedValue([{ domain: '.example.com', hostOnly: false }]);
+// Chrome sends Strict cookies along with an address that an extension opens,
+// even to another site at the end of a redirect.
+it.each([
+  'https://example.com/go?to=https://other.test/',
+  'https://other.test/a?q=one&n=2&quot;=%22"\'<b>#end',
+])('never opens the address of a link itself: %s', async (href) => {
+  link.href = href;
   await click();
-  expect(api.cookies.getAll).toHaveBeenCalledWith({ url: link.href });
-  expect(api.tabs.create).toHaveBeenCalledWith(expect.objectContaining({ url: link.href }));
+  expect(api.tabs.create.mock.calls[0][0].url).toMatch(/^blob:https:\/\/example\.com\//);
+  expect(goal()).toBe(link.href);
 });
 
-it.each(['unproven', 'host only', 'different domain', 'non HTTPS', 'lookup failed'])(
-  'uses a cross-site hop (%s), waits for commit and reports only the destination',
-  async (kind) => {
-    link.href = 'https://sub.example.com/next?q=one&n=2#end';
-    if (kind === 'host only')
-      api.cookies.getAll.mockResolvedValue([{ domain: 'example.com', hostOnly: true }]);
-    if (kind === 'different domain') {
-      Object.defineProperty(win, 'origin', { value: 'https://notexample.com' });
-      api.cookies.getAll.mockResolvedValue([{ domain: '.example.com', hostOnly: false }]);
-    }
-    if (kind === 'non HTTPS') {
-      Object.defineProperty(win, 'origin', { value: 'http://example.com' });
-      api.cookies.getAll.mockResolvedValue([{ domain: '.example.com', hostOnly: false }]);
-    }
-    if (kind === 'lookup failed') api.cookies.getAll.mockRejectedValue(new Error('unavailable'));
-    let committed = false;
-    api.tabs.get.mockImplementation(async (id: number) => {
-      if (id !== 88) return tab;
-      const update = api.tabs.onUpdated.addListener.mock.calls.at(-1)[0];
-      setTimeout(() => {
-        committed = true;
-        update(id, { url: link.href });
-      }, 10);
-      return { id, url: 'data:text/html,wait', pendingUrl: link.href };
-    });
-    const result = await click();
-    const { url } = api.tabs.create.mock.calls[0][0];
+it.each(['before', 'after'])(
+  'opens the link without Strict cookies when the clicked page is gone (told %s the tab)',
+  async (when) => {
+    api.tabs.create
+      .mockImplementationOnce(async () => {
+        if (when === 'before') fails();
+        else setTimeout(fails, 5);
+        return { id: 88 };
+      })
+      .mockImplementationOnce(async () => {
+        arrives(89);
+        return { id: 89 };
+      });
+    expect((await click()).opened_tab_ids).toEqual([89]);
+    expect(api.tabs.remove.mock.calls).toEqual([[88]]);
+    const { url, ...rest } = api.tabs.create.mock.calls[1][0];
+    expect(rest).toEqual({ windowId: 20, openerTabId: 72, active: false });
     expect(decodeURIComponent(url)).toBe(
       `data:text/html,<script>location.replace(${JSON.stringify(link.href)})</script>`,
     );
-    expect(committed).toBe(true);
-    expect(JSON.parse((result.content[0] as any).text).page.new_tabs).toEqual([
-      { tabId: 88, url: link.href },
-    ]);
   },
 );
+
+it('opens the link once when Chrome calls the hop aborted that the tab has left', async () => {
+  api.tabs.create.mockImplementationOnce(async () => {
+    const hop = { tabId: 88, frameId: 0, url: 'blob:https://example.com/0' };
+    tell(api.webNavigation.onErrorOccurred, { ...hop, error: 'net::ERR_ABORTED' });
+    setTimeout(arrives, 5);
+    return { id: 88 };
+  });
+  expect((await click()).opened_tab_ids).toEqual([88]);
+  expect(api.tabs.create).toHaveBeenCalledOnce();
+});
+
+it('waits for the real page and reports only that', async () => {
+  let arrived = false;
+  api.tabs.create.mockImplementationOnce(async () => {
+    setTimeout(() => {
+      arrived = true;
+      arrives();
+    }, 10);
+    return { id: 88, url: 'blob:https://example.com/0' };
+  });
+  const result = await click();
+  expect(arrived).toBe(true);
+  expect(JSON.parse((result.content[0] as any).text).page.new_tabs).toEqual([
+    { tabId: 88, url: link.href },
+  ]);
+});
 
 it.each(['inactive', 'active', 'consumed'])(
   'checks user activation when taking the DOM snapshot click: %s',
@@ -262,25 +467,25 @@ it('leaves oversized URLs to Chrome', async () => {
   expect(api.tabs.create).not.toHaveBeenCalled();
 });
 
-it('stops waiting for an uncommitted hop at one second', async () => {
+it.each(['closes', 'stays on the hop'])('stops waiting when the tab %s', async (what) => {
   vi.useFakeTimers();
   try {
-    link.href = 'https://other.test/next';
-    api.tabs.get.mockImplementation((id: number) =>
-      id === 88 ? new Promise(() => {}) : Promise.resolve(tab),
-    );
+    api.tabs.create.mockImplementationOnce(async () => {
+      if (what === 'closes') setTimeout(() => tell(api.tabs.onRemoved, 88), 50);
+      return { id: 88 };
+    });
     const done = vi.fn();
     const pending = clickTool
       .execute({ tabId: 72, coordinates: { x: 8, y: 9 }, settle: false })
       .then(done);
-    await vi.advanceTimersByTimeAsync(999);
+    const limit = what === 'closes' ? 50 : 1000;
+    await vi.advanceTimersByTimeAsync(limit - 1);
     expect(done).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
     expect(done).toHaveBeenCalledOnce();
     await pending;
-    expect(api.tabs.onUpdated.removeListener).toHaveBeenCalledWith(
-      api.tabs.onUpdated.addListener.mock.calls.at(-1)[0],
-    );
+    for (const event of [api.tabs.onUpdated, api.tabs.onRemoved, api.webNavigation.onErrorOccurred])
+      expect(event.removeListener).toHaveBeenCalledWith(event.addListener.mock.calls.at(-1)[0]);
   } finally {
     vi.useRealTimers();
   }

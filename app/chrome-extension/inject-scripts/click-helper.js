@@ -162,6 +162,11 @@ if (window.__CLICK_HELPER_INITIALIZED__) {
         clickY = updatedRect.top + updatedRect.height / 2;
       }
 
+      // Unlike a real mouse click, dispatchEvent can activate a disabled control or its link.
+      if (element.closest('a[href] :is(button,input,select,textarea):disabled')) {
+        return { error: 'The control is disabled; nothing was clicked.' };
+      }
+
       let navigationPromise;
       if (waitForNavigation) {
         navigationPromise = new Promise((resolve) => {

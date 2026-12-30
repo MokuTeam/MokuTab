@@ -144,6 +144,7 @@ class ClickTool extends BaseBrowserToolExecutor {
           },
           targetFrame,
         );
+      let missedLink: string | undefined;
       const { result, page } = await runWithSettle(
         clickTabId,
         () =>
@@ -151,7 +152,9 @@ class ClickTool extends BaseBrowserToolExecutor {
           (button && button !== 'left') ||
           Object.values(modifiers ?? {}).some(Boolean)
             ? click()
-            : withBackgroundLink(clickTabId, null, click, targetFrame),
+            : withBackgroundLink(clickTabId, null, click, targetFrame, (message) => {
+                missedLink = message;
+              }),
         { settle: args.settle, settleTimeoutMs: args.settleTimeoutMs },
       );
 
@@ -174,7 +177,7 @@ class ClickTool extends BaseBrowserToolExecutor {
               type: 'text',
               text: JSON.stringify({
                 success: true,
-                message: result.message || 'Click operation successful',
+                message: missedLink || result.message || 'Click operation successful',
                 elementInfo: result.elementInfo,
                 navigationOccurred: result.navigationOccurred || page?.navigated || undefined,
                 clickMethod,
