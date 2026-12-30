@@ -16,11 +16,13 @@ import {
   isReleasedAgentTab,
   listAgentTabIds,
   registerAgentTab,
+  releaseAgentTabOwnership,
 } from '@/entrypoints/background/agent-tab-registry';
 import {
   __resetBeforeUnloadStateForTest,
   isTakenByPerson,
 } from '@/entrypoints/background/tools/browser/dialog-tracker';
+import { appendPageReport, runWithSettle } from '@/entrypoints/background/tools/browser/settle';
 
 /**
  * Chrome on macOS opens a link from another app in the minimized agents window,
@@ -33,6 +35,7 @@ const listenersOf = (event: any) =>
   event.addListener.mock.calls.map(([listener]: any[]) => listener);
 const created = listenersOf(chromeAny.tabs.onCreated);
 const detached = listenersOf(chromeAny.tabs.onDetached);
+const removed = listenersOf(chromeAny.tabs.onRemoved);
 
 const AGENTS = 900;
 const FIRST = 10;
@@ -46,7 +49,7 @@ const flush = () => new Promise((resolve) => setTimeout(resolve, 5));
 const focus = (id: number) => focusListeners.forEach((listener) => listener(id));
 
 /** Chrome puts a link from another app into the agents window. */
-async function openLink(extra = {}) {
+async function openLink(extra = {}, listeners = created) {
   windows.get(AGENTS).state = 'normal';
   const tab = {
     id: LINK,
@@ -57,7 +60,7 @@ async function openLink(extra = {}) {
     url: '',
     ...extra,
   };
-  for (const listener of created) listener(tab);
+  for (const listener of listeners) listener(tab);
   await flush();
 }
 
@@ -142,6 +145,63 @@ describe('a link from another app that lands in the agents window', () => {
     expect(isReleasedAgentTab(LINK)).toBe(true);
     // The mark of a tab that a person took from an agent would keep agents out.
     expect(await isTakenByPerson(LINK)).toBe(false);
+  });
+
+  it.each([0, 500])('reports only the popup even if the link check takes %i ms', async (ms) => {
+    vi.useFakeTimers();
+    const popup = LINK + 1;
+    const action = runWithSettle(901, async () => {
+      const listeners = [...created, ...listenersOf(chromeAny.tabs.onCreated)];
+      chromeAny.windows.get.mockImplementationOnce(async () => {
+        await new Promise((resolve) => setTimeout(resolve, ms));
+        return windows.get(AGENTS);
+      });
+      await openLink({}, listeners);
+      await openLink({ id: popup, pendingUrl: undefined }, listeners);
+    });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(isReleasedAgentTab(LINK)).toBe(ms === 0);
+    await vi.advanceTimersByTimeAsync(500);
+    const { page } = await action;
+    expect(isReleasedAgentTab(LINK)).toBe(true);
+    const reply = appendPageReport(
+      { content: [{ type: 'text', text: '{}' }], isError: false },
+      page,
+    );
+    expect.soft(page?.new_tabs).toEqual([{ tabId: popup, url: '' }]);
+    expect(reply.opened_tab_ids).toEqual([popup]);
+  });
+
+  it('omits a link the person closes before the action reports its popup', async () => {
+    const popup = LINK + 1;
+    const { page } = await runWithSettle(901, async () => {
+      const listeners = [...created, ...listenersOf(chromeAny.tabs.onCreated)];
+      await openLink({}, listeners);
+      expect(isReleasedAgentTab(LINK)).toBe(true);
+      for (const listener of removed) listener(LINK, { windowId: FIRST, isWindowClosing: false });
+      expect(isReleasedAgentTab(LINK)).toBe(false);
+      await openLink({ id: popup, pendingUrl: undefined }, listeners);
+    });
+    const reply = appendPageReport(
+      { content: [{ type: 'text', text: '{}' }], isError: false },
+      page,
+    );
+    expect.soft(page?.new_tabs).toEqual([{ tabId: popup, url: '' }]);
+    expect(reply.opened_tab_ids).toEqual([popup]);
+  });
+
+  it('omits a popup handed to the person while the page settles', async () => {
+    const { page } = await runWithSettle(901, async () => {
+      const listeners = [...created, ...listenersOf(chromeAny.tabs.onCreated)];
+      await openLink({ pendingUrl: undefined }, listeners);
+      await openLink({ id: LINK + 1, pendingUrl: undefined }, listeners);
+      chromeAny.scripting.executeScript.mockImplementationOnce(async () => {
+        releaseAgentTabOwnership(LINK);
+        return [];
+      });
+    });
+    expect(isReleasedAgentTab(LINK)).toBe(true);
+    expect(page?.new_tabs).toEqual([{ tabId: LINK + 1, url: '' }]);
   });
 
   it('gets a window of its own when the person has none', async () => {
@@ -233,6 +293,14 @@ describe('a link from another app that lands in the agents window', () => {
     await openLink();
     expect(moves).toContain(`tab ${LINK} to window ${FIRST}`);
     expect(moves).not.toContain(`window ${AGENTS} {"state":"minimized"}`);
+  });
+
+  it('prefers a visible window when the worker forgot the last one', async () => {
+    windows.get(LAST).state = 'normal';
+    chromeAny.storage.local.get.mockResolvedValue({ [AGENT_WINDOW_KEY]: AGENTS });
+    __resetAgentWindowForTest();
+    await openLink();
+    expect(moves[0]).toBe(`tab ${LINK} to window ${LAST}`);
   });
 
   it('finds the marked window when the link wakes the worker', async () => {

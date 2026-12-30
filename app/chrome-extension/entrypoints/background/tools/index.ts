@@ -6,6 +6,7 @@ import * as browserTools from './browser';
 import { EXTENSION_MODULES } from '../modules';
 import { moduleEnabled, type ExtensionModule } from '../extension-module';
 import { runExclusiveForTab, runSharedForTab } from './tab-queue';
+import { isPersonTabOrPendingLink } from '../agent-tabs';
 import { setLeasedTabs } from '../leased-tabs';
 import { hasHeldTabs, heldByPersonToolResult, isHeldTab, setHeldTabs } from '../held-tabs';
 import { getOwnerSetTabIds } from '../owner-tabs';
@@ -201,7 +202,8 @@ export const handleCallTool = async (param: ToolCallParam): Promise<ToolResult> 
       args: withTabAdmission(param.args, state),
     });
     if (state.refused) return createErrorResponse(refusal);
-    return state.opened.length ? { ...result, admitted_tab_ids: state.opened } : result;
+    const opened = state.opened.filter((id) => !isPersonTabOrPendingLink(id));
+    return opened.length ? { ...result, admitted_tab_ids: opened } : result;
   }
   return dispatchTool(param);
 };
