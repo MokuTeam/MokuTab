@@ -14,7 +14,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) co
 - **`chrome_snapshot_click` hits the right place on a scrolled page.** It looked for a cover at the wrong point, so it clicked through a real cover, refused a free button or sent DOM events instead of a mouse click. It also no longer calls a button covered by its own content, such as a `::before` or slotted text, or by a layer that lets clicks through (`pointer-events: none`).
 - **A JS dialog that a job opens after a late poll waits for its answer.** When a poll came just before the watch of the last one ended, the watch could still end during the new poll, and Chrome closed the next `confirm` by itself.
 - **The viewer keeps its picture when a new frame size and a restart come together.** Chrome refused the second screencast, and the viewer got no more frames.
-- **A screenshot waits for a slow one before it.** When a capture took 2 to 4 s, the next could start in the middle of it.
+- **A screenshot waits for a slow one before it.** The next capture of a tab waits up to 2 s for the running one. That time ran from the start of the running capture, so late in a slow one there was no wait at all; it now runs from the moment that somebody waits.
 
 ## bridge 2.16.2 · shared 2.16.2 (2026-12-28)
 

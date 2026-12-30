@@ -256,6 +256,7 @@ class CDPSessionManager {
   // session so a delayed restart cannot attach again after Cancel.
   private changeScreencast(
     tabId: number,
+    kind: 'start' | 'stop',
     options: SendCommandOptions | undefined,
     change: (timeLeft: () => SendCommandOptions) => Promise<void>,
   ): Promise<void> {
@@ -274,12 +275,18 @@ class CDPSessionManager {
       timer = setTimeout(() => reject(expired()), budget);
     });
     const run = (session.screencastOp ?? Promise.resolve()).then(() => {
-      clearTimeout(timer);
+      // A start hands its deadline to Chrome. A stop can outlive its caller.
+      if (kind === 'start') clearTimeout(timer);
       if (this.getState(tabId) !== session) throw new Error(`Debugger detached from tab ${tabId}.`);
       return change(timeLeft);
     });
     // Timing out a waiter must not let the next call overtake the current one.
-    session.screencastOp = run.catch(() => undefined);
+    const tail = run.catch(() => undefined);
+    session.screencastOp = tail;
+    tail.then(() => {
+      if (kind === 'stop') clearTimeout(timer);
+      if (session.screencastOp === tail) delete session.screencastOp;
+    });
     return Promise.race([run, waiting]);
   }
 
@@ -294,28 +301,40 @@ class CDPSessionManager {
     options?: SendCommandOptions,
   ): Promise<void> {
     const shared = this.screencasts.get(tabId);
-    if (shared?.size && !params) {
-      // Nothing to ask of Chrome, so no waiting behind a change that may hang.
+    if (shared?.size && !params && !this.getState(tabId)?.screencastOp) {
       shared.add(owner);
       return;
     }
-    return this.changeScreencast(tabId, options, async (timeLeft) => {
+    return this.changeScreencast(tabId, 'start', options, async (timeLeft) => {
       const initial = timeLeft();
-      const users = this.screencasts.get(tabId) ?? new Set<OwnerTag>();
-      const running = users.size > 0;
-      if (running && params) {
-        await this.sendCommand(tabId, 'Page.stopScreencast', undefined, initial);
-        if (this.screencasts.get(tabId) !== users) {
-          throw new Error(`Debugger detached from tab ${tabId}.`);
-        }
+      const shared = this.screencasts.get(tabId);
+      if (shared?.size && !params) {
+        shared.add(owner);
+        return;
       }
-      users.add(owner);
+      // An empty set means that a command failed. Start from a known state.
+      const users = shared ?? new Set<OwnerTag>();
       this.screencasts.set(tabId, users);
-      if (running && !params) return;
       try {
+        if (shared) {
+          await this.sendCommand(tabId, 'Page.stopScreencast', undefined, initial);
+          if (this.screencasts.get(tabId) !== users) {
+            throw new Error(`Debugger detached from tab ${tabId}.`);
+          }
+        }
+        users.add(owner);
         await this.sendCommand(tabId, 'Page.startScreencast', params ?? ANY_FRAMES, timeLeft());
       } catch (error) {
-        if (this.screencasts.get(tabId) === users) this.screencasts.delete(tabId);
+        // Chrome may still carry out a command that ran into its limit, but it
+        // keeps their order: a stop sent now comes after it. The empty set
+        // stays, so that the next start begins with a stop too.
+        users.clear();
+        if (this.screencasts.get(tabId) === users) {
+          void this.sendCommand(tabId, 'Page.stopScreencast', undefined, {
+            attach: false,
+            timeoutMs: SCREENCAST_TIMEOUT_MS,
+          }).catch(() => undefined);
+        }
         throw error;
       }
     });
@@ -332,19 +351,24 @@ class CDPSessionManager {
     owner: OwnerTag,
     options?: SendCommandOptions,
   ): Promise<void> {
-    if (!this.isAttached(tabId)) return;
+    const session = this.getState(tabId);
+    if (!session) return;
     const shared = this.screencasts.get(tabId);
-    if (shared && shared.size > 1) {
-      shared.delete(owner);
+    if (!session.screencastOp && (!shared || shared.size > 1)) {
+      shared?.delete(owner);
       return;
     }
-    return this.changeScreencast(tabId, options, async (timeLeft) => {
-      const initial = timeLeft();
+    return this.changeScreencast(tabId, 'stop', options, async () => {
       const users = this.screencasts.get(tabId);
-      users?.delete(owner);
-      if (users && users.size > 0) return;
-      this.screencasts.delete(tabId);
-      await this.sendCommand(tabId, 'Page.stopScreencast', undefined, initial);
+      if (!users) return;
+      users.delete(owner);
+      if (users.size) return;
+      // The caller can stop waiting, but the last user still owes Chrome a stop.
+      await this.sendCommand(tabId, 'Page.stopScreencast', undefined, {
+        attach: false,
+        timeoutMs: SCREENCAST_TIMEOUT_MS,
+      });
+      if (this.screencasts.get(tabId) === users) this.screencasts.delete(tabId);
     });
   }
 
