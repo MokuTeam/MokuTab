@@ -8,7 +8,7 @@ import {
   beforeEach,
   jest,
 } from '@jest/globals';
-import { EventEmitter } from 'events';
+import { EventEmitter, once } from 'events';
 import * as fs from 'fs';
 import * as http from 'node:http';
 import * as net from 'node:net';
@@ -1063,7 +1063,6 @@ describe('server tests', () => {
       await srv.start(0, {} as any);
       const { port } = srv.getInstance().server.address() as { port: number };
 
-      let sseEnded = false;
       const sseErrors: Error[] = [];
       let resolveEndpoint!: (endpoint: string) => void;
       const endpointPromise = new Promise<string>((resolve) => {
@@ -1077,9 +1076,6 @@ describe('server tests', () => {
             buf += chunk.toString('utf8');
             const match = buf.match(/data:\s*(\/messages\?sessionId=[^\r\n]+)/);
             if (match) resolveEndpoint(match[1]);
-          });
-          res.on('end', () => {
-            sseEnded = true;
           });
           res.on('error', (err) => sseErrors.push(err));
           resolve(res);
@@ -1141,13 +1137,10 @@ describe('server tests', () => {
       }
       expect(liveMcpServerCount()).toBe(baselineServers + 1);
 
-      await srv.stop();
-      // Give the client socket a tick to deliver the final chunk/FIN if already written.
-      await new Promise((r) => setTimeout(r, 20));
+      await Promise.all([once(sseRes, 'end'), srv.stop()]);
 
       expect(markClosedSpy).toHaveBeenCalledTimes(1);
       expect(liveMcpServerCount()).toBe(baselineServers);
-      expect(sseEnded).toBe(true);
       expect(sseRes.complete).toBe(true);
       expect(sseErrors).toEqual([]);
     } finally {

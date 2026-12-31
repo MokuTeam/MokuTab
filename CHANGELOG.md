@@ -13,6 +13,9 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) co
 - **A click by coordinates no longer reports success when it stops at an iframe.** `chrome_computer` and `chrome_click_element` clicked the frame element, and nothing inside got the click. They now return an error and click nothing. If the frame works on its own, open its URL with `chrome_lease_tab` and use a selector there. A double or triple click still reaches the frame, now also a frame of another site in a hidden tab.
 - **A click by coordinates reaches the element inside a shadow root**, not only its host. At a point without an element it returns an error instead of success.
 - **`chrome_snapshot_click` hits the right place on a scrolled page.** It looked for a cover at the wrong point, so it clicked through a real cover, refused a free button or sent DOM events instead of a mouse click. It also no longer calls a button covered by its own content, such as a `::before` or slotted text, or by a layer that lets clicks through (`pointer-events: none`).
+- **A JS dialog that a job opens after a late poll waits for its answer.** When a poll came just before the watch of the last one ended, the watch could still end during the new poll, and Chrome closed the next `confirm` by itself.
+- **The viewer keeps its picture when a new frame size and a restart come together.** Chrome refused the second screencast, and the viewer got no more frames.
+- **A screenshot waits for a slow one before it.** The next capture of a tab waits up to 2 s for the running one. That time ran from the start of the running capture, so late in a slow one there was no wait at all; it now runs from the moment that somebody waits.
 
 ## bridge 2.16.2 · shared 2.16.2 (2026-12-28)
 
@@ -30,7 +33,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) co
 - **Report typing failures.** `chrome_computer` reports debugger errors for type and key. Unhandled printable `chrome_keyboard` events on an unchanged editable field and typing with no sign of insertion return `text_not_inserted`.
 - **Check before repeating text.** `chrome_computer` type returns `verified: true` when the field changed. If an editor handled input without a visible change or the field could not be checked quickly, it returns `verified: false`. Check the editor before retrying.
 - **A JS dialog that a job opens between two polls waits for its answer.** After a long poll Chrome could close a `confirm` by itself, and the job went on with `false`. The next poll now names the dialog, and `chrome_handle_dialog` answers it.
-- **The debugging bar leaves a tab that went back to the person.** When its JS dialog was open at that moment, the bar stayed for up to a minute after the answer. It now leaves after a second.
+- **The debugging bar leaves a tab that went back to the person.** When its JS dialog was open at that moment, the bar stayed for up to a minute after the answer. It now leaves after a second. After `chrome_snapshot` or an action by `uid` it can still stay for up to a minute.
 - **Cancel on the debugging bar holds when it comes as a screenshot starts.** The capture attached the debugger again for a moment.
 - **A screenshot is not lost when `out_file` cannot be written.** With a read-only folder the call failed after the capture and the image was gone. It still fails, and the error names a temp file that has the image.
 
