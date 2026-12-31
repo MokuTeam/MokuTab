@@ -9,6 +9,7 @@
  * Runtime.callFunctionOn, so none of them is serialized by the bundler.
  */
 
+import { withBackgroundLink } from '../background-link';
 import { keyEvents, resolveKey } from '../key-events';
 import { ensureAttached, sendCommand } from './debugger-session';
 import { getAllAxNodes, getFrames, UNKNOWN_LOADER } from './capture';
@@ -18,6 +19,7 @@ import { axIdentity, ROW_ROLES } from './ax-tree-formatter';
 
 export interface ResolvedElement {
   uid: number;
+  childFrameUrl?: string;
   backendNodeId: number;
   objectId: string;
 }
@@ -105,8 +107,9 @@ export async function resolveElement(tabId: number, uid: unknown): Promise<Resol
   }
   await ensureAttached(tabId);
   const ref = await lookupUid(tabId, uid);
+  let childFrameUrl: string | undefined;
   if (ref.loaderId !== UNKNOWN_LOADER) {
-    let frames: Array<{ frameId: string; loaderId: string }> = [];
+    let frames: Awaited<ReturnType<typeof getFrames>> = [];
     try {
       frames = await getFrames(tabId);
     } catch {
@@ -118,6 +121,7 @@ export async function resolveElement(tabId: number, uid: unknown): Promise<Resol
         forgetUid(tabId, uid);
         throw gone(uid, 'the page navigated');
       }
+      if (frame.depth > 0) childFrameUrl = frame.url;
     }
   }
   let objectId: string | undefined;
@@ -149,7 +153,7 @@ export async function resolveElement(tabId: number, uid: unknown): Promise<Resol
         'call chrome_snapshot again. Nothing was done.',
     );
   }
-  return { uid, backendNodeId: ref.backendNodeId, objectId };
+  return { uid, backendNodeId: ref.backendNodeId, objectId, childFrameUrl };
 }
 
 function shownIdentity(role: string, name: string): string {
@@ -259,14 +263,23 @@ function optionsPreview(options: ElementInfo['options'], max = 30): string {
 // Click
 // ---------------------------------------------------------------------------
 
-const HIT_FN = `function(hit){
+export const HIT_FN = `function(hit){
   var self = this;
+  // Chrome resolves ::before and ::after to a CSSPseudoElement, not a Node.
+  var pseudo = !hit.nodeType && hit.element ? hit.type : '';
+  if (!hit.nodeType && hit.element) hit = hit.element;
   var contains = function(a, b){
     var n = b; var guard = 0;
     while (n && guard++ < 1000) {
       if (n === a) return true;
       if (n.nodeType === 9) { var w = n.defaultView; n = w && w.frameElement ? w.frameElement : null; continue; }
       n = n.parentNode || n.host || null;
+    }
+    // assignedSlot is null from outside a closed shadow root.
+    var slots = a.querySelectorAll ? a.querySelectorAll('slot') : [];
+    for (var i = 0; i < slots.length; i++) {
+      var nodes = slots[i].assignedNodes({ flatten: true });
+      if (nodes.some(function(node){ return contains(node, b); })) return true;
     }
     return false;
   };
@@ -282,6 +295,7 @@ const HIT_FN = `function(hit){
     if (el.id) d += '#' + el.id;
     var cls = (typeof el.className === 'string' ? el.className : '').trim().split(/\\s+/).filter(Boolean).slice(0, 2);
     if (cls.length) d += '.' + cls.join('.');
+    if (pseudo) d += pseudo;
     var t = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 40);
     if (t) d += ' "' + t + '"';
   }
@@ -293,17 +307,21 @@ interface ClickPoint {
   y: number;
   /** The whole box lies outside the viewport: a CDP click there lands on nothing. */
   offscreen?: boolean;
+  scrollX?: number;
+  scrollY?: number;
 }
 
 /** Visible viewport size in CSS pixels, or null when Chrome does not say. */
-async function viewportSize(tabId: number): Promise<{ w: number; h: number } | null> {
+async function viewportSize(tabId: number) {
   try {
     const m = await sendCommand<any>(tabId, 'Page.getLayoutMetrics');
     const vp =
       m?.cssVisualViewport ?? m?.visualViewport ?? m?.cssLayoutViewport ?? m?.layoutViewport;
     const w = Number(vp?.clientWidth);
     const h = Number(vp?.clientHeight);
-    return w > 0 && h > 0 ? { w, h } : null;
+    return w > 0 && h > 0
+      ? { w, h, scrollX: Number(vp?.pageX) || 0, scrollY: Number(vp?.pageY) || 0 }
+      : null;
   } catch {
     return null;
   }
@@ -346,30 +364,26 @@ async function clickPoint(tabId: number, backendNodeId: number): Promise<ClickPo
   if (x1 <= x0 || y1 <= y0) {
     return { x: (best.minX + best.maxX) / 2, y: (best.minY + best.maxY) / 2, offscreen: true };
   }
-  return { x: (x0 + x1) / 2, y: (y0 + y1) / 2 };
+  return { x: (x0 + x1) / 2, y: (y0 + y1) / 2, scrollX: vp.scrollX, scrollY: vp.scrollY };
 }
 
-/** Marker: Chrome could not say what is at the point, so coverage is unknown. */
-const COVER_UNKNOWN = Symbol('cover-unknown');
+interface HitResult {
+  ok: boolean;
+  cover?: string;
+}
 
-/** What covers the element at the point, null when the element gets the click, COVER_UNKNOWN when it cannot be told. */
-async function coveredBy(
+async function checkHit(
   tabId: number,
   target: { backendNodeId: number; objectId: string },
-  point: { x: number; y: number },
-): Promise<string | null | typeof COVER_UNKNOWN> {
-  let hit: any;
-  try {
-    hit = await sendCommand<any>(tabId, 'DOM.getNodeForLocation', {
-      x: Math.round(point.x),
-      y: Math.round(point.y),
-      includeUserAgentShadowDOM: true,
-      ignorePointerEventsNone: true,
-    });
-  } catch {
-    return COVER_UNKNOWN;
-  }
-  if (!hit?.backendNodeId || hit.backendNodeId === target.backendNodeId) return null;
+  point: ClickPoint,
+): Promise<HitResult> {
+  // getNodeForLocation takes document coordinates, quads and mouse input use the viewport.
+  const hit = await sendCommand<any>(tabId, 'DOM.getNodeForLocation', {
+    x: Math.round(point.x + (point.scrollX ?? 0)),
+    y: Math.round(point.y + (point.scrollY ?? 0)),
+    includeUserAgentShadowDOM: true,
+  });
+  if (hit?.backendNodeId === target.backendNodeId) return { ok: true };
   let hitObjectId: string | undefined;
   try {
     const r = await sendCommand<any>(tabId, 'DOM.resolveNode', {
@@ -379,11 +393,8 @@ async function coveredBy(
   } catch {
     hitObjectId = undefined;
   }
-  if (!hitObjectId) return null;
-  const res = await callOn<{ ok: boolean; cover?: string }>(tabId, target.objectId, HIT_FN, [
-    { objectId: hitObjectId },
-  ]);
-  return res?.ok ? null : (res?.cover ?? 'another element');
+  if (!hitObjectId) throw new Error('Could not check for a cover; nothing was clicked.');
+  return callOn<HitResult>(tabId, target.objectId, HIT_FN, [{ objectId: hitObjectId }]);
 }
 
 /**
@@ -438,6 +449,9 @@ async function dispatchClick(
   tabId: number,
   point: { x: number; y: number },
   double: boolean,
+  frameId: number | null,
+  localPoint: ClickPoint,
+  onMissed: (message: string) => void,
 ): Promise<void> {
   const { x, y } = point;
   await sendCommand(tabId, 'Input.dispatchMouseEvent', {
@@ -456,21 +470,24 @@ async function dispatchClick(
       buttons: 1,
       clickCount: c,
     });
-    await sendCommand(tabId, 'Input.dispatchMouseEvent', {
-      type: 'mouseReleased',
-      x,
-      y,
-      button: 'left',
-      buttons: 0,
-      clickCount: c,
-    });
+    const release = () =>
+      sendCommand(tabId, 'Input.dispatchMouseEvent', {
+        type: 'mouseReleased',
+        x,
+        y,
+        button: 'left',
+        buttons: 0,
+        clickCount: c,
+      });
+    if (double || frameId === null) await release();
+    else await withBackgroundLink(tabId, localPoint, release, frameId, onMissed);
   }
 }
 
 /** Real click on a resolved node. Throws when it is covered. */
 async function clickNode(
   tabId: number,
-  target: { backendNodeId: number; objectId: string },
+  target: { backendNodeId: number; objectId: string; childFrameUrl?: string },
   label: string,
   double = false,
 ): Promise<string> {
@@ -488,26 +505,37 @@ async function clickNode(
     );
     return `${label} (used a JS click: the element has no visible box)`;
   }
+  // CDP and webNavigation use different frame ids. Never guess between identical URLs.
+  let frameId: number | null = 0;
+  if (target.childFrameUrl !== undefined && !double) {
+    const frames = await chrome.webNavigation.getAllFrames({ tabId }).catch(() => null);
+    const matches = frames?.filter((f) => f.frameId !== 0 && f.url === target.childFrameUrl);
+    frameId = matches?.length === 1 ? matches[0].frameId : null;
+  }
+  const onMissed = (message: string) => {
+    label += `. ${message}`;
+  };
   const domClick = async (why: string): Promise<string> => {
-    await callOn(
-      tabId,
-      target.objectId,
-      DOM_CLICK_FN,
-      [{ value: point.x }, { value: point.y }, { value: double }],
-      true,
-      true,
-    );
+    const click = () =>
+      callOn(
+        tabId,
+        target.objectId,
+        DOM_CLICK_FN,
+        [{ value: point.x }, { value: point.y }, { value: double }],
+        true,
+        true,
+      );
+    if (double || frameId === null) await click();
+    else await withBackgroundLink(tabId, { ...point, dom: true }, click, frameId, onMissed);
     return `${label} (${why}: sent DOM events)`;
   };
   if (point.offscreen) {
     // A CDP click outside the viewport lands on nothing; never report one.
     return domClick('the element is outside the viewport');
   }
-  const cover = await coveredBy(tabId, target, point);
-  if (cover === COVER_UNKNOWN) {
-    return domClick('could not verify the element is uncovered');
-  }
-  if (cover) {
+  const hit = await checkHit(tabId, target, point);
+  if (!hit.ok) {
+    const cover = hit.cover ?? 'another element';
     throw new Error(
       `${label.replace(/^(double-)?clicked /, '')} is covered by ${cover} at (${Math.round(point.x)}, ${Math.round(point.y)}); ` +
         'nothing was clicked. Close or move what covers it, or act on that element instead.',
@@ -517,7 +545,15 @@ async function clickNode(
     // Occluded page: CDP input is ignored, so fire the events on the element.
     return domClick('hidden tab');
   }
-  await dispatchClick(tabId, point, double);
+  // CDP dispatch uses top-level coordinates; the trusted event reports frame-local ones.
+  const localPoint = frameId
+    ? await callOn<ClickPoint>(
+        tabId,
+        target.objectId,
+        'function(){ var r = this.getBoundingClientRect(); return { x:r.left+r.width/2, y:r.top+r.height/2 }; }',
+      )
+    : point;
+  await dispatchClick(tabId, point, double, frameId, localPoint, onMissed);
   return label;
 }
 

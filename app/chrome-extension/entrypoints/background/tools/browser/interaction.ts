@@ -3,6 +3,7 @@ import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES } from '@mokuhub/mokutab-shared';
 import { TOOL_MESSAGE_TYPES } from '@/common/message-types';
 import { TIMEOUTS, ERROR_MESSAGES } from '@/common/constants';
+import { withBackgroundLink } from './background-link';
 import { appendPageReport, assertNoOpenDialog, dialogOpenedReply, runWithSettle } from './settle';
 
 interface Coordinates {
@@ -38,7 +39,7 @@ class ClickTool extends BaseBrowserToolExecutor {
   /**
    * Execute click operation
    */
-  async execute(args: ClickToolParams): Promise<ToolResult> {
+  async execute(args: ClickToolParams, onInjectionFailure?: () => void): Promise<ToolResult> {
     const {
       selector,
       selectorType = 'css',
@@ -68,12 +69,20 @@ class ClickTool extends BaseBrowserToolExecutor {
         return createErrorResponse(ERROR_MESSAGES.TAB_NOT_FOUND + ': Active tab has no ID');
       }
 
+      const targetFrame = frameId ?? 0;
       let finalRef = args.ref;
       let finalSelector = selector;
 
       // If selector is XPath, convert to ref first
       if (selector && selectorType === 'xpath') {
-        await this.injectContentScript(tab.id, ['inject-scripts/accessibility-tree-helper.js']);
+        await this.injectContentScript(
+          tab.id,
+          ['inject-scripts/accessibility-tree-helper.js'],
+          false,
+          'ISOLATED',
+          false,
+          [targetFrame],
+        );
         try {
           const resolved = await this.sendMessageToTab(
             tab.id,
@@ -82,7 +91,7 @@ class ClickTool extends BaseBrowserToolExecutor {
               selector,
               isXPath: true,
             },
-            frameId,
+            targetFrame,
           );
           if (resolved && resolved.success && resolved.ref) {
             finalRef = resolved.ref;
@@ -99,31 +108,53 @@ class ClickTool extends BaseBrowserToolExecutor {
         }
       }
 
-      await this.injectContentScript(tab.id, ['inject-scripts/click-helper.js']);
+      try {
+        await this.injectContentScript(
+          tab.id,
+          ['inject-scripts/click-helper.js'],
+          false,
+          'ISOLATED',
+          false,
+          [targetFrame],
+        );
+      } catch (error) {
+        onInjectionFailure?.();
+        throw error;
+      }
 
       // Send click message to content script, then wait for what it caused
       const clickTabId = tab.id;
       assertNoOpenDialog(clickTabId);
+      const click = (backgroundLink?: string) =>
+        this.sendMessageToTab(
+          clickTabId,
+          {
+            action: TOOL_MESSAGE_TYPES.CLICK_ELEMENT,
+            backgroundLink,
+            selector: finalSelector,
+            coordinates,
+            ref: finalRef,
+            waitForNavigation,
+            timeout,
+            double: args.double === true,
+            button,
+            bubbles,
+            cancelable,
+            modifiers,
+          },
+          targetFrame,
+        );
+      let missedLink: string | undefined;
       const { result, page } = await runWithSettle(
         clickTabId,
         () =>
-          this.sendMessageToTab(
-            clickTabId,
-            {
-              action: TOOL_MESSAGE_TYPES.CLICK_ELEMENT,
-              selector: finalSelector,
-              coordinates,
-              ref: finalRef,
-              waitForNavigation,
-              timeout,
-              double: args.double === true,
-              button,
-              bubbles,
-              cancelable,
-              modifiers,
-            },
-            frameId,
-          ),
+          args.double ||
+          (button && button !== 'left') ||
+          Object.values(modifiers ?? {}).some(Boolean)
+            ? click()
+            : withBackgroundLink(clickTabId, null, click, targetFrame, (message) => {
+                missedLink = message;
+              }),
         { settle: args.settle, settleTimeoutMs: args.settleTimeoutMs },
       );
 
@@ -146,7 +177,7 @@ class ClickTool extends BaseBrowserToolExecutor {
               type: 'text',
               text: JSON.stringify({
                 success: true,
-                message: result.message || 'Click operation successful',
+                message: missedLink || result.message || 'Click operation successful',
                 elementInfo: result.elementInfo,
                 navigationOccurred: result.navigationOccurred || page?.navigated || undefined,
                 clickMethod,

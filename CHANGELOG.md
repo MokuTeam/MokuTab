@@ -4,6 +4,15 @@ All notable changes to MokuTab, called WorkatoMCP before 2.0. Versions refer to 
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions. Dates are the commit dates of the corresponding release.
 
+## Unreleased
+
+### Fixed
+
+- **A link that opens a new tab no longer brings Chrome to the front.** On macOS a click of an agent on a `target="_blank"` link in the minimized agents window put Chrome in front of the app that the person was working in. The new tab now opens in the background, belongs to the agent and is named in `new_tabs` as before. The new page gets the same cookies as from a real click, also after a redirect to another site, but no referrer. If the original page disappears, the fallback omits `SameSite=Strict` cookies even on the same site. Not covered: a button that calls `window.open`, clicked with `chrome_snapshot_click`.
+- **A click by coordinates no longer reports success when it stops at an iframe.** `chrome_computer` and `chrome_click_element` clicked the frame element, and nothing inside got the click. They now return an error and click nothing. If the frame works on its own, open its URL with `chrome_lease_tab` and use a selector there. A double or triple click still reaches the frame, now also a frame of another site in a hidden tab.
+- **A click by coordinates reaches the element inside a shadow root**, not only its host. At a point without an element it returns an error instead of success.
+- **`chrome_snapshot_click` hits the right place on a scrolled page.** It looked for a cover at the wrong point, so it clicked through a real cover, refused a free button or sent DOM events instead of a mouse click. It also no longer calls a button covered by its own content, such as a `::before` or slotted text, or by a layer that lets clicks through (`pointer-events: none`).
+
 ## bridge 2.16.2 · shared 2.16.2 (2026-12-28)
 
 ### Fixed
