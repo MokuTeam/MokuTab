@@ -4,6 +4,7 @@ import { networkCaptureStartTool } from '@/entrypoints/background/tools/browser/
 import { networkDebuggerStartTool } from '@/entrypoints/background/tools/browser/network-capture-debugger';
 import { navigateTool } from '@/entrypoints/background/tools/browser/common';
 import { agentTabInfo, closeAgentTab } from '@/entrypoints/background/agent-tabs';
+import { releaseAgentTabOwnership } from '@/entrypoints/background/agent-tab-registry';
 
 import { consoleTool } from '@/entrypoints/background/tools/browser/console';
 import { webFetcherTool } from '@/entrypoints/background/tools/browser/web-fetcher';
@@ -64,6 +65,24 @@ describe('navigate reporting for tab hygiene', () => {
     (chrome.tabs.query as any).mockResolvedValue([]);
     const opened = await call();
     expect(opened).toMatchObject({ isError: false, admitted_tab_ids: [401] });
+  });
+
+  test('the bridge receives only ids still owned by the session after a handoff', async () => {
+    (chrome.windows.create as any).mockResolvedValueOnce({
+      id: 20,
+      tabs: [{ id: 402 }, { id: 403 }],
+    });
+    releaseAgentTabOwnership(403);
+    const result = await handleCallTool({
+      name: '__mokutab_conditional_tab_tool',
+      args: { url: 'https://example.com/new', newWindow: true, settle: false },
+      tabAdmission: { name: 'chrome_navigate' },
+    });
+    expect(result).toMatchObject({
+      isError: false,
+      opened_tab_ids: [402],
+      admitted_tab_ids: [402],
+    });
   });
 
   test.each([false, true])(

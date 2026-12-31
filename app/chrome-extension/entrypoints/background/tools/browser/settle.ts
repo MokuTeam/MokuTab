@@ -33,6 +33,7 @@ import {
   watchDuringCall,
 } from './dialog-tracker';
 import { backgroundLinkListeners } from './background-link';
+import { isPersonTabOrPendingLink } from '../../agent-tabs';
 import { takenByPersonErrorPayload } from '../../held-tabs';
 
 export interface PageReport {
@@ -251,10 +252,9 @@ function watchTab(tabId: number): NavigationWatch {
     finished: () => finished,
     targetUrl: () => target,
     newTabs: () =>
-      [...created.values()].map((t) => ({
-        tabId: t.id as number,
-        url: t.pendingUrl || t.url || '',
-      })),
+      [...created.values()]
+        .map((t) => ({ tabId: t.id as number, url: t.pendingUrl || t.url || '' }))
+        .filter((t) => !isPersonTabOrPendingLink(t.tabId)),
     stop: () => {
       wn?.onBeforeNavigate?.removeListener(onBefore);
       wn?.onCommitted?.removeListener(onCommitted);
@@ -530,7 +530,9 @@ async function finishReport(
   if (pendingUrl) report.pending_url = pendingUrl;
   if (tab && tab.status === 'loading') report.loading = true;
   if (timedOut) report.timed_out = true;
-  if (state.newTabs.length) report.new_tabs = state.newTabs;
+  // A popup can change hands during the DOM quiet wait.
+  const newTabs = state.newTabs.filter((t) => !isPersonTabOrPendingLink(t.tabId));
+  if (newTabs.length) report.new_tabs = newTabs;
   return report;
 }
 
@@ -669,8 +671,9 @@ export function withOpenedTabIds(result: ToolResult, ids: readonly number[]): To
   for (const id of ids) {
     if (typeof id === 'number' && Number.isInteger(id) && id >= 0) merged.add(id);
   }
-  if (merged.size === 0) return result;
-  return { ...result, opened_tab_ids: [...merged] };
+  const opened = [...merged].filter((id) => !isPersonTabOrPendingLink(id));
+  if (opened.length === 0 && !result.opened_tab_ids) return result;
+  return { ...result, opened_tab_ids: opened };
 }
 
 /**
