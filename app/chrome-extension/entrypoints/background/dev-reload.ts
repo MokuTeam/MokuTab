@@ -13,6 +13,7 @@
  */
 
 import { STORAGE_KEYS } from '@/common/constants';
+import { closeAllTurns } from './turn';
 
 /** Enough for the reply to reach the bridge before the worker dies. */
 export const DEV_RELOAD_DEFAULT_DELAY_MS = 300;
@@ -95,6 +96,6 @@ export function scheduleExtensionReload(delayMs: unknown): { reload_in_ms: numbe
       ? Math.min(Math.max(Math.round(delayMs), 0), DEV_RELOAD_MAX_DELAY_MS)
       : DEV_RELOAD_DEFAULT_DELAY_MS;
   reloadScheduled = true;
-  setTimeout(() => chrome.runtime.reload(), delay);
+  setTimeout(() => void closeAllTurns().finally(() => chrome.runtime.reload()), delay);
   return { reload_in_ms: delay };
 }

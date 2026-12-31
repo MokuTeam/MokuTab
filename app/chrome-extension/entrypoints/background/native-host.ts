@@ -33,6 +33,7 @@ import { notifyBridgeReady, setBridgeSender } from './bridge-channel';
 import { createModulePopupHandlers } from './module-popup';
 import { createTabHygieneSync } from '@/common/tab-hygiene';
 import { ViewerCaptureManager, pushViewerMessage } from './viewer-capture';
+import { closeAllTurns, closeTurn, openTurn, startTurns, turnCommand } from './turn';
 
 const LOG_PREFIX = '[NativeHost]';
 
@@ -655,6 +656,21 @@ async function connectWebSocket(port: number): Promise<boolean> {
             };
           }
           ws.send(JSON.stringify({ responseToRequestId: message.requestId, payload }));
+        } else if (message.type === NativeMessageType.TURN_OPEN && message.requestId) {
+          let payload: Record<string, unknown>;
+          try {
+            payload = { status: 'success', data: await openTurn(message.payload) };
+          } catch (error) {
+            payload = {
+              status: 'error',
+              error: error instanceof Error ? error.message : String(error),
+            };
+          }
+          ws.send(JSON.stringify({ responseToRequestId: message.requestId, payload }));
+        } else if (message.type === NativeMessageType.TURN_COMMAND) {
+          await turnCommand(message.payload);
+        } else if (message.type === NativeMessageType.TURN_CLOSE) {
+          await closeTurn(message.payload.turn);
         } else if (message.requestId && typeof message.type === 'string') {
           // A request type this extension does not know (a newer bridge): say
           // so at once instead of letting the bridge wait for its timeout.
@@ -676,6 +692,7 @@ async function connectWebSocket(port: number): Promise<boolean> {
       isWsConnecting = false;
       bridgeRequests.rejectAll('the bridge connection closed');
       void viewerCapture.stopAll();
+      void closeAllTurns();
       // Until the next bridge says it hands tabs back, no guard is armed.
       setBridgeHandsTabsBack(false);
 
@@ -857,6 +874,8 @@ export const initNativeHostListener = () => {
   );
   // Keep per-profile tab hygiene setting synced whenever the popup updates it.
   tabHygieneSync.start();
+  startTurns((turn, message) => sendViewerPush(NativeMessageType.TURN_MESSAGE, { turn, message }));
+
   // Listeners a module needs from the start (MV3: registered synchronously).
   for (const module of EXTENSION_MODULES) {
     try {

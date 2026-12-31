@@ -247,6 +247,15 @@ async function closeAgentsWindowIfEmpty(): Promise<void> {
   }
 }
 
+/** For a turn: its tab is in no list meanwhile, so the window could look empty. */
+export function keepAgentsWindow(): () => void {
+  agentWindowUsers += 1;
+  return () => {
+    agentWindowUsers -= 1;
+    if (agentWindowUsers === 0) void closeAgentsWindowIfEmpty();
+  };
+}
+
 /**
  * One look at the agents window. True when nothing is left to check (closed,
  * gone, in use again); false when it still held other tabs or its tabs could
