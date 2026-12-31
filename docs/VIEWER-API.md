@@ -4,6 +4,7 @@ Local HTTP and WebSocket API for watching tabs held by AI agents across every co
 
 - **Phase 1 (built):** agent identity headers, bearer token file, and `GET /view/tabs`.
 - **Phase 2 (built):** `WS /view/stream` and human input takeover.
+- **A turn (built):** `WS /view/turn`, one tab for a person alone, for example for a sign-in from a phone.
 
 ## Agent identity
 
@@ -217,3 +218,88 @@ Phase 2 (built). While a person holds control of a tab (`holder.kind === "person
   - `chrome_owner_tabs` with `action: "list"`.
   - `chrome_gif_recorder` with `action: "status"`.
 - Control returns to the agent on `{ "type": "release" }`, when the holding viewer WebSocket closes, or after 10 minutes without input.
+
+## `WS /view/turn`
+
+A person does one step in a tab from another screen: a sign-in, a code, a consent. The client of this socket (a local dashboard server) gets Chrome's debugger for that tab and its pop-ups, from a fixed list of commands. For every tool, list, viewer, capture and recording the tab does not exist meanwhile. A turn lasts as long as the socket.
+
+Token and `Origin` rules are those of every `/view/*` route. Unlike the other routes, an open turn counts as activity: the bridge does not restart for an update in the middle. At most 8 turns at a time; more than one per profile is fine.
+
+All messages are JSON objects. A bridge without this route answers `404`.
+
+### Opening
+
+The first message opens the tab:
+
+- `{ "open": "new", "profile": "work" }`: a fresh tab with `about:blank`, without an opener, in the agents window. The HTTP cache and service workers are off in it. Go to the first page with `Page.navigate` once the size is set. The tab is closed at the end; the sign-in stays in the profile.
+- `{ "open": "tab", "profile": "work", "tab_id": 123 }`: a tab that an agent has leased, as it stands. The agent gets it back at the end.
+
+The answer is `{ "opened": 123 }`, after at most 30 seconds, or one refusal, after which the socket closes: `{ "error": "<text>", "code": "<code>" }`.
+
+| code            | meaning                                                        |
+| --------------- | -------------------------------------------------------------- |
+| `bad_request`   | the first message does not open a tab                          |
+| `no_profile`    | the profile is not connected                                   |
+| `not_leased`    | no agent has leased this tab                                   |
+| `held`          | a person has the tab already, here or in `/view/stream`        |
+| `too_many`      | 8 turns are open                                               |
+| `old_extension` | the extension of this profile does not know turns              |
+| `failed`        | the extension could not open it, for example no web page in it |
+
+### Commands
+
+`{ "id": 1, "method": "Page.reload", "params": {}, "tab": 124, "session": "<id>", "loader": "<loaderId>" }` is answered with `{ "id": 1, "result": {} }` or `{ "id": 1, "error": "<text>" }`. Without `tab` it goes to the tab that was opened; `session` names a frame of another site. Answers can come in another order. Some commands answer only when a dialog of the page is closed, so set no short time limit.
+
+Allowed are these commands of the [Chrome DevTools Protocol](https://chromedevtools.github.io/devtools-protocol/):
+
+- `Input.*` and `Emulation.*`
+- `Page.enable`, `navigate` (only `http` and `https`), `reload`, `stopLoading`, `getFrameTree`, `getLayoutMetrics`, `getNavigationHistory`, `navigateToHistoryEntry`, `captureScreenshot`, `startScreencast`, `stopScreencast`, `screencastFrameAck`, `handleJavaScriptDialog`, `setInterceptFileChooserDialog`
+- `Fetch.enable`, `continueRequest`, `continueWithAuth`, `failRequest` (for the sign-in window of HTTP)
+
+and one of MokuTab:
+
+- `Turn.evaluate` with `{ "expression": "...", "frameId": "...", "awaitPromise": false }`: runs a script beside the page, in an isolated world. It shares the document, but no variables with the page. The result is `{ "value": ... }`, a plain JSON value. `frameId` is a frame of the same tab or session, by default its main frame.
+
+**For one page only: `loader`.** The page can leave between the look of the client and its command, and a touch or a password would land on the next site. A command with `loader`, the `loaderId` of the main frame it was made for (from `Page.frameNavigated` or `Page.getFrameTree`), is refused with the error `page_changed` when the main frame of its tab shows another document now, or has started to go to one. Send it with every `Input.*` command and with every `Turn.evaluate` that changes something. A script runs in that document or not at all, so put a secret in with `Turn.evaluate`: an `Input.*` command can already be on its way inside Chrome when the page leaves, which is rare but not impossible. `loader` speaks of the main frame only: a frame inside that changes its page is not noticed. Input with `loader` goes in order: each command waits until Chrome has answered the press or release before it (a second at most), so that a tap cannot end on the next page. Chrome never answers a press when the page leaves in the same instant; MokuTab answers `page_changed` after a second. A refused touch end is sent on as a touch cancel, which clicks nowhere; without it the next touch would be lost. A navigation within the document changes nothing. Without `loader` nothing is checked.
+
+No command of Chrome in this list gives the cookies of the browser or the content of the network. `Turn.evaluate` can read and do what a script of that page could, so the token is worth as much as the signed-in pages: keep it on the machine.
+
+### Events
+
+`{ "event": "Page.frameNavigated", "tab": 123, "session": "<id>", "params": {} }`. Events of the domains `Page`, `Input`, `Fetch` and `Inspector` come through; `Fetch.requestPaused` only with `requestId`, `frameId`, `resourceType` and `url`. MokuTab adds:
+
+| event                | meaning                                                                                                                                                                                                        |
+| -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Turn.tabOpened`     | a pop-up `tab` belongs to the turn now, opened by `params.opener`. Set its size and start its screencast. Chrome can come to the front on the computer when it opens                                           |
+| `Turn.tabRefused`    | a pop-up could not be made ready and was closed                                                                                                                                                                |
+| `Turn.tabClosed`     | a pop-up is gone                                                                                                                                                                                               |
+| `Turn.stayed`        | the main frame had started to go to another document and did not arrive (a download, an empty answer, a stop): `params.loaderId` is still there and good again. `Page.frameStoppedLoading` can come much later |
+| `Turn.frameAttached` | a frame of another site: use `params.session` for commands in it, `params.frameId` is its frame. The page and `Turn.evaluate` of its parent cannot read it otherwise                                           |
+| `Turn.frameDetached` | the frame of `params.session` is gone                                                                                                                                                                          |
+
+Chrome's window for a passkey is off from the start, in pop-ups too, because it is not in the picture and takes every touch: a request for a passkey stays unanswered, and the page offers another way. For that a pop-up can be loaded a second time when it opens. A passkey window that was open in an agent's tab before the turn stays.
+
+When a page calls another program ("Open in the app"), Chrome takes the debugger away from the tab for a moment. MokuTab takes it up again by itself and repeats the last `Emulation.*`, `Page.startScreencast`, `Page.setInterceptFileChooserDialog` and `Fetch.enable`; commands wait meanwhile. Only the frames of other sites come again, with a new `session`.
+
+### The end
+
+Send `{ "close": true }` or close the socket. With `close` the last message is `{ "ended": "<reason>" }`, sent when the browser is as before; then the socket closes.
+
+| reason           | meaning                                                    |
+| ---------------- | ---------------------------------------------------------- |
+| `closed`         | the client asked for it                                    |
+| `tab_closed`     | the tab was closed in Chrome or by its page                |
+| `canceled`       | Cancel on Chrome's debugging bar                           |
+| `browser_gone`   | Chrome or the extension is gone; it puts itself back alone |
+| `bridge_stopped` | the bridge stops or restarts                               |
+
+The extension ends a turn by itself in each of these cases, also when the bridge is killed, the extension reloads or its worker starts again. A fresh tab and all pop-ups are closed without a question of the page; in an agent's tab size, touch, focus and screencast go back to what they were.
+
+### What others see
+
+- A tool that names the tab gets `held_by_person`; for all other tools it is not there. A tool that is at work in the tab when the turn opens loses it at that moment and gets no result.
+- Cookies and storage belong to the profile, not to the tab: a sign-in counts for the whole profile from the moment the site sets its cookie.
+- The addresses of a turn stay in Chrome's history like those of any other visit, but `chrome_history` and `chrome_handle_download` do not show them until Chrome is closed.
+- `GET /view/tabs` lists a leased tab without its address and title, or not at all.
+- Not covered: a script that an agent left in its own tab before the turn stays part of that page. For a password always open a `new` tab.
+- Another local program of the same user is no stranger to Chrome's files, as described under [Limits](#limits). It can neither list the open turns nor join one.
