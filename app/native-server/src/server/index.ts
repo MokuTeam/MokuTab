@@ -38,6 +38,7 @@ import {
   parseViewTabsFilter,
   writeViewToken,
 } from './viewer';
+import { attachTurn, closeTurns, installTurns } from './turn-line';
 import { parseStreamQuery, viewerStreamManager, type ParsedStreamQuery } from './viewer-stream';
 
 const parsedStreamQueries = new WeakMap<FastifyRequest, ParsedStreamQuery>();
@@ -113,6 +114,7 @@ export class Server {
   constructor(options?: { transportCloseTimeoutMs?: number }) {
     this.transportCloseTimeoutMs = options?.transportCloseTimeoutMs ?? TRANSPORT_CLOSE_TIMEOUT_MS;
     viewerStreamManager.install(profileRegistry);
+    installTurns();
     this.fastify = Fastify({
       logger: SERVER_CONFIG.LOGGER_ENABLED,
       forceCloseConnections: true,
@@ -247,6 +249,25 @@ export class Server {
           return;
         }
         void viewerStreamManager.attach(socket, parsed);
+      },
+    );
+
+    this.fastify.get(
+      '/view/turn',
+      {
+        websocket: true,
+        preValidation: async (request, reply) => {
+          if (request.headers.origin !== undefined) {
+            await reply.code(HTTP_STATUS.FORBIDDEN).send({ error: 'origin not allowed' });
+          } else if (!isValidBearerToken(request.headers.authorization, this.viewToken)) {
+            await reply.code(HTTP_STATUS.UNAUTHORIZED).send({ error: 'unauthorized' });
+          }
+        },
+      },
+      (socket, req) => {
+        const known = isValidBearerToken(req.headers.authorization, this.viewToken);
+        if (req.headers.origin !== undefined || !known) socket.close();
+        else attachTurn(socket);
       },
     );
   }
@@ -625,6 +646,7 @@ export class Server {
   private async shutdown(): Promise<void> {
     try {
       viewerStreamManager.closeAll();
+      closeTurns();
       // Held long polls would keep close() waiting for minutes.
       watchManager.releaseWaiters();
       watchManager.flush();
