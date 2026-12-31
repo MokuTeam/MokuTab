@@ -8,6 +8,7 @@ import { moduleEnabled, type ExtensionModule } from '../extension-module';
 import { runExclusiveForTab, runSharedForTab } from './tab-queue';
 import { isPersonTabOrPendingLink } from '../agent-tabs';
 import { setLeasedTabs } from '../leased-tabs';
+import { isClosedTab } from '../closed-tabs';
 import { hasHeldTabs, heldByPersonToolResult, isHeldTab, setHeldTabs } from '../held-tabs';
 import { getOwnerSetTabIds } from '../owner-tabs';
 import { findNavigateCandidateTab } from './browser/common';
@@ -227,6 +228,8 @@ async function dispatchTool(param: ToolCallParam): Promise<ToolResult> {
     return heldByPersonToolResult();
   }
   const tabId = param.args?.tabId;
+  // Such a tab does not exist for a tool. This answer says why.
+  if (isClosedTab(tabId)) return heldByPersonToolResult();
   // chrome_handle_dialog answers the dialog another call on this tab is blocked
   // on; queueing it behind that call would deadlock the tab.
   if (typeof tabId === 'number' && param.name !== 'chrome_handle_dialog') {
@@ -235,7 +238,9 @@ async function dispatchTool(param: ToolCallParam): Promise<ToolResult> {
     return queue(tabId, async () => {
       await recheckDialog(tabId);
       // Re-check inside the per-tab queue in case take landed while this call waited.
-      if (param.readOnly !== true && isHeldTab(tabId)) return heldByPersonToolResult();
+      if (isClosedTab(tabId) || (param.readOnly !== true && isHeldTab(tabId))) {
+        return heldByPersonToolResult();
+      }
       const dialog = BLOCKED_BY_DIALOG.has(param.name) ? openDialog(tabId) : null;
       if (dialog) return createErrorResponse(new DialogOpenError(tabId, dialog).message);
       return executeTool(tool, param, owner);
