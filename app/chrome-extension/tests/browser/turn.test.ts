@@ -179,6 +179,15 @@ describe('opening', () => {
     expect(methods(FRESH)).toContain('Runtime.runIfWaitingForDebugger');
   });
 
+  it('makes a hidden tab act as a visible one before the client can set a size', async () => {
+    await turns.openTurn({ turn: 't', tabId: AGENT });
+    const focus = ['Emulation.setFocusEmulationEnabled', { enabled: true }, undefined];
+    expect(sent).toContainEqual([AGENT, ...focus]);
+    open.set(POP, '');
+    api.tabs.onCreated.fire({ id: POP, openerTabId: AGENT });
+    await vi.waitFor(() => expect(sent).toContainEqual([POP, ...focus]));
+  });
+
   it('takes the tab of an agent as it stands, also from a tool that has the debugger', async () => {
     attached.add(AGENT);
     expect(await turns.openTurn({ turn: 't', tabId: AGENT })).toEqual({ tab: AGENT });
@@ -620,7 +629,8 @@ describe('the end', () => {
     api.debugger.onDetach.fire({ tabId: FRESH }, 'target_closed');
     await ask({ method: 'Page.reload' });
     const again = methods(FRESH).filter((method) => /^(Emulation|Page\..*cast)/i.test(method));
-    expect(again).toEqual(['Page.startScreencast']);
+    // The first is of MokuTab itself, as at the start.
+    expect(again).toEqual(['Emulation.setFocusEmulationEnabled', 'Page.startScreencast']);
   });
 
   it('answers a page that asks to stay', async () => {

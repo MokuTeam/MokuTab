@@ -142,6 +142,8 @@ async function prepare(target: Target, fresh: boolean): Promise<void> {
     // First: Chrome's window for a passkey is not in the picture and takes every touch.
     ['WebAuthn.enable', { enableUI: false }],
     ['Page.enable'],
+    // A hidden tab gives no picture, answers no touch and keeps the size of the turn without this.
+    ['Emulation.setFocusEmulationEnabled', { enabled: true }],
     [
       'Page.addScriptToEvaluateOnNewDocument',
       { source: LEAVE_QUIETLY, worldName: WORLD, runImmediately: true },

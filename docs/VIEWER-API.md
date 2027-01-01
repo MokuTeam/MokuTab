@@ -280,6 +280,8 @@ No command of Chrome in this list gives the cookies of the browser or the conten
 | `Turn.frameAttached` | a frame of another site: use `params.session` for commands in it, `params.frameId` is its frame. The page and `Turn.evaluate` of its parent cannot read it otherwise                                           |
 | `Turn.frameDetached` | the frame of `params.session` is gone                                                                                                                                                                          |
 
+The tab acts as a visible and focused one from the start, pop-ups too, although it stays hidden on the computer: MokuTab turns on `Emulation.setFocusEmulationEnabled` itself. Leave it on. Without it a hidden tab gives no screencast frames, leaves touches without an answer, and keeps the size of the turn after the end.
+
 Chrome's window for a passkey is off from the start, in pop-ups too, because it is not in the picture and takes every touch: a request for a passkey stays unanswered, and the page offers another way. For that a pop-up can be loaded a second time when it opens. A passkey window that was open in an agent's tab before the turn stays.
 
 When a page calls another program ("Open in the app"), Chrome takes the debugger away from the tab for a moment. MokuTab takes it up again by itself and repeats the last `Emulation.*`, `Page.startScreencast`, `Page.setInterceptFileChooserDialog` and `Fetch.enable`; commands wait meanwhile. Only the frames of other sites come again, with a new `session`.
