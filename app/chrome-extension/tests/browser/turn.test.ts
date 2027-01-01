@@ -8,6 +8,7 @@ function event() {
     addListener: (listener: Listener) => void listeners.add(listener),
     removeListener: (listener: Listener) => void listeners.delete(listener),
     fire: (...args: any[]) => [...listeners].forEach((listener) => listener(...args)),
+    size: () => listeners.size,
   };
 }
 
@@ -51,7 +52,8 @@ async function start() {
   api = {
     storage: {
       local: {
-        get: async (key: string) => ({ [key]: stored[key] }),
+        get: async (keys: string | string[]) =>
+          Object.fromEntries([keys].flat().map((key) => [key, stored[key]])),
         set: async (items: object) => void Object.assign(stored, structuredClone(items)),
         remove: async (key: string) => void delete stored[key],
       },
@@ -127,6 +129,46 @@ beforeEach(async () => {
   await start();
 });
 
+it('hides the address of a pop-up that is a download before its first request', async () => {
+  await turns.openTurn({ turn: 't' });
+  expect(await chrome.history.search({ text: '' })).toHaveLength(1);
+  open.set(POP, '');
+  // Its request came before this news, so nobody knew then whose it was.
+  api.tabs.onCreated.fire({ id: POP, openerTabId: FRESH, pendingUrl: 'https://bank/code=1' });
+  await vi.waitFor(async () => expect(await chrome.history.search({ text: '' })).toEqual([]));
+});
+
+describe('without a turn', () => {
+  const listened = () =>
+    [api.webRequest, api.webNavigation, api.debugger, api.tabs]
+      .flatMap((area) => Object.values(area) as { size?: () => number }[])
+      .reduce((sum, { size }) => sum + (size?.() ?? 0), 0);
+
+  it('listens to nothing in Chrome until the first one opens', async () => {
+    expect(listened()).toBe(0);
+    await turns.openTurn({ turn: 't' });
+    const first = listened();
+    expect(first).toBeGreaterThan(5);
+    await turns.closeTurn('t');
+    await turns.openTurn({ turn: 'u' });
+    expect(listened()).toBe(first);
+  });
+
+  it('listens again at once in a new worker when a turn is left over', async () => {
+    await turns.openTurn({ turn: 't' });
+    await start();
+    await vi.waitFor(() => expect(open.has(FRESH)).toBe(false));
+    expect(listened()).toBeGreaterThan(5);
+  });
+
+  it('looks into the storage once when a worker starts', async () => {
+    const get = vi.spyOn(api.storage.local, 'get');
+    turns.startTurns(() => {});
+    await chrome.history.search({ text: '' });
+    expect(get.mock.calls).toEqual([[['turnTabs', 'turnPages']]]);
+  });
+});
+
 describe('opening', () => {
   it('opens a tab of its own without cache, service worker and passkey window', async () => {
     expect(await turns.openTurn({ turn: 't' })).toEqual({ tab: FRESH });
@@ -175,6 +217,9 @@ describe('commands', () => {
   it.each([
     'Runtime.evaluate',
     'Network.getAllCookies',
+    // It can carry paths of local files.
+    'Input.dispatchDragEvent',
+    'Input.setInterceptDrags',
     'Network.getResponseBody',
     'Page.addScriptToEvaluateOnNewDocument',
     'Page.getResourceContent',

@@ -15,7 +15,7 @@ import {
   waitWith,
 } from './closed-tabs';
 import { acquireKeepalive } from './keepalive-manager';
-import { forgetTurnPages, hideFromHistory } from './turn-history';
+import { findTurnPages, forgetTurnPages, hideFromHistory, KEY as PAGES_KEY } from './turn-history';
 
 const KEY = 'turnTabs';
 const WORLD = 'mokutab-turn';
@@ -31,7 +31,8 @@ const LEAVE_QUIETLY = `addEventListener('beforeunload', (event) => {
 }, true)`;
 
 const COMMANDS = new RegExp(
-  '^((Input|Emulation)\\.\\w+' +
+  '^(Input\\.(dispatch(Touch|Mouse|Key)Event|insertText)' +
+    '|Emulation\\.\\w+' +
     '|Page\\.(enable|navigate|reload|stopLoading|getFrameTree|getLayoutMetrics' +
     '|getNavigationHistory|navigateToHistoryEntry|captureScreenshot|startScreencast' +
     '|stopScreencast|screencastFrameAck|handleJavaScriptDialog|setInterceptFileChooserDialog)' +
@@ -222,6 +223,7 @@ function end(turn: Turn, reason: string): Promise<void> {
 async function open(id: string, tabId?: number): Promise<{ tab: number }> {
   if (turns.has(id)) throw new Error('This turn is open already.');
   await recovered;
+  listenToChrome();
   const fresh = tabId === undefined;
   const tab = fresh ? (await openAgentTab({ url: 'about:blank' })).tabId : tabId;
   if (isClosedTab(tab)) throw new Error('Another turn is open in this tab.');
@@ -398,13 +400,15 @@ export async function turnCommand(message: Params): Promise<void> {
   }
 }
 
-function adopt(tabId: number, opener: unknown): void {
+function adopt(tabId: number, opener: unknown, url?: string): void {
   const turn = turnOf(opener);
   if (turn?.ended || stuck.has(opener as number)) {
     closeTabToAgents(tabId);
     void remove(tabId).then(remember);
     return;
   }
+  // Its first request can be older than this: a link that is a download.
+  if (turn && url) void hideFromHistory(url);
   if (!turn || turn.tabs.has(tabId)) return;
   closeTabToAgents(tabId);
   turn.tabs.add(tabId);
@@ -529,8 +533,12 @@ function onDebuggerEvent(source: Target, method: string, params: Params = {}): v
 
 /** A worker before this one ended in the middle of a turn. */
 async function recover(): Promise<void> {
-  const left: { id: number; keep: boolean }[] = (await chrome.storage.local.get(KEY))?.[KEY] ?? [];
+  const read = chrome.storage.local.get([KEY, PAGES_KEY]);
+  await findTurnPages(read);
+  const left: { id: number; keep: boolean }[] = (await read)?.[KEY] ?? [];
+  if (!left.length) return;
   for (const { id } of left) closeTabToAgents(id);
+  listenToChrome();
   for (const { id, keep } of left) {
     if (keep) {
       await within(attach(id));
@@ -541,14 +549,15 @@ async function recover(): Promise<void> {
     await within(attach(id).then(() => send({ tabId: id }, 'Page.enable')));
     await remove(id);
   }
-  if (left.length) await remember();
+  await remember();
 }
 
-export function startTurns(tell: typeof say): void {
-  say = tell;
-  // Everything else waits until the browser is as before.
-  recovered = recover();
-  waitWith(recovered);
+let listening = false;
+
+/** From the first turn of this worker on. Without one, nothing here runs or wakes the worker. */
+function listenToChrome(): void {
+  if (listening) return;
+  listening = true;
   listen(chrome.debugger?.onEvent, onDebuggerEvent);
   listen(chrome.debugger?.onDetach, (source: Target, reason: string) => {
     if (reason === 'canceled_by_user') leave(source.tabId, 'canceled');
@@ -558,9 +567,11 @@ export function startTurns(tell: typeof say): void {
     stuck.delete(tabId);
     leave(tabId, 'tab_closed');
   });
-  listen(chrome.tabs?.onCreated, (tab: chrome.tabs.Tab) => adopt(tab.id!, tab.openerTabId));
-  listen(chrome.webNavigation?.onCreatedNavigationTarget, ({ tabId, sourceTabId }: Params) =>
-    adopt(tabId, sourceTabId),
+  listen(chrome.tabs?.onCreated, (tab: chrome.tabs.Tab) =>
+    adopt(tab.id!, tab.openerTabId, tab.pendingUrl),
+  );
+  listen(chrome.webNavigation?.onCreatedNavigationTarget, (target: Params) =>
+    adopt(target.tabId, target.sourceTabId, target.url),
   );
   const visited = ({ tabId, frameId, url }: Params) => {
     if (frameId === 0 && turnOf(tabId)) void hideFromHistory(url);
@@ -585,6 +596,13 @@ export function startTurns(tell: typeof say): void {
     urls: ['<all_urls>'],
     types: ['main_frame'],
   });
+}
+
+export function startTurns(tell: typeof say): void {
+  say = tell;
+  // Everything else waits until the browser is as before.
+  recovered = recover();
+  waitWith(recovered);
   chrome.runtime.onStartup?.addListener(() => void forgetTurnPages());
 }
 

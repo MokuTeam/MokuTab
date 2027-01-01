@@ -1,13 +1,24 @@
 /**
  * The addresses of a turn (codes of a sign-in among them) stay in Chrome's own
  * history, as after any sign-in, but no tool shows them until Chrome is closed.
- * The same holds for a download from such a page. Only salted hashes are kept, so that no address is written
- * down here. Imports nothing, like closed-tabs.ts.
+ * The same holds for what the person downloads. Only salted hashes are kept, so that no address
+ * is written down here. Imports nothing, like closed-tabs.ts.
  */
 
-const KEY = 'turnPages';
+export const KEY = 'turnPages';
 const LIMIT = 2_000;
 let known: Promise<{ salt: string; pages: Set<string> }> | undefined;
+let any = false;
+
+/** Known without a wait: most of the time there is nothing to leave out. */
+export function hasTurnPages(): boolean {
+  return any;
+}
+
+/** What a new worker finds: `read` is the one look into the storage at its start. */
+export async function findTurnPages(read: Promise<Record<string, any>>): Promise<void> {
+  any ||= Boolean((await read)?.[KEY]?.pages?.length);
+}
 
 function read() {
   known ??= chrome.storage.local.get(KEY).then((stored) => {
@@ -24,6 +35,7 @@ async function hash(salt: string, url: string): Promise<string> {
 }
 
 export async function hideFromHistory(url: string): Promise<void> {
+  any = true;
   const { salt, pages } = await read();
   const page = await hash(salt, url);
   if (pages.has(page)) return;
@@ -36,8 +48,9 @@ export async function withoutTurnPages<T extends object>(items: T[]): Promise<T[
   const { salt, pages } = await read();
   if (!pages.size) return items;
   const hidden = await Promise.all(
-    items.map(async (item: { url?: string; finalUrl?: string; referrer?: string }) => {
-      const urls = [item.url, item.finalUrl, item.referrer].filter((url) => url !== undefined);
+    items.map(async (item: { url?: string; finalUrl?: string }) => {
+      // Not by its referrer: an agent can work on the same page.
+      const urls = [item.url, item.finalUrl].filter((url) => url !== undefined);
       return (await Promise.all(urls.map((url) => hash(salt, url)))).some((page) =>
         pages.has(page),
       );
@@ -49,5 +62,6 @@ export async function withoutTurnPages<T extends object>(items: T[]): Promise<T[
 /** A new start of Chrome. */
 export async function forgetTurnPages(): Promise<void> {
   known = undefined;
+  any = false;
   await chrome.storage.local.remove(KEY);
 }

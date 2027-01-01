@@ -13,7 +13,10 @@ type AnyEvent = { addListener: AnyFunction; removeListener: AnyFunction };
 const closed = new Set<number>();
 /** How often a tab was closed: a call that began before a turn must not answer after it. */
 const closings = new Map<number, number>();
-let ready: Promise<unknown> = Promise.resolve();
+/** A turn was open since this worker started. Before that every call goes straight through. */
+let used = false;
+/** Only while a new worker reads what a turn before it has left. */
+let starting: Promise<unknown> | undefined;
 
 const AREAS = [
   'tabs',
@@ -46,6 +49,7 @@ export function isClosedTab(tabId: unknown): boolean {
 
 export function closeTabToAgents(tabId: number): void {
   if (closed.has(tabId)) return;
+  used = true;
   closed.add(tabId);
   closings.set(tabId, (closings.get(tabId) ?? 0) + 1);
   // Whoever works on the tab with the debugger sees it go, as if it was shut.
@@ -62,9 +66,10 @@ export function openTabToAgents(tabId: number): void {
   closed.delete(tabId);
 }
 
-/** Calls of other code wait for this. */
+/** Calls of other code wait for this, once in the life of a worker. */
 export function waitWith(work: Promise<unknown>): void {
-  ready = work.catch(() => undefined);
+  const done = () => void (starting = undefined);
+  starting = work.then(done, done);
 }
 
 const gone = (tabId: unknown) => new Error(`No tab with id: ${tabId}.`);
@@ -76,27 +81,49 @@ interface Guard {
   clean?: (result: any, ...args: any[]) => unknown;
   /** The answer for a closed tab, instead of an error. */
   absent?: unknown;
+  /** Whether there is anything to hide, by default whether a turn was open. */
+  needed?: () => boolean;
 }
 
 function guard(area: string, name: string, rule: Guard): void {
   const api = (chrome as any)[area];
   const own = api?.[name];
   if (typeof own !== 'function') return;
-  api[name] = async (...args: any[]) => {
-    await ready;
+  const needed = rule.needed ?? (() => used);
+  const refuse = (id: unknown) => {
+    if ('absent' in rule) return rule.absent;
+    throw gone(id);
+  };
+  const clean = (result: unknown, args: any[]) =>
+    rule.clean ? rule.clean(result, ...args) : result;
+  const checked = async (args: any[]) => {
     const ids = [await rule.tabs?.(...args)].flat();
     const before = ids.map((id) => closings.get(id as number));
     const hidden = () =>
       ids.find((id, i) => isClosedTab(id) || closings.get(id as number) !== before[i]);
-    const refuse = () => {
-      if ('absent' in rule) return rule.absent;
-      throw gone(hidden());
-    };
-    if (hidden() !== undefined) return refuse();
+    if (hidden() !== undefined) return refuse(hidden());
     const result = await own.apply(api, args);
-    if (hidden() !== undefined) return refuse();
-    return rule.clean ? rule.clean(result, ...args) : result;
+    if (hidden() !== undefined) return refuse(hidden());
+    return clean(result, args);
   };
+  /** The first turn opened while this call was on its way. */
+  const late = (result: unknown, args: any[]) => {
+    const named = rule.tabs?.(...args);
+    // It named no tab, and which one was in front then is not known any more.
+    const unknown = named instanceof Promise;
+    if (unknown) named.catch(() => undefined);
+    const ids = unknown ? [...closings.keys()] : [named].flat();
+    const hidden = ids.find((id) => closings.has(id as number));
+    return hidden === undefined ? clean(result, args) : refuse(hidden);
+  };
+  const call = (...args: any[]): unknown => {
+    if (starting) return starting.then(() => call(...args));
+    if (needed()) return checked(args);
+    const sent = own.apply(api, args);
+    if (typeof sent?.then !== 'function') return sent;
+    return sent.then((result: unknown) => (needed() ? late(result, args) : result));
+  };
+  api[name] = call;
 }
 
 /**
@@ -142,9 +169,10 @@ const openTabs = (tabs?: chrome.tabs.Tab[]) => tabs?.filter((tab) => !isClosedTa
 const openWindow = <T extends chrome.windows.Window>(win: T): T =>
   win?.tabs ? { ...win, tabs: openTabs(win.tabs) } : win;
 
-/** `withoutTurnPages` leaves out what has an address of a turn. */
+/** `withoutTurnPages` leaves out what has an address of a turn, `hasTurnPages` if there are any. */
 export function installClosedTabs(
   withoutTurnPages: <T extends object>(items: T[]) => Promise<T[]>,
+  hasTurnPages: () => boolean,
 ): void {
   for (const area of AREAS) if (chrome[area]) (real as any)[area] = { ...chrome[area] };
 
@@ -182,9 +210,12 @@ export function installClosedTabs(
   });
   for (const name of ['getFrame', 'getAllFrames'])
     guard('webNavigation', name, { tabs: (details) => details?.tabId, absent: null });
-  guard('history', 'search', { clean: withoutTurnPages });
-  guard('downloads', 'search', { clean: withoutTurnPages });
+  // These addresses stay hidden after the turn, and after the worker that had it.
+  const needed = hasTurnPages;
+  guard('history', 'search', { clean: withoutTurnPages, needed });
+  guard('downloads', 'search', { clean: withoutTurnPages, needed });
   guard('history', 'getVisits', {
+    needed,
     clean: async (visits, { url }) => ((await withoutTurnPages([{ url }])).length ? visits : []),
   });
 
@@ -198,9 +229,10 @@ export function installClosedTabs(
   mute(
     chrome.downloads?.onCreated,
     () => undefined,
-    async (item) => {
-      if (closed.size) await aMoment();
-      return (await withoutTurnPages([item])).length > 0;
+    (item) => {
+      if (!starting && !closed.size && !hasTurnPages()) return undefined;
+      const known = starting ?? (closed.size ? aMoment() : Promise.resolve());
+      return known.then(async () => (await withoutTurnPages([item])).length > 0);
     },
   );
   for (const name of ['onUpdated', 'onMoved', 'onAttached', 'onDetached'])
@@ -221,5 +253,6 @@ export function installClosedTabs(
 export function __resetClosedTabsForTest(): void {
   closed.clear();
   closings.clear();
-  ready = Promise.resolve();
+  used = false;
+  starting = undefined;
 }

@@ -17,6 +17,8 @@ const OTHER = 8;
 const tab = (id: number, active = false) => ({ id, active, windowId: 1, url: `https://x/${id}` });
 
 let api: any;
+/** The functions of Chrome, as they were before they got wrapped. */
+let own: Record<string, ReturnType<typeof vi.fn>>;
 let script: () => Promise<unknown>;
 let turn: typeof import('@/entrypoints/background/closed-tabs');
 let history: typeof import('@/entrypoints/background/turn-history');
@@ -69,15 +71,91 @@ beforeEach(async () => {
       getVisits: vi.fn(async () => [{ id: '1' }]),
     },
     downloads: {
-      search: vi.fn(async () => [{ url: 'https://x/a', referrer: 'https://x/code=1' }]),
+      search: vi.fn(async () => [{ url: 'https://x/a', finalUrl: 'https://x/code=1' }]),
       onCreated: event(),
+      onChanged: event(),
     },
     runtime: { onMessage: event(), onConnect: event() },
   };
+  own = { ...api.tabs, windowsRemove: api.windows.remove, downloadsSearch: api.downloads.search };
   vi.stubGlobal('chrome', api);
   turn = await import('@/entrypoints/background/closed-tabs');
   history = await import('@/entrypoints/background/turn-history');
   await import('@/entrypoints/background/closed-tabs-install');
+});
+
+describe('before the first turn', () => {
+  it('hands every call on in the same tick and asks Chrome nothing else', () => {
+    const calls: [string, () => unknown][] = [
+      ['get', () => chrome.tabs.get(TURN)],
+      ['update', () => chrome.tabs.update({ url: 'https://x' })],
+      ['query', () => chrome.tabs.query({})],
+    ];
+    for (const [name, call] of calls) {
+      own[name].mockClear();
+      void call();
+      expect(own[name], name).toHaveBeenCalledTimes(1);
+    }
+    own.query.mockClear();
+    void chrome.tabs.captureVisibleTab();
+    void chrome.windows.remove(1);
+    expect(own.captureVisibleTab).toHaveBeenCalledTimes(1);
+    expect(own.windowsRemove).toHaveBeenCalledTimes(1);
+    expect(own.query).not.toHaveBeenCalled();
+  });
+
+  it('gives back what Chrome gives back', () => {
+    own.update.mockReturnValueOnce('not a promise');
+    expect(chrome.tabs.update(OTHER, {})).toBe('not a promise');
+    own.update.mockImplementationOnce(() => {
+      throw new TypeError('Error in invocation');
+    });
+    expect(() => chrome.tabs.update(OTHER, {})).toThrow('Error in invocation');
+  });
+
+  it('hands events on at once, new tabs and downloads too', () => {
+    const heard = vi.fn();
+    chrome.tabs.onCreated.addListener(heard);
+    chrome.downloads.onCreated.addListener(heard);
+    api.tabs.onCreated.fire(tab(20));
+    api.downloads.onCreated.fire({ id: 1, url: 'https://x/a' });
+    expect(heard).toHaveBeenCalledTimes(2);
+    expect(api.storage.local.get).not.toHaveBeenCalled();
+  });
+
+  it('looks into no storage for the history', async () => {
+    expect(await chrome.history.search({ text: '' })).toHaveLength(2);
+    expect(await chrome.downloads.search({})).toHaveLength(1);
+    expect(api.storage.local.get).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a tab by its id', 'get', () => chrome.tabs.get(TURN)],
+    ['the visible tab', 'captureVisibleTab', () => chrome.tabs.captureVisibleTab()],
+  ])('gives no result for %s when the first turn opens meanwhile', async (_what, name, call) => {
+    let answer!: (value: unknown) => void;
+    own[name].mockImplementationOnce(() => new Promise((resolve) => (answer = resolve)));
+    const refused = expect(call()).rejects.toThrow(`No tab with id: ${TURN}.`);
+    turn.closeTabToAgents(TURN);
+    answer('secret');
+    await refused;
+  });
+
+  it('gives no picture even when another tab is in front by the time of the answer', async () => {
+    let answer!: (value: unknown) => void;
+    own.captureVisibleTab.mockImplementationOnce(() => new Promise((r) => (answer = r)));
+    const refused = expect(chrome.tabs.captureVisibleTab()).rejects.toThrow('No tab with id');
+    turn.closeTabToAgents(TURN);
+    own.query.mockImplementation(async () => [tab(OTHER, true)]);
+    answer('secret');
+    await refused;
+  });
+
+  it('gives a list without the tab when the first turn opens meanwhile', async () => {
+    const list = chrome.tabs.query({});
+    turn.closeTabToAgents(TURN);
+    expect((await list).map(({ id }) => id)).toEqual([OTHER]);
+  });
 });
 
 describe('a closed tab', () => {
@@ -180,6 +258,29 @@ describe('a closed tab', () => {
     }
   });
 
+  it('loses no download of another tab that completes before its late news', async () => {
+    const { waitForDownload } = await import('@/entrypoints/background/tools/browser/download');
+    vi.useFakeTimers();
+    try {
+      turn.closeTabToAgents(TURN);
+      let state = 'in_progress';
+      const item = () => ({ id: 3, filename: 'small.csv', url: 'https://x/small.csv', state });
+      own.downloadsSearch.mockImplementation(async ({ id }: { id?: number }) =>
+        id === 3 ? [item()] : [],
+      );
+      const wait = waitForDownload({ waitForComplete: true, timeoutMs: 5_000 });
+      const done = expect(wait).resolves.toMatchObject({ id: 3, state: 'complete' });
+      api.downloads.onCreated.fire(item());
+      state = 'complete';
+      api.downloads.onChanged.fire({ id: 3, state: { current: 'complete' } });
+      await vi.advanceTimersByTimeAsync(150);
+      vi.advanceTimersByTime(5_000);
+      await done;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('is not read before a new worker knows the closed tabs', async () => {
     let known!: () => void;
     turn.waitWith(new Promise<void>((resolve) => (known = resolve)));
@@ -196,10 +297,21 @@ describe('the addresses of a turn', () => {
     const created = vi.fn();
     chrome.downloads.onCreated.addListener(created);
     await history.hideFromHistory('https://x/code=1');
-    api.downloads.onCreated.fire({ id: 1, url: 'https://x/a', referrer: 'https://x/code=1' });
+    api.downloads.onCreated.fire({ id: 1, url: 'https://x/a', finalUrl: 'https://x/code=1' });
     api.downloads.onCreated.fire({ id: 2, url: 'https://x/b' });
-    await vi.waitFor(() => expect(created).toHaveBeenCalled());
-    expect(created.mock.calls.map(([{ id }]) => id)).toEqual([2]);
+    // An agent can work on a page that the person has seen too.
+    api.downloads.onCreated.fire({ id: 3, url: 'https://x/c', referrer: 'https://x/code=1' });
+    await vi.waitFor(() => expect(created).toHaveBeenCalledTimes(2));
+    expect(created.mock.calls.map(([{ id }]) => id)).toEqual([2, 3]);
+  });
+
+  it('are known to a new worker from its one look into the storage', async () => {
+    const read = Promise.resolve({ turnPages: { salt: 's', pages: ['x'] } });
+    expect(history.hasTurnPages()).toBe(false);
+    await history.findTurnPages(read);
+    expect(history.hasTurnPages()).toBe(true);
+    await history.forgetTurnPages();
+    expect(history.hasTurnPages()).toBe(false);
   });
 
   it('are in no history and in no list of downloads until Chrome is closed', async () => {
