@@ -347,6 +347,11 @@ function groupKey(profile: string, tabId: number): string {
 export class ViewerStreamManager {
   private viewers = new Map<string, ViewerConnection>();
   private tabGroups = new Map<string, TabWatchGroup>();
+  /** Tabs in which a person works through /view/turn. */
+  private holds = new Map<
+    string,
+    { profile: string; tabId: number; since: string; onEnd: Set<() => void> }
+  >();
   private registry: ProfileRegistry = profileRegistry;
   private installed = false;
   private unsubscribes: Array<() => void> = [];
@@ -392,20 +397,34 @@ export class ViewerStreamManager {
   }
 
   public getHolder(profile: string, tabId: number): { kind: 'person'; since: string } | null {
-    const group = this.tabGroups.get(groupKey(profile, tabId));
-    if (!group?.holder) return null;
-    return { kind: 'person', since: group.holder.since };
+    const holder = this.holderOf(profile, tabId);
+    return holder ? { kind: 'person', since: holder.since } : null;
   }
 
   public isHeld(profile: string, tabId: number): boolean {
-    const group = this.tabGroups.get(groupKey(profile, tabId));
-    return Boolean(group?.holder);
+    return Boolean(this.holderOf(profile, tabId));
+  }
+
+  private holderOf(profile: string, tabId: number) {
+    const key = groupKey(profile, tabId);
+    return this.holds.get(key) ?? this.tabGroups.get(key)?.holder;
+  }
+
+  /** A person has the tab until the returned function runs. */
+  public hold(profile: string, tabId: number): () => void {
+    const key = groupKey(profile, tabId);
+    const hold = { profile, tabId, since: new Date().toISOString(), onEnd: new Set<() => void>() };
+    this.holds.set(key, hold);
+    return () => {
+      if (this.holds.get(key) !== hold) return;
+      this.holds.delete(key);
+      fireHoldEnd(hold.onEnd);
+    };
   }
 
   /** Run `cb` once the current person holding this tab releases control; if not held, runs immediately. */
   public onHoldEnd(profile: string, tabId: number, cb: () => void): () => void {
-    const group = this.tabGroups.get(groupKey(profile, tabId));
-    const holder = group?.holder;
+    const holder = this.holderOf(profile, tabId);
     if (!holder) {
       fireHoldEnd([cb]);
       return () => {};
@@ -423,6 +442,7 @@ export class ViewerStreamManager {
         ids.push(group.tabId);
       }
     }
+    for (const hold of this.holds.values()) if (hold.profile === profile) ids.push(hold.tabId);
     return ids;
   }
 
@@ -894,7 +914,7 @@ export class ViewerStreamManager {
   }
 
   private acquireHold(group: TabWatchGroup, viewer: ViewerConnection): void {
-    if (group.holder && group.holder.viewerId !== viewer.id) {
+    if (this.holds.has(group.key) || (group.holder && group.holder.viewerId !== viewer.id)) {
       sendJson(viewer.socket, {
         type: 'error',
         code: 'held_by_other_viewer',

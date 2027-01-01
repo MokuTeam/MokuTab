@@ -318,8 +318,19 @@ export async function safeAutoCloseTab(
  */
 export async function sweepBridgeTabs(now = Date.now()): Promise<void> {
   return profileActivity.exit(async () => {
-    const expiredLeases = bridgeLeases.takeExpired(now, getProfileIdleMs);
-    const expiredTracked = bridgeTrackedTabs.takeExpired(now, getProfileIdleMs);
+    // A tab that a person has right now stays as it is, and its time starts again.
+    const again = ({ grace_until }: { grace_until?: number }) =>
+      grace_until === undefined ? undefined : now + SESSION_CLOSE_GRACE_MS;
+    const expiredLeases = bridgeLeases.takeExpired(now, getProfileIdleMs).filter((lease) => {
+      if (!viewerStreamManager.isHeld(lease.profile, lease.tabId)) return true;
+      bridgeLeases.add({ ...lease, last_used: now, grace_until: again(lease) });
+      return false;
+    });
+    const expiredTracked = bridgeTrackedTabs.takeExpired(now, getProfileIdleMs).filter((tab) => {
+      if (!viewerStreamManager.isHeld(tab.profile, tab.tabId)) return true;
+      bridgeTrackedTabs.restore(tab, now, again(tab));
+      return false;
+    });
     const releaseSlots = [
       ...expiredLeases.filter((lease) => !lease.adopted || lease.adoptedTracked),
       ...expiredTracked,

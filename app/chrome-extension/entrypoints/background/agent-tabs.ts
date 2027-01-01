@@ -32,6 +32,7 @@ import {
   setAgentWindowId,
   unregisterAgentTab,
 } from './agent-tab-registry';
+import { isClosedTab } from './closed-tabs';
 import { heldByPersonErrorPayload, isHeldTab, takenByPersonErrorPayload } from './held-tabs';
 import {
   clearBeforeUnloadAccepted,
@@ -245,6 +246,15 @@ async function closeAgentsWindowIfEmpty(): Promise<void> {
     agentsWindowClosing = null;
     done();
   }
+}
+
+/** For a turn: its tab is in no list meanwhile, so the window could look empty. */
+export function keepAgentsWindow(): () => void {
+  agentWindowUsers += 1;
+  return () => {
+    agentWindowUsers -= 1;
+    if (agentWindowUsers === 0) void closeAgentsWindowIfEmpty();
+  };
 }
 
 /**
@@ -778,7 +788,9 @@ export async function agentTabInfo(args: {
   if (args.existence_only === true) {
     // A failed get alone can also mean Chrome is unavailable. A successful
     // inventory confirms absence without treating an API error as a closed tab.
+    // The tab of a person's turn is in no list, but it is there.
     const exists =
+      isClosedTab(tabId) ||
       !!(await getTabOrNull(tabId)) ||
       (await chrome.tabs.query({})).some((tab) => tab.id === tabId);
     return { tabId, exists };

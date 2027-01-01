@@ -161,6 +161,22 @@ describe('agentTabInfo and closeAgentTab with a keep list', () => {
     expect(info).toMatchObject({ exists: true, pinned: true, keep: 'pinned' });
   });
 
+  it('still counts the tab that a person has in a turn', async () => {
+    const { closeTabToAgents, openTabToAgents } =
+      await import('@/entrypoints/background/closed-tabs');
+    (chrome.tabs.query as any) = vi.fn(async () => []);
+    expect(await agentTabInfo({ tabId: 9, existence_only: true })).toEqual({
+      tabId: 9,
+      exists: false,
+    });
+    closeTabToAgents(9);
+    expect(await agentTabInfo({ tabId: 9, existence_only: true })).toEqual({
+      tabId: 9,
+      exists: true,
+    });
+    openTabToAgents(9);
+  });
+
   it('reports keep: url_pattern for a matched tab, and nothing for the rest', async () => {
     patterns = ['site2.example.com/*'];
     tab(2);

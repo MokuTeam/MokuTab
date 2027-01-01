@@ -71,6 +71,11 @@ export enum NativeMessageType {
   VIEWER_META = 'viewer_meta',
   VIEWER_EVENT = 'viewer_event',
   VIEWER_HEARTBEAT = 'viewer_heartbeat',
+  // /view/turn: a person works in one tab. OPEN is a request, the rest is pushed.
+  TURN_OPEN = 'turn_open',
+  TURN_COMMAND = 'turn_command',
+  TURN_CLOSE = 'turn_close',
+  TURN_MESSAGE = 'turn_message',
 }
 
 /** One installed module and whether it is on, as the bridge reports it. */

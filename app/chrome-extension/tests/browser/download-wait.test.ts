@@ -35,8 +35,8 @@ function installDownloads(items: chrome.downloads.DownloadItem[] = []) {
     }),
   };
   return {
-    create(item: chrome.downloads.DownloadItem) {
-      store.set(item.id, item);
+    create(item: chrome.downloads.DownloadItem, now = item) {
+      store.set(item.id, now);
       created.forEach((fn) => fn(item));
     },
     change(item: chrome.downloads.DownloadItem) {
@@ -64,6 +64,14 @@ describe('waitForDownload', () => {
   });
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it('sees a download that completed before the news of it came', async () => {
+    const downloads = installDownloads();
+    const wait = waitForDownload({ waitForComplete: true, timeoutMs: 5_000 });
+    downloads.change(item({ state: 'complete' }));
+    downloads.create(item({ state: 'in_progress' }), item({ state: 'complete' }));
+    await expect(wait).resolves.toMatchObject({ id: 1, state: 'complete' });
   });
 
   it('times out naming the download-permission block when nothing ever started', async () => {

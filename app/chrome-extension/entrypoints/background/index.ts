@@ -1,3 +1,4 @@
+import './closed-tabs-install';
 import { initNativeHostListener } from './native-host';
 import { removeLegacyData } from './legacy-cleanup';
 import { installOwnerTabListeners } from './owner-tabs';
