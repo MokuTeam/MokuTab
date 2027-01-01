@@ -302,7 +302,8 @@ describe('the addresses of a turn', () => {
     // An agent can work on a page that the person has seen too.
     api.downloads.onCreated.fire({ id: 3, url: 'https://x/c', referrer: 'https://x/code=1' });
     await vi.waitFor(() => expect(created).toHaveBeenCalledTimes(2));
-    expect(created.mock.calls.map(([{ id }]) => id)).toEqual([2, 3]);
+    // Each waits for its own look, so they can come in another order.
+    expect(created.mock.calls.map(([{ id }]) => id).sort()).toEqual([2, 3]);
   });
 
   it('are known to a new worker from its one look into the storage', async () => {
