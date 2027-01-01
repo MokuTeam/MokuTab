@@ -4,7 +4,7 @@ Local HTTP and WebSocket API for watching tabs held by AI agents across every co
 
 - **Phase 1 (built):** agent identity headers, bearer token file, and `GET /view/tabs`.
 - **Phase 2 (built):** `WS /view/stream` and human input takeover.
-- **A turn (built):** `WS /view/turn`, one tab for a person alone, for example for a sign-in from a phone.
+- **A turn (built, off by default):** `WS /view/turn`, one tab for a person alone, for example for a sign-in from a phone. `MOKUTAB_VIEW_TURN=1` turns it on.
 
 ## Agent identity
 
@@ -221,11 +221,13 @@ Phase 2 (built). While a person holds control of a tab (`holder.kind === "person
 
 ## `WS /view/turn`
 
+Off unless the bridge runs with `MOKUTAB_VIEW_TURN=1` in its environment (the Chrome host wrapper or bridge service, read at its start). Without it the route is not there and answers `404`, as in a bridge that is older than the route.
+
 A person does one step in a tab from another screen: a sign-in, a code, a consent. The client of this socket (a local dashboard server) gets Chrome's debugger for that tab and its pop-ups, from a fixed list of commands. For every tool, list, viewer, capture and recording the tab does not exist meanwhile. A turn lasts as long as the socket.
 
 Token and `Origin` rules are those of every `/view/*` route. Unlike the other routes, an open turn counts as activity: the bridge does not restart for an update in the middle. At most 8 turns at a time; more than one per profile is fine.
 
-All messages are JSON objects. A bridge without this route answers `404`.
+All messages are JSON objects.
 
 ### Opening
 
@@ -238,7 +240,7 @@ The answer is `{ "opened": 123 }`, after at most 30 seconds, or one refusal, aft
 
 | code            | meaning                                                        |
 | --------------- | -------------------------------------------------------------- |
-| `bad_request`   | the first message does not open a tab                          |
+| `bad_request`   | the first message does not open a tab, or none came in 30 s    |
 | `no_profile`    | the profile is not connected                                   |
 | `not_leased`    | no agent has leased this tab                                   |
 | `held`          | a person has the tab already, here or in `/view/stream`        |
@@ -252,7 +254,8 @@ The answer is `{ "opened": 123 }`, after at most 30 seconds, or one refusal, aft
 
 Allowed are these commands of the [Chrome DevTools Protocol](https://chromedevtools.github.io/devtools-protocol/):
 
-- `Input.*` and `Emulation.*`
+- `Input.dispatchTouchEvent`, `dispatchMouseEvent`, `dispatchKeyEvent`, `insertText`
+- `Emulation.*`
 - `Page.enable`, `navigate` (only `http` and `https`), `reload`, `stopLoading`, `getFrameTree`, `getLayoutMetrics`, `getNavigationHistory`, `navigateToHistoryEntry`, `captureScreenshot`, `startScreencast`, `stopScreencast`, `screencastFrameAck`, `handleJavaScriptDialog`, `setInterceptFileChooserDialog`
 - `Fetch.enable`, `continueRequest`, `continueWithAuth`, `failRequest` (for the sign-in window of HTTP)
 

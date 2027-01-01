@@ -364,7 +364,7 @@ export class TrackedTabTable {
   }
 
   /** Re-insert an entry after a skipped or failed auto-close, resetting last_used. */
-  restore(entry: TrackedTab, now: number): boolean {
+  restore(entry: TrackedTab, now: number, graceUntil?: number): boolean {
     const k = this.key(entry.profile, entry.tabId);
     if (this.entries.has(k)) return false;
     this.entries.set(k, {
@@ -379,6 +379,7 @@ export class TrackedTabTable {
         ? { mcp_session_started: entry.mcp_session_started }
         : {}),
       ...(entry.session_closed ? { session_closed: true } : {}),
+      ...(graceUntil !== undefined ? { grace_until: graceUntil } : {}),
     });
     return true;
   }

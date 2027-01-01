@@ -38,7 +38,7 @@ import {
   parseViewTabsFilter,
   writeViewToken,
 } from './viewer';
-import { attachTurn, closeTurns, installTurns } from './turn-line';
+import { attachTurn, closeTurns, installTurns, turnsEnabled } from './turn-line';
 import { parseStreamQuery, viewerStreamManager, type ParsedStreamQuery } from './viewer-stream';
 
 const parsedStreamQueries = new WeakMap<FastifyRequest, ParsedStreamQuery>();
@@ -114,7 +114,7 @@ export class Server {
   constructor(options?: { transportCloseTimeoutMs?: number }) {
     this.transportCloseTimeoutMs = options?.transportCloseTimeoutMs ?? TRANSPORT_CLOSE_TIMEOUT_MS;
     viewerStreamManager.install(profileRegistry);
-    installTurns();
+    if (turnsEnabled()) installTurns();
     this.fastify = Fastify({
       logger: SERVER_CONFIG.LOGGER_ENABLED,
       forceCloseConnections: true,
@@ -252,6 +252,7 @@ export class Server {
       },
     );
 
+    if (!turnsEnabled()) return;
     this.fastify.get(
       '/view/turn',
       {

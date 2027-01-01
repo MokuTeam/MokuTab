@@ -5,6 +5,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { NativeMessageType } from '@mokuhub/mokutab-shared';
+import { readEnv } from '../env';
 import { bridgeLeases } from '../mcp/tab-leases';
 import { beginInFlightMcpCall, endInFlightMcpCall } from '../update-checker';
 import { profileRegistry } from './profile-registry';
@@ -12,6 +13,13 @@ import { viewerStreamManager, type ViewerWebSocket } from './viewer-stream';
 
 const MAX_TURNS = 8;
 const OPEN_TIMEOUT_MS = 30_000;
+/** A socket that says nothing would keep its place, and the bridge from updating. */
+const FIRST_MESSAGE_MS = 30_000;
+
+/** Off unless the environment of the bridge asks for it. */
+export function turnsEnabled(): boolean {
+  return readEnv('MOKUTAB_VIEW_TURN') === '1';
+}
 
 interface Turn {
   id: string;
@@ -19,6 +27,7 @@ interface Turn {
   profile: string | null;
   open: boolean;
   release?: () => void;
+  silent?: NodeJS.Timeout;
 }
 
 const turns = new Map<string, Turn>();
@@ -29,6 +38,7 @@ function tell(turn: Turn, message: object): void {
 
 function finish(turn: Turn): void {
   if (!turns.delete(turn.id)) return;
+  clearTimeout(turn.silent);
   turn.release?.();
   endInFlightMcpCall();
 }
@@ -72,6 +82,7 @@ async function open(turn: Turn, message: Record<string, unknown>): Promise<void>
     turn.open = true;
     tell(turn, { opened: reply.data.tab });
   } catch (error) {
+    if (!turns.has(turn.id)) return;
     // It may still open after a timeout.
     profileRegistry.notify(profile, NativeMessageType.TURN_CLOSE, { turn: turn.id });
     const text = error instanceof Error ? error.message : String(error);
@@ -81,6 +92,9 @@ async function open(turn: Turn, message: Record<string, unknown>): Promise<void>
 }
 
 function hear(turn: Turn, raw: unknown): void {
+  // A refused socket still delivers what was on its way.
+  if (!turns.has(turn.id)) return;
+  clearTimeout(turn.silent);
   let message: Record<string, unknown>;
   try {
     message = JSON.parse(String(raw));
@@ -116,6 +130,11 @@ export function attachTurn(socket: ViewerWebSocket): void {
   turns.set(turn.id, turn);
   // Counts as work: the bridge must not restart for an update in the middle.
   beginInFlightMcpCall();
+  turn.silent = setTimeout(
+    () => over(turn, { error: 'No first message came.', code: 'bad_request' }),
+    FIRST_MESSAGE_MS,
+  );
+  turn.silent.unref();
   socket.on('message', (raw: unknown) => hear(turn, raw));
   const gone = () => {
     if (!turns.has(turn.id)) return;
@@ -139,10 +158,17 @@ export function installTurns(): void {
     // Before `open` its answer says more.
     else if (turn.open || turn.socket.readyState !== 1) over(turn, payload.message);
   });
-  profileRegistry.onDeregister((profile) => {
-    for (const turn of [...turns.values()])
-      if (turn.profile === profile) over(turn, { ended: 'browser_gone' });
-  });
+  const gone = (profile: string) => {
+    for (const turn of [...turns.values()]) {
+      if (turn.profile !== profile) continue;
+      close(turn);
+      if (turn.open) over(turn, { ended: 'browser_gone' });
+      else over(turn, { error: 'The browser is gone.', code: 'failed' });
+    }
+  };
+  profileRegistry.onDeregister(gone);
+  // An extension that is back before its old socket has closed only takes its place.
+  profileRegistry.onRegister(gone);
 }
 
 export function closeTurns(): void {

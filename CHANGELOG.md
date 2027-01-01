@@ -8,7 +8,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) co
 
 ### Added
 
-- **A person can do one step in a tab from another screen.** `WS /view/turn` opens a fresh tab, or takes the leased tab of an agent, and gives a local dashboard the debugger commands for a picture, touches and text. Until the socket closes, the tab does not exist for any tool, list, viewer, capture or recording, and then the browser is as before. See [docs/VIEWER-API.md](docs/VIEWER-API.md#ws-viewturn).
+- **A person can do one step in a tab from another screen.** `WS /view/turn` opens a fresh tab, or takes the leased tab of an agent, and gives a local dashboard the debugger commands for a picture, touches and text. Until the socket closes, the tab does not exist for any tool, list, viewer, capture or recording, and then the browser is as before. Off by default: set `MOKUTAB_VIEW_TURN=1` in the environment of the bridge. See [docs/VIEWER-API.md](docs/VIEWER-API.md#ws-viewturn).
 
 ## bridge 2.16.3 · shared 2.16.3 (2026-12-31)
 

@@ -1,7 +1,8 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, jest, test } from '@jest/globals';
 import { NativeMessageType } from '@mokuhub/mokutab-shared';
-import { bridgeLeases } from '../mcp/tab-leases';
+import { resetBridgeTabHygiene, sweepBridgeTabs } from '../mcp/tab-hygiene';
+import { bridgeLeases, SESSION_CLOSE_GRACE_MS } from '../mcp/tab-leases';
 import { getInFlightMcpCallCount } from '../update-checker';
 import { Server } from './index';
 import { profileRegistry } from './profile-registry';
@@ -69,6 +70,7 @@ let server: Server;
 let extension: Extension;
 
 beforeEach(async () => {
+  process.env.MOKUTAB_VIEW_TURN = '1';
   server = new Server();
   extension = new Extension();
   profileRegistry.register('work', extension);
@@ -77,7 +79,7 @@ beforeEach(async () => {
 afterEach(() => {
   closeTurns();
   extension.close();
-  bridgeLeases.clear();
+  resetBridgeTabHygiene();
   jest.restoreAllMocks();
 });
 
@@ -91,6 +93,38 @@ async function connect(first: object): Promise<Client> {
 
 const lease = (tabId: number) =>
   bridgeLeases.add({ lease: 'L1', owner: 'o', profile: 'work', tabId, last_used: 1 } as any);
+
+describe('the setting', () => {
+  /** A bridge of its own, in which nothing is installed yet. */
+  async function start(value?: string) {
+    if (value === undefined) delete process.env.MOKUTAB_VIEW_TURN;
+    else process.env.MOKUTAB_VIEW_TURN = value;
+    let result!: { status: number; heard: unknown[] };
+    await jest.isolateModulesAsync(async () => {
+      const own = await import('./profile-registry');
+      const listen = jest.spyOn(own.profileRegistry, 'onMessage');
+      const { Server: Own } = await import('./index');
+      const reply = await (new Own() as any).fastify.inject({ url: '/view/turn' });
+      result = { status: reply.statusCode, heard: listen.mock.calls.map(([type]) => type) };
+    });
+    return result;
+  }
+
+  test.each([undefined, '', '0', 'true'])(
+    'is off with %j: no route, nothing installed',
+    async (value) => {
+      const { status, heard } = await start(value);
+      expect(status).toBe(404);
+      expect(heard).not.toContain(NativeMessageType.TURN_MESSAGE);
+    },
+  );
+
+  test('is on with 1: the route asks for the token', async () => {
+    const { status, heard } = await start('1');
+    expect(status).toBe(401);
+    expect(heard).toContain(NativeMessageType.TURN_MESSAGE);
+  });
+});
 
 describe('opening', () => {
   test('opens a new tab, which then belongs to a person', async () => {
@@ -127,6 +161,42 @@ describe('opening', () => {
     expect(client.readyState).toBe(3);
   });
 
+  test('hears nothing more after a refusal', async () => {
+    lease(7);
+    const client = new Client();
+    // A real socket still delivers while it closes.
+    client.close = () => void (client.readyState = 2);
+    attachTurn(client);
+    client.say({ method: 'Page.reload' });
+    client.say({ open: 'tab', profile: 'work', tab_id: 7 });
+    await settle();
+    expect(client.got).toHaveLength(1);
+    expect(extension.of(NativeMessageType.TURN_OPEN)).toEqual([]);
+    expect(viewerStreamManager.isHeld('work', 7)).toBe(false);
+  });
+
+  test('gives up a socket that says nothing for 30 seconds', async () => {
+    jest.useFakeTimers();
+    try {
+      const before = getInFlightMcpCallCount();
+      const silent = new Client();
+      attachTurn(silent);
+      const talking = new Client();
+      attachTurn(talking);
+      talking.say({ open: 'new', profile: 'work' });
+      await jest.advanceTimersByTimeAsync(29_000);
+      expect(silent.readyState).toBe(1);
+      await jest.advanceTimersByTimeAsync(2_000);
+      expect(silent.got).toEqual([{ error: 'No first message came.', code: 'bad_request' }]);
+      expect(silent.readyState).toBe(3);
+      expect(talking.got).toEqual([{ opened: 50 }]);
+      expect(talking.readyState).toBe(1);
+      expect(getInFlightMcpCallCount()).toBe(before + 1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   test('refuses a tab that a person has already', async () => {
     lease(7);
     await connect({ open: 'tab', profile: 'work', tab_id: 7 });
@@ -158,6 +228,41 @@ describe('opening', () => {
 });
 
 describe('an open turn', () => {
+  test('ends when its extension is back before the old socket has closed', async () => {
+    const client = await connect({ open: 'new', profile: 'work' });
+    const back = new Extension();
+    // The old socket takes its time.
+    extension.close = () => undefined;
+    profileRegistry.register('work', back);
+    expect(client.got.at(-1)).toEqual({ ended: 'browser_gone' });
+    expect(client.readyState).toBe(3);
+    expect(viewerStreamManager.isHeld('work', 50)).toBe(false);
+    expect(back.of(NativeMessageType.TURN_CLOSE)).toEqual([{ turn: extension.turn }]);
+    back.close();
+  });
+
+  test('that is not open yet is refused when its extension goes', async () => {
+    extension.open = () => null;
+    const client = await connect({ open: 'new', profile: 'work' });
+    profileRegistry.register('work', new Extension());
+    await settle();
+    expect(client.got).toEqual([{ error: expect.any(String), code: 'failed' }]);
+    expect(client.readyState).toBe(3);
+  });
+
+  test.each([false, true])('keeps the lease of its tab, adopted: %s', async (adopted) => {
+    lease(7);
+    Object.assign(bridgeLeases.get('L1')!, { adopted, grace_until: 2 });
+    const client = await connect({ open: 'tab', profile: 'work', tab_id: 7 });
+    const now = Date.now();
+    await sweepBridgeTabs(now);
+    // The agent's session is closed: after the turn its time of grace still ends.
+    const grace = { grace_until: now + SESSION_CLOSE_GRACE_MS };
+    expect(bridgeLeases.findByTab('work', 7)).toMatchObject({ last_used: now, ...grace });
+    expect(extension.sent.map(({ type }) => type)).toEqual([NativeMessageType.TURN_OPEN]);
+    expect(client.readyState).toBe(1);
+  });
+
   test('carries commands, answers and events of its own tab only', async () => {
     const client = await connect({ open: 'new', profile: 'work' });
     client.say({ id: 1, method: 'Page.reload', tab: 50, loader: 'L', turn: 'x', extra: 1 });
