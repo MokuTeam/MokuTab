@@ -144,23 +144,28 @@ export async function waitForDownload(opts: {
       }
       if (!waitForComplete || item.state === 'complete') fulfill(item);
     };
+    const look = (id: number) => {
+      chrome.downloads
+        .search({ id })
+        .then((arr) => {
+          const item = arr && arr[0];
+          if (item) consider(item);
+        })
+        .catch(() => {});
+    };
     const onCreated = (item: chrome.downloads.DownloadItem) => {
       try {
         if (typeof item?.id === 'number') eligible.add(item.id);
         consider(item);
+        // While a person has a tab (closed-tabs.ts) this event comes late, and the
+        // download can have completed before it.
+        if (!settled && typeof item?.id === 'number') look(item.id);
       } catch {}
     };
     const onChanged = (delta: chrome.downloads.DownloadDelta) => {
       try {
         if (!delta || typeof delta.id !== 'number' || !eligible.has(delta.id)) return;
-        // pull item and check
-        chrome.downloads
-          .search({ id: delta.id })
-          .then((arr) => {
-            const item = arr && arr[0];
-            if (item) consider(item);
-          })
-          .catch(() => {});
+        look(delta.id);
       } catch {}
     };
     const onTimeout = async () => {
